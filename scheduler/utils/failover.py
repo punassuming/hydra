@@ -41,18 +41,56 @@ def _as_float(value, default=None):
         return default
 
 
-def worker_offline_run_end(domain: str, worker_id: str, job_id: str, running_info: dict) -> dict:
+# Workers keep at most this many recent output chunks in a run's history list
+# (worker/worker.py and go-worker trim it with LTRIM -400 -1).
+LOG_HISTORY_CHUNKS = 400
+
+
+def recover_streamed_output(r, domain: str, run_id: str) -> dict:
+    """Rebuild what a lost worker had streamed for ``run_id`` from its log history.
+
+    Returns ``{"stdout": ..., "stderr": ...}``. The history only holds the most
+    recent chunks, so when it is full a note says that earlier output was lost.
+    """
+    output = {"stdout": "", "stderr": ""}
+    if not run_id:
+        return output
+    try:
+        raw = r.lrange(f"log_stream:{domain}:{run_id}:history", 0, -1) or []
+    except Exception as exc:
+        log.warning("Could not read the log history of run %s: %s", run_id, exc)
+        return output
+    parts: dict = {"stdout": [], "stderr": []}
+    for item in raw:
+        try:
+            chunk = json.loads(item)
+        except (TypeError, ValueError):
+            continue
+        stream = chunk.get("stream") if isinstance(chunk, dict) else None
+        if stream in parts:
+            parts[stream].append(str(chunk.get("text") or ""))
+    output = {stream: "".join(texts) for stream, texts in parts.items()}
+    if len(raw) >= LOG_HISTORY_CHUNKS:
+        note = (
+            f"[hydra] the worker was lost before this run finished; only its last {len(raw)} "
+            "output chunks were kept, so earlier output is missing.\n"
+        )
+        output["stderr"] = note + output["stderr"]
+    return output
+
+
+def worker_offline_run_end(domain: str, worker_id: str, job_id: str, running_info: dict, output: dict | None = None) -> dict:
     """A failed ``run_end`` event for a run whose worker died before reporting.
 
     Pushed onto ``run_events:<domain>`` so the normal run-event path records
-    the failure and applies the job's retry policy. It carries no ``stdout``,
-    which tells the run-event loop to keep whatever output the worker had
-    streamed before it died.
+    the failure and applies the job's retry policy. ``output`` is whatever the
+    worker had streamed before it died (see ``recover_streamed_output``).
     """
     try:
         retry_attempt = int(running_info.get("retry_attempt") or 0)
     except (TypeError, ValueError):
         retry_attempt = 0
+    output = output or {}
     return {
         "type": "run_end",
         "run_id": running_info.get("run_id"),
@@ -62,6 +100,8 @@ def worker_offline_run_end(domain: str, worker_id: str, job_id: str, running_inf
         "worker_id": worker_id,
         "status": "failed",
         "returncode": None,
+        "stdout": output.get("stdout", ""),
+        "stderr": output.get("stderr", ""),
         "completion_reason": WORKER_OFFLINE_REASON,
         "end_ts": time.time(),
         "start_ts": _as_float(running_info.get("started_ts")),
@@ -121,7 +161,9 @@ def requeue_jobs_for_worker(domain_and_worker: str):
         r.delete(f"job_running:{domain}:{job_id}")
         if run_id:
             # The job had started: fail the run and let its retry policy decide.
-            r.rpush(f"run_events:{domain}", json.dumps(worker_offline_run_end(domain, worker_id, job_id, running_info)))
+            output = recover_streamed_output(r, domain, run_id)
+            event = worker_offline_run_end(domain, worker_id, job_id, running_info, output)
+            r.rpush(f"run_events:{domain}", json.dumps(event))
             r.expire(f"run_events:{domain}", 24 * 3600)
             r.srem(set_key, job_id)
             event_bus.publish("job_run_lost", {"job_id": job_id, "run_id": run_id, "worker_id": worker_id, "domain": domain})

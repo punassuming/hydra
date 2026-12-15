@@ -1314,7 +1314,12 @@ def test_failover_fails_a_started_run_so_its_retry_policy_decides():
     mock_r = MagicMock()
     mock_r.smembers.return_value = {"job-started"}
     mock_r.hgetall.return_value = {"run_id": "run-9", "started_ts": "100.5", "retry_attempt": "1", "user": "ann"}
-    mock_r.lrange.return_value = []
+    history = [
+        json.dumps({"stream": "stdout", "text": "step 1\n"}),
+        json.dumps({"stream": "stderr", "text": "warn\n"}),
+        json.dumps({"stream": "stdout", "text": "step 2\n"}),
+    ]
+    mock_r.lrange.side_effect = lambda key, *a: history if key == "log_stream:prod:run-9:history" else []
 
     with patch("scheduler.utils.failover.get_redis", return_value=mock_r), \
          patch("scheduler.utils.failover.get_db", return_value=MagicMock()), \
@@ -1334,9 +1339,26 @@ def test_failover_fails_a_started_run_so_its_retry_policy_decides():
     assert event["retry_attempt"] == 1
     assert event["start_ts"] == 100.5
     assert event["worker_id"] == "worker-a"
-    assert "stdout" not in event
+    # What the worker streamed before it died is kept on the failed run.
+    assert event["stdout"] == "step 1\nstep 2\n"
+    assert event["stderr"] == "warn\n"
     mock_r.srem.assert_any_call("worker_running_set:prod:worker-a", "job-started")
     mock_r.delete.assert_any_call("job_running:prod:job-started")
+
+
+def test_failover_notes_when_the_log_history_was_full():
+    import json
+    from unittest.mock import MagicMock
+
+    from scheduler.utils.failover import LOG_HISTORY_CHUNKS, recover_streamed_output
+
+    mock_r = MagicMock()
+    mock_r.lrange.return_value = [json.dumps({"stream": "stdout", "text": "x"})] * LOG_HISTORY_CHUNKS
+
+    output = recover_streamed_output(mock_r, "prod", "run-1")
+
+    assert output["stdout"] == "x" * LOG_HISTORY_CHUNKS
+    assert "earlier output is missing" in output["stderr"]
 
 
 def test_failover_run_end_goes_through_the_retry_policy():

@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -106,6 +107,42 @@ func shutdownGrace() time.Duration {
 		}
 	}
 	return defaultShutdownGrace
+}
+
+const defaultMaxLogBytes = 64 * 1024 * 1024
+
+// maxLogBytes is the most bytes of each output stream a run_end carries
+// (HYDRA_MAX_LOG_BYTES, default 64 MiB); the scheduler stores the rest of a
+// long log outside the run document.
+func maxLogBytes() int {
+	if v := strings.TrimSpace(os.Getenv("HYDRA_MAX_LOG_BYTES")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultMaxLogBytes
+}
+
+// clipOutput keeps the first and last limit/2 bytes of text with a marker
+// for what was left out. The cut points are moved back to rune boundaries.
+func clipOutput(text string, limit int) (string, bool) {
+	if len(text) <= limit {
+		return text, false
+	}
+	half := limit / 2
+	if half < 1 {
+		half = 1
+	}
+	headEnd := half
+	for headEnd > 0 && !utf8.RuneStart(text[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(text) - half
+	for tailStart < len(text) && !utf8.RuneStart(text[tailStart]) {
+		tailStart++
+	}
+	omitted := tailStart - headEnd
+	return fmt.Sprintf("%s\n[hydra] ... %d bytes omitted by the worker (HYDRA_MAX_LOG_BYTES) ...\n%s", text[:headEnd], omitted, text[tailStart:]), true
 }
 
 // supervise runs fn in a goroutine and restarts it if it panics or returns
@@ -784,6 +821,10 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		envPrepMs = round2(result.EnvPrepMs)
 	}
 
+	limit := maxLogBytes()
+	stdoutSent, stdoutClipped := clipOutput(result.Stdout, limit)
+	stderrSent, stderrClipped := clipOutput(result.Stderr, limit)
+
 	// Publish run_end event.
 	w.publishRunEvent(ctx, map[string]interface{}{
 		"type":               "run_end",
@@ -794,8 +835,9 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		"worker_id":          w.cfg.WorkerID,
 		"status":             status,
 		"returncode":         result.ReturnCode,
-		"stdout":             result.Stdout,
-		"stderr":             result.Stderr,
+		"stdout":             stdoutSent,
+		"stderr":             stderrSent,
+		"output_truncated":   stdoutClipped || stderrClipped,
 		"attempt":            attemptsUsed,
 		"completion_reason":  lastReason,
 		"end_ts":             endTS,

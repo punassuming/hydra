@@ -16,6 +16,7 @@ from .utils.auth import get_domain_token_hash
 from .utils.encryption import decrypt_payload
 from .utils.failover import failover_once
 from .utils.logging import setup_logging
+from .utils.run_logs import delete_output_older_than
 from .utils.schedule import plan_ticks, select_ticks
 from .utils.selectors import select_best_worker
 from .utils.worker_ops import append_worker_op
@@ -661,6 +662,8 @@ def _purge_old_runs(db, retention_days: int) -> int:
         return 0
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
     result = db.job_runs.delete_many({"start_ts": {"$lt": cutoff}})
+    # Full output kept outside run documents (utils/run_logs.py) ages out with them.
+    delete_output_older_than(db, cutoff)
     return result.deleted_count
 
 

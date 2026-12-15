@@ -18,6 +18,8 @@ class FakeClient:
     def request(self, method, path, *, body=None, query=None):
         self.calls.append((method, path, body, query))
         response = self.responses.get((method, path))
+        if callable(response):
+            response = response(query)
         if isinstance(response, Exception):
             raise response
         if response is None and (method, path) not in self.responses:
@@ -220,14 +222,44 @@ def test_audit_export_domain_overrides_the_global_domain_flag(capsys):
     assert client.calls == [("GET", "/history/", None, {"domain": "research"})]
 
 
-def test_logs_prints_stdout_and_stderr(capsys):
-    client = FakeClient({("GET", "/runs/run-1"): {"stdout": "done\n", "stderr": "warning\n"}})
+def test_logs_falls_back_to_run_details_on_an_older_scheduler(capsys):
+    client = FakeClient(
+        {
+            ("GET", "/runs/run-1/logs"): APIError("not found", 404),
+            ("GET", "/runs/run-1"): {"stdout": "done\n", "stderr": "warning\n"},
+        }
+    )
 
     assert invoke(client, "logs", "run-1") == 0
 
     captured = capsys.readouterr()
     assert captured.out == "done\n"
     assert captured.err == "warning\n"
+
+
+def test_logs_pages_through_the_full_output(capsys):
+    out = "a" * 5 + "b" * 5
+    page_size = 4
+
+    def logs_page(query):
+        o, e = query["out_offset"], query["err_offset"]
+        return {
+            "stdout": out[o : o + page_size],
+            "stderr": "warn" if e == 0 else "",
+            "out_offset": min(len(out), o + page_size),
+            "err_offset": 4,
+            "done": True,
+        }
+
+    client = FakeClient({("GET", "/runs/run-1/logs"): logs_page})
+
+    assert invoke(client, "logs", "run-1") == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == out + "\n"
+    assert captured.err == "warn\n"
+    offsets = [query["out_offset"] for _m, path, _b, query in client.calls if path == "/runs/run-1/logs"]
+    assert offsets == [0, 4, 8, 10]
 
 
 def test_follow_logs_prints_stream_chunks(capsys):

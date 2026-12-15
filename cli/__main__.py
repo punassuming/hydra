@@ -281,6 +281,9 @@ def _logs(client: HydraClient, args: argparse.Namespace) -> int:
             elif event in {"error", "run_error"}:
                 write_error(str(payload))
         return 0
+    if _print_paged_logs(client, args.run_id):
+        return 0
+    # Older schedulers have no /runs/{id}/logs: print what the run document holds.
     run = client.run_details(args.run_id)
     stdout = run.get("stdout") or ""
     stderr = run.get("stderr") or ""
@@ -289,6 +292,40 @@ def _logs(client: HydraClient, args: argparse.Namespace) -> int:
     if stderr:
         print(stderr, end="" if stderr.endswith("\n") else "\n", file=sys.stderr)
     return 0
+
+
+def _print_paged_logs(client: HydraClient, run_id: str) -> bool:
+    """Print a run's whole output by paging ``/runs/{id}/logs`` until the offsets stop moving.
+
+    Returns False, having printed nothing, when the server has no such endpoint.
+    """
+    path = f"/runs/{_quote(run_id)}/logs"
+    out_offset = err_offset = 0
+    last_out = last_err = ""
+    while True:
+        try:
+            page = client.request("GET", path, query={"out_offset": out_offset, "err_offset": err_offset})
+        except APIError as exc:
+            if exc.status == 404 and out_offset == 0 and err_offset == 0:
+                return False
+            raise
+        page = page or {}
+        next_out = int(page.get("out_offset", out_offset) or 0)
+        next_err = int(page.get("err_offset", err_offset) or 0)
+        if next_out > out_offset and page.get("stdout"):
+            last_out = page["stdout"]
+            print(last_out, end="", flush=True)
+        if next_err > err_offset and page.get("stderr"):
+            last_err = page["stderr"]
+            print(last_err, end="", file=sys.stderr, flush=True)
+        if next_out <= out_offset and next_err <= err_offset:
+            break
+        out_offset, err_offset = next_out, next_err
+    if last_out and not last_out.endswith("\n"):
+        print()
+    if last_err and not last_err.endswith("\n"):
+        print(file=sys.stderr)
+    return True
 
 
 _TERMINAL_RUN_STATES = {"success", "failed", "timed_out", "cancelled", "canceled"}

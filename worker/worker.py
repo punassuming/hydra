@@ -140,6 +140,30 @@ def get_shutdown_grace_seconds() -> float:
     return DEFAULT_SHUTDOWN_GRACE_SECONDS
 
 
+DEFAULT_MAX_LOG_BYTES = 64 * 1024 * 1024
+
+
+def get_max_log_bytes() -> int:
+    """Most bytes of each output stream a run_end carries (HYDRA_MAX_LOG_BYTES, default 64 MiB)."""
+    try:
+        value = int(os.getenv("HYDRA_MAX_LOG_BYTES", "") or DEFAULT_MAX_LOG_BYTES)
+    except ValueError:
+        return DEFAULT_MAX_LOG_BYTES
+    return value if value > 0 else DEFAULT_MAX_LOG_BYTES
+
+
+def clip_output(text: str, limit: int) -> tuple[str, bool]:
+    """Keep the first and last ``limit // 2`` bytes of ``text``, marking what was left out."""
+    data = (text or "").encode("utf-8", errors="replace")
+    if len(data) <= limit:
+        return text or "", False
+    half = max(1, limit // 2)
+    omitted = len(data) - 2 * half
+    head = data[:half].decode("utf-8", errors="ignore")
+    tail = data[-half:].decode("utf-8", errors="ignore")
+    return f"{head}\n[hydra] ... {omitted} bytes omitted by the worker (HYDRA_MAX_LOG_BYTES) ...\n{tail}", True
+
+
 def install_shutdown_handlers(shutdown_event: threading.Event) -> None:
     """Set ``shutdown_event`` on SIGTERM/SIGINT so the poll loop can drain.
 
@@ -457,6 +481,9 @@ def worker_main(shutdown_event: threading.Event | None = None):
             # work). timed_out_holder is set explicitly by the subprocess
             # layer only when a wait actually timed out.
             status = "success" if success else ("timed_out" if timed_out_holder.get("timed_out") else "failed")
+            max_log_bytes = get_max_log_bytes()
+            stdout_sent, stdout_clipped = clip_output(stdout, max_log_bytes)
+            stderr_sent, stderr_clipped = clip_output(stderr, max_log_bytes)
             publish_run_event(
                 {
                     "type": "run_end",
@@ -467,8 +494,9 @@ def worker_main(shutdown_event: threading.Event | None = None):
                     "worker_id": worker_id,
                     "status": status,
                     "returncode": rc,
-                    "stdout": stdout,
-                    "stderr": stderr,
+                    "stdout": stdout_sent,
+                    "stderr": stderr_sent,
+                    "output_truncated": stdout_clipped or stderr_clipped,
                     "attempt": attempts_used,
                     "completion_reason": last_reason or "criteria not met",
                     "end_ts": end_ts,

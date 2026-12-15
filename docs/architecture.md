@@ -311,6 +311,7 @@ This lets operators and monitoring systems independently verify:
 ### Run Lifecycle Events
 5. Worker emits `run_start` and `run_end` events to `run_events:<domain>` in **Redis**.
 6. **Run Event Loop** (in scheduler) atomically stages each event via `RPOPLPUSH`, processes it, then removes it from the staging queue.  Run documents are persisted to the `job_runs` collection in **MongoDB**.  See [Run Lifecycle](#run-lifecycle) for full state-transition and idempotency semantics.
+7. **Run output**: each `run_end` carries at most `HYDRA_MAX_LOG_BYTES` (default 64 MiB) per stream. The run document keeps at most `HYDRA_RUN_DOC_OUTPUT_BYTES` (default 1 MiB) of each stream, head and tail with an omitted-bytes marker, and sets `output_truncated`; the full text then goes to the `run_logs` collection in 1 MiB chunks. `GET /runs/{run_id}/logs?out_offset&err_offset` pages through whichever copy is complete (same response shape as the lite edition), and `hydra-ctl logs <run_id>` uses it.
 
 ### Worker Coordination (Redis-only)
 - Workers write registration metadata and heartbeats to `workers:<domain>:<worker_id>` in **Redis**.
@@ -399,7 +400,7 @@ The `failover_loop` fires every 2 seconds. It calls `failover_once()` which scan
 ### Failover actions
 When a worker is detected offline:
 
-1. **Running jobs** — jobs in `worker_running_set:<domain>:<worker_id>`. A job that had started (its `job_running:<domain>:<job_id>` marker carries a `run_id`) is finished with a synthetic `run_end` event (`status: failed`, `completion_reason: "worker offline (heartbeat expired)"`, the run's `retry_attempt`) pushed onto `run_events:<domain>`. The run-event loop records it like any other failure, so the job's `max_retries` decides whether it runs again and a final failure fires its alerts: a job with no retries is **not** rerun. A job with no `run_id` never started and goes straight back to the domain pending queue.
+1. **Running jobs** — jobs in `worker_running_set:<domain>:<worker_id>`. A job that had started (its `job_running:<domain>:<job_id>` marker carries a `run_id`) is finished with a synthetic `run_end` event (`status: failed`, `completion_reason: "worker offline (heartbeat expired)"`, the run's `retry_attempt`) pushed onto `run_events:<domain>`. The run-event loop records it like any other failure, so the job's `max_retries` decides whether it runs again and a final failure fires its alerts: a job with no retries is **not** rerun. A job with no `run_id` never started and goes straight back to the domain pending queue. The failed run keeps whatever output the worker had streamed, rebuilt from `log_stream:<domain>:<run_id>:history` (the last 400 chunks; a note marks the run when earlier output was lost).
 
 2. **Dispatched-but-not-started jobs** — envelopes in `job_queue:<domain>:<worker_id>` were pushed by the scheduler but not yet consumed by the worker. Failover drains the entire per-worker queue and returns these envelopes to the domain pending queue, preserving their original priority and retry state. Without this step, these jobs would be silently lost.
 

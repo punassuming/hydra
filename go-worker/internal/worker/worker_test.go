@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/redis/go-redis/v9"
 
@@ -599,5 +600,49 @@ func TestShutdownGrace(t *testing.T) {
 	t.Setenv("WORKER_SHUTDOWN_GRACE_SECONDS", "junk")
 	if got := shutdownGrace(); got != defaultShutdownGrace {
 		t.Errorf("invalid value should fall back to default, got %s", got)
+	}
+}
+
+func TestClipOutputKeepsShortTextUnchanged(t *testing.T) {
+	got, clipped := clipOutput("hello\n", 64)
+	if clipped || got != "hello\n" {
+		t.Fatalf("clipOutput short = (%q, %v), want unchanged", got, clipped)
+	}
+}
+
+func TestClipOutputKeepsHeadAndTail(t *testing.T) {
+	text := strings.Repeat("a", 100) + strings.Repeat("b", 100)
+	got, clipped := clipOutput(text, 20)
+	if !clipped {
+		t.Fatal("clipOutput long: want clipped")
+	}
+	if !strings.HasPrefix(got, strings.Repeat("a", 10)+"\n") || !strings.HasSuffix(got, "\n"+strings.Repeat("b", 10)) {
+		t.Fatalf("clipOutput long = %q, want 10 bytes of head and tail", got)
+	}
+	if !strings.Contains(got, "180 bytes omitted") {
+		t.Fatalf("clipOutput long = %q, want an omitted-bytes marker", got)
+	}
+}
+
+func TestClipOutputDoesNotSplitRunes(t *testing.T) {
+	text := strings.Repeat("é", 50) // 2 bytes each
+	got, clipped := clipOutput(text, 11)
+	if !clipped || !utf8.ValidString(got) {
+		t.Fatalf("clipOutput runes = (%q, %v), want valid UTF-8", got, clipped)
+	}
+}
+
+func TestMaxLogBytesFromEnv(t *testing.T) {
+	t.Setenv("HYDRA_MAX_LOG_BYTES", "")
+	if got := maxLogBytes(); got != defaultMaxLogBytes {
+		t.Fatalf("maxLogBytes default = %d", got)
+	}
+	t.Setenv("HYDRA_MAX_LOG_BYTES", "1024")
+	if got := maxLogBytes(); got != 1024 {
+		t.Fatalf("maxLogBytes = %d, want 1024", got)
+	}
+	t.Setenv("HYDRA_MAX_LOG_BYTES", "nope")
+	if got := maxLogBytes(); got != defaultMaxLogBytes {
+		t.Fatalf("maxLogBytes invalid = %d", got)
 	}
 }

@@ -10,6 +10,7 @@ import secrets
 
 from .mongo_client import get_db
 from .redis_client import get_redis
+from .utils import run_logs
 from .utils.logging import setup_logging
 from .utils.redis_acl import ensure_worker_acl_user
 
@@ -76,6 +77,8 @@ def ensure_indexes() -> None:
     db.job_runs.create_index([("job_id", 1), ("start_ts", -1)])
     # Retention purge range-deletes by start_ts across all domains.
     db.job_runs.create_index([("start_ts", 1)])
+    # Full output of runs whose run document holds a clipped copy (utils/run_logs.py).
+    run_logs.ensure_indexes(db)
 
     db.job_definitions.create_index([("domain", 1), ("schedule.enabled", 1), ("schedule.next_run_at", 1)])
     db.job_definitions.create_index([("domain", 1), ("created_at", -1)])

@@ -21,6 +21,7 @@ from .utils.retry import (  # noqa: F401 - RETRY_* re-exported for tests
     apply_retry_jitter,
     compute_retry_backoff_delay,
 )
+from .utils.run_logs import prepare_output, store_full_output
 from .utils.worker_ops import append_worker_op
 
 log = setup_logging("scheduler.run_events")
@@ -279,12 +280,14 @@ def _handle_run_end(payload: Dict[str, Any]):
     start_ts = _to_datetime((existing or {}).get("start_ts")) or _to_datetime(payload.get("start_ts"))
     duration = (end_ts - start_ts).total_seconds() if start_ts else None
     status = payload.get("status", "failed")
+    # The run document keeps a capped copy of the output; a longer stream is
+    # kept whole in run_logs (written below, once this run_end is accepted).
+    output_fields, full_output = prepare_output(run_id, payload)
     update_doc = {
         "end_ts": end_ts,
         "status": status,
         "returncode": payload.get("returncode"),
-        "stdout": payload.get("stdout", ""),
-        "stderr": payload.get("stderr", ""),
+        **output_fields,
         "attempt": payload.get("attempt", 1),
         "completion_reason": payload.get("completion_reason"),
         "duration": duration,
@@ -371,6 +374,12 @@ def _handle_run_end(payload: Dict[str, Any]):
                 {"_id": run_id, "status": {"$nin": list(TERMINAL_STATES)}},
                 {"$set": update_doc},
             )
+
+    if full_output:
+        try:
+            store_full_output(db, run_id, domain, full_output)
+        except Exception as exc:
+            log.warning("Could not store the full output of run %s (job=%s): %s", run_id, job_id, exc)
 
     if worker_id:
         append_worker_op(
