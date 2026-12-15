@@ -72,9 +72,18 @@ func Start(ctx context.Context, cfg *config.Config, rdb *redis.Client) error {
 
 	log.Printf("[worker] %s starting with max_concurrency=%d", cfg.WorkerID, cfg.MaxConcurrency)
 	err := w.pollLoop(ctx, queueKey)
+	// Tell the scheduler to dispatch nothing more here while in-flight jobs
+	// drain. Envelopes already queued for this worker go back to the pending
+	// queue through the scheduler's failover once the heartbeat stops.
+	w.rdb.HSet(workCtx, fmt.Sprintf("workers:%s:%s", cfg.Domain, cfg.WorkerID), "state", "draining")
 	w.drain(shutdownGrace())
 	return err
 }
+
+// shutdownCompletionReason is the run_end completion_reason for a job killed
+// because the grace period ran out; it is a plain failure, so the job's
+// retry policy decides whether it runs again. Matches worker/worker.py.
+const shutdownCompletionReason = "worker shutdown: grace period expired"
 
 const (
 	defaultShutdownGrace = 25 * time.Second
@@ -149,6 +158,7 @@ func (w *workerState) drain(grace time.Duration) {
 	case <-time.After(grace):
 	}
 	log.Printf("[worker] grace period expired; cancelling in-flight jobs")
+	w.shutdownKilled.Store(true)
 	w.cancelAllJobs()
 	select {
 	case <-done:
@@ -188,6 +198,8 @@ type workerState struct {
 
 	workCtx context.Context // not cancelled by SIGTERM; see Start
 	jobs    sync.WaitGroup  // in-flight runJob goroutines
+
+	shutdownKilled atomic.Bool // set when drain cancels jobs after the grace period
 }
 
 // ---------------------------------------------------------------------------
@@ -608,6 +620,9 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		"user":       env.Job.User,
 		"domain":     w.cfg.Domain,
 		"run_id":     runID,
+		// Lets the scheduler's failover apply the job's retry policy (with
+		// the right attempt count) if this worker dies mid-run.
+		"retry_attempt": retryAttempt,
 	})
 
 	scheduleMode := "immediate"
@@ -748,6 +763,9 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		} else {
 			status = "failed"
 		}
+	}
+	if !success && w.shutdownKilled.Load() && jobCtx.Err() != nil {
+		lastReason = shutdownCompletionReason
 	}
 	if lastReason == "" {
 		lastReason = "criteria not met"

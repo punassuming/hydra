@@ -75,10 +75,10 @@ spec:
               value: {{ $pool.workerState | quote }}
             - name: DEPLOYMENT_TYPE
               value: kubernetes
-            {{- if eq $pool.flavor "go" }}
+            # Both flavors drain on SIGTERM: in-flight jobs get this long to
+            # finish before they are cancelled (and then follow max_retries).
             - name: WORKER_SHUTDOWN_GRACE_SECONDS
               value: {{ max 0 (sub $grace 10) | quote }}
-            {{- end }}
             {{- if eq $pool.flavor "python" }}
             - name: WORKER_REQUIRE_REDIS_ACL
               value: {{ $pool.requireRedisAcl | quote }}

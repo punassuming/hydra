@@ -299,7 +299,7 @@ The Compose files themselves (`docker-compose.worker.go.yml`, `docker-compose.wo
 - `DEPLOYMENT_TYPE` — Type of deployment. Auto-detected if not set: `docker` (Linux inside a Docker container), `scheduler` (set automatically by the Windows bootstrap watchdog), `standalone` (bare-OS process, not containerised and not managed by Task Scheduler). Override to `kubernetes` or other values as needed.
 - `WORKER_METRICS_SAMPLE_SECONDS` — sampling interval for worker metrics history (default `15`)
 - `WORKER_METRICS_WINDOW_SECONDS` — rolling metrics retention window in seconds (default `1800`)
-- `WORKER_SHUTDOWN_GRACE_SECONDS` — (Go worker) how long in-flight jobs may keep running after SIGTERM before being cancelled (default `25`; keep below the container stop timeout)
+- `WORKER_SHUTDOWN_GRACE_SECONDS` — (both workers) how long in-flight jobs may keep running after SIGTERM before being cancelled (default `25`; keep below the container stop timeout). A job cancelled this way ends `failed` with `completion_reason: "worker shutdown: grace period expired"`, so its `max_retries` decides whether it runs again
 
 ### Additional Notes
 

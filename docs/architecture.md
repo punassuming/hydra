@@ -255,7 +255,7 @@ sequenceDiagram
 
         Note over FOL,MongoDB: Recover running jobs
         FOL->>Redis: SMEMBERS worker_running_set:<domain>:<worker_id>
-        FOL->>MongoDB: Mark open run docs as failed (worker offline)
+        FOL->>Redis: RPUSH run_events:<domain> failed run_end per started run (retry policy applies)
         FOL->>Redis: DEL job_running:<domain>:<job_id> (for each)
 
         Note over FOL,Redis: Recover dispatched-but-not-started envelopes
@@ -367,7 +367,7 @@ stateDiagram-v2
 | **dispatched** | `job_queue:<domain>:<worker_id>` envelope | — (no run doc yet) | Worker BLPOP → running; or failover → pending |
 | **running** | `job_running:<domain>:<job_id>`, `worker_running_set` entry | `running` | Job completes/fails → success/failed/timed_out |
 | **timed_out** | none (cleared on timeout kill) | `failed` (timeout) | Timeout enforcement sends kill signal |
-| **orphaned / failover-eligible** | Running keys present, heartbeat expired | `running` → updated to `failed` on requeue | `failover_loop` detects heartbeat expiry → requeue |
+| **orphaned / failover-eligible** | Running keys present, heartbeat expired | `running` → `failed` via a synthetic `run_end` | `failover_loop` detects heartbeat expiry → retry policy decides |
 | **requeued** | Back in `job_queue:<domain>:pending` | Prior run marked `failed` | Next dispatch cycle picks it up |
 
 ### Requeue metadata
@@ -399,7 +399,7 @@ The `failover_loop` fires every 2 seconds. It calls `failover_once()` which scan
 ### Failover actions
 When a worker is detected offline:
 
-1. **Running jobs** — jobs in `worker_running_set:<domain>:<worker_id>` had their `run_start` event emitted. Failover marks any open MongoDB run document as `failed` with `completion_reason: "worker offline; job requeued"`, clears the `job_running` key, and returns the job to the domain pending queue.
+1. **Running jobs** — jobs in `worker_running_set:<domain>:<worker_id>`. A job that had started (its `job_running:<domain>:<job_id>` marker carries a `run_id`) is finished with a synthetic `run_end` event (`status: failed`, `completion_reason: "worker offline (heartbeat expired)"`, the run's `retry_attempt`) pushed onto `run_events:<domain>`. The run-event loop records it like any other failure, so the job's `max_retries` decides whether it runs again and a final failure fires its alerts: a job with no retries is **not** rerun. A job with no `run_id` never started and goes straight back to the domain pending queue.
 
 2. **Dispatched-but-not-started jobs** — envelopes in `job_queue:<domain>:<worker_id>` were pushed by the scheduler but not yet consumed by the worker. Failover drains the entire per-worker queue and returns these envelopes to the domain pending queue, preserving their original priority and retry state. Without this step, these jobs would be silently lost.
 

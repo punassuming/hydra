@@ -393,7 +393,7 @@ Target specific workers using the `affinity` block:
 - **Retries** with configurable delay: `max_retries`, `retry_delay_seconds`
 - **Timeout** enforcement per job
 - **Concurrency control**: `MAX_CONCURRENCY` per worker; `bypass_concurrency` for priority jobs
-- **Failover**: scheduler requeues jobs from offline workers automatically
+- **Failover**: when a worker goes offline, jobs it had not started are requeued and started runs end `failed`, so each job's `max_retries` decides whether it runs again
 - **Dependency graph**: `depends_on` list; `GET /jobs/{job_id}/graph` returns full upstream/downstream graph
 - **Completion criteria**: match on exit codes, stdout/stderr contains/not-contains
 

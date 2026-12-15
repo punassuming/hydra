@@ -23,6 +23,9 @@ x-worker-python-base: &worker-python-base
       HYDRA_WORKER_UID: ${HYDRA_WORKER_UID:-10001}
       HYDRA_WORKER_GID: ${HYDRA_WORKER_GID:-10001}
   restart: unless-stopped
+  # Workers drain on SIGTERM for WORKER_SHUTDOWN_GRACE_SECONDS (default 25s)
+  # before cancelling jobs, so give them longer than Docker's 10s default.
+  stop_grace_period: 35s
   # Runs as the dedicated non-root identity worker/Dockerfile creates, with a
   # read-only root filesystem — jobs may only write under /tmp (the tmpfs
   # below) or an explicitly configured writable path (HYDRA_TEMP_DIR).
@@ -50,6 +53,9 @@ x-worker-go-base: &worker-go-base
       HYDRA_WORKER_UID: ${HYDRA_WORKER_UID:-10001}
       HYDRA_WORKER_GID: ${HYDRA_WORKER_GID:-10001}
   restart: unless-stopped
+  # Workers drain on SIGTERM for WORKER_SHUTDOWN_GRACE_SECONDS (default 25s)
+  # before cancelling jobs, so give them longer than Docker's 10s default.
+  stop_grace_period: 35s
   user: "${HYDRA_WORKER_UID:-10001}:${HYDRA_WORKER_GID:-10001}"
   read_only: true
   tmpfs:

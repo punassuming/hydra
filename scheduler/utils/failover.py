@@ -1,7 +1,6 @@
 import json
 import os
 import time
-from datetime import datetime, timezone
 from typing import List, Tuple
 
 from ..event_bus import event_bus
@@ -32,6 +31,45 @@ def find_offline_workers(ttl_seconds: int) -> List[Tuple[str, float]]:
 DEFAULT_JOB_PRIORITY = 5
 
 
+WORKER_OFFLINE_REASON = "worker offline (heartbeat expired)"
+
+
+def _as_float(value, default=None):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def worker_offline_run_end(domain: str, worker_id: str, job_id: str, running_info: dict) -> dict:
+    """A failed ``run_end`` event for a run whose worker died before reporting.
+
+    Pushed onto ``run_events:<domain>`` so the normal run-event path records
+    the failure and applies the job's retry policy. It carries no ``stdout``,
+    which tells the run-event loop to keep whatever output the worker had
+    streamed before it died.
+    """
+    try:
+        retry_attempt = int(running_info.get("retry_attempt") or 0)
+    except (TypeError, ValueError):
+        retry_attempt = 0
+    return {
+        "type": "run_end",
+        "run_id": running_info.get("run_id"),
+        "job_id": job_id,
+        "user": running_info.get("user", ""),
+        "domain": domain,
+        "worker_id": worker_id,
+        "status": "failed",
+        "returncode": None,
+        "completion_reason": WORKER_OFFLINE_REASON,
+        "end_ts": time.time(),
+        "start_ts": _as_float(running_info.get("started_ts")),
+        "retry_attempt": retry_attempt,
+        "failover": True,
+    }
+
+
 def _job_priority(db, job_id: str) -> float:
     """The job's configured priority, so a failed-over job keeps its place in
     the pending queue instead of being reset to the default. Falls back to the
@@ -50,8 +88,12 @@ def requeue_jobs_for_worker(domain_and_worker: str):
     Two categories of jobs need recovery:
 
     1. **Running jobs** – recorded in ``worker_running_set:<domain>:<worker_id>``.
-       These had their ``run_start`` event emitted; we mark them failed in MongoDB
-       and return them to the pending queue so they can be retried.
+       A job that had started (its ``job_running`` marker carries a ``run_id``)
+       is finished with a synthetic failed ``run_end`` event, so the run-event
+       loop records it and applies the job's own retry policy (``max_retries``)
+       exactly as for any other failure: it runs again only if retries remain,
+       and a final failure fires the job's alerts. A job with no ``run_id`` never
+       started and goes straight back to the pending queue.
 
     2. **Dispatched-but-not-started jobs** – sitting in the per-worker queue
        ``job_queue:<domain>:<worker_id>`` after the scheduler pushed them but before
@@ -65,30 +107,26 @@ def requeue_jobs_for_worker(domain_and_worker: str):
     set_key = f"worker_running_set:{domain}:{worker_id}"
     job_ids = r.smembers(set_key) or []
     if job_ids:
-        log.warning("Requeuing %d running job(s) from offline worker %s", len(job_ids), worker_id)
+        log.warning("Recovering %d running job(s) from offline worker %s", len(job_ids), worker_id)
         append_worker_op(
             domain=domain,
             worker_id=worker_id,
             op_type="failover",
-            message=f"Worker heartbeat expired; requeuing {len(job_ids)} running job(s)",
+            message=f"Worker heartbeat expired; recovering {len(job_ids)} running job(s)",
             details={"requeued_jobs": list(job_ids)},
         )
     for job_id in job_ids:
-        # Clean running markers and requeue
         running_info = r.hgetall(f"job_running:{domain}:{job_id}") or {}
         run_id = running_info.get("run_id")
-        if run_id:
-            db.job_runs.update_one(
-                {"_id": run_id, "status": "running"},
-                {
-                    "$set": {
-                        "status": "failed",
-                        "completion_reason": "worker offline; job requeued",
-                        "end_ts": datetime.now(timezone.utc),
-                    }
-                },
-            )
         r.delete(f"job_running:{domain}:{job_id}")
+        if run_id:
+            # The job had started: fail the run and let its retry policy decide.
+            r.rpush(f"run_events:{domain}", json.dumps(worker_offline_run_end(domain, worker_id, job_id, running_info)))
+            r.expire(f"run_events:{domain}", 24 * 3600)
+            r.srem(set_key, job_id)
+            event_bus.publish("job_run_lost", {"job_id": job_id, "run_id": run_id, "worker_id": worker_id, "domain": domain})
+            continue
+        # Never started: put it back in the pending queue.
         r.zadd(f"job_queue:{domain}:pending", {job_id: _job_priority(db, job_id)})
         r.hset(
             f"job_enqueue_meta:{domain}:{job_id}",

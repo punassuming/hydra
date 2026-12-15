@@ -809,13 +809,18 @@ def test_failover_drains_worker_queue():
          patch("scheduler.utils.failover.event_bus"):
         requeue_jobs_for_worker("prod:worker-a")
 
-    # Running job should be requeued with score 5
+    # The started run is failed through a run_end event (its retry policy
+    # decides whether it runs again); the unstarted envelope is requeued.
     zadd_calls = mock_r.zadd.call_args_list
     requeued_ids = {}
     for c in zadd_calls:
         requeued_ids.update(c.args[1] if c.args else c.kwargs.get("mapping", {}))
-    assert running_job_id in requeued_ids
+    assert running_job_id not in requeued_ids
     assert queued_job_id in requeued_ids
+    run_end_events = [
+        json.loads(c.args[1]) for c in mock_r.rpush.call_args_list if c.args and c.args[0] == "run_events:prod"
+    ]
+    assert [e["run_id"] for e in run_end_events] == ["run-abc"]
 
     # Per-worker queue should be deleted after drain
     mock_r.delete.assert_any_call("job_queue:prod:worker-a")
@@ -1214,15 +1219,15 @@ def test_normalize_affinity_sql_sensor_end_to_end_with_passes_affinity():
 
 
 def test_failover_requeues_running_job_with_its_own_priority():
-    """A failed-over running job keeps its configured priority instead of being
-    reset to the default of 5."""
+    """A failed-over job that never started keeps its configured priority
+    instead of being reset to the default of 5."""
     from unittest.mock import MagicMock, patch
 
     from scheduler.utils.failover import requeue_jobs_for_worker
 
     mock_r = MagicMock()
     mock_r.smembers.return_value = {"job-hi"}
-    mock_r.hgetall.return_value = {"run_id": "run-1"}
+    mock_r.hgetall.return_value = {}  # dispatched and claimed, but never started
     mock_r.lrange.return_value = []
     mock_db = MagicMock()
     mock_db.job_definitions.find_one.return_value = {"priority": 9}
@@ -1243,7 +1248,7 @@ def test_failover_falls_back_to_default_priority_when_lookup_fails():
 
     mock_r = MagicMock()
     mock_r.smembers.return_value = {"job-x"}
-    mock_r.hgetall.return_value = {"run_id": "run-1"}
+    mock_r.hgetall.return_value = {}  # never started
     mock_r.lrange.return_value = []
     mock_db = MagicMock()
     mock_db.job_definitions.find_one.side_effect = RuntimeError("mongo down")
@@ -1295,3 +1300,64 @@ def test_failover_requeue_without_params_writes_no_params_field():
     mock_r = _failover_with_queued_envelope({"job_id": "job-q", "job": {"priority": 5}})
     meta_calls = [c for c in mock_r.hset.call_args_list if c.args and c.args[0] == "job_enqueue_meta:prod:job-q"]
     assert "params" not in meta_calls[0].kwargs["mapping"]
+
+
+def test_failover_fails_a_started_run_so_its_retry_policy_decides():
+    """A run that had started on a worker that died is not blindly requeued:
+    failover emits a failed run_end carrying the run's retry attempt, and the
+    run-event loop applies the job's max_retries to it."""
+    import json
+    from unittest.mock import MagicMock, patch
+
+    from scheduler.utils.failover import WORKER_OFFLINE_REASON, requeue_jobs_for_worker
+
+    mock_r = MagicMock()
+    mock_r.smembers.return_value = {"job-started"}
+    mock_r.hgetall.return_value = {"run_id": "run-9", "started_ts": "100.5", "retry_attempt": "1", "user": "ann"}
+    mock_r.lrange.return_value = []
+
+    with patch("scheduler.utils.failover.get_redis", return_value=mock_r), \
+         patch("scheduler.utils.failover.get_db", return_value=MagicMock()), \
+         patch("scheduler.utils.failover.append_worker_op"), \
+         patch("scheduler.utils.failover.event_bus"):
+        requeue_jobs_for_worker("prod:worker-a")
+
+    assert not [c for c in mock_r.zadd.call_args_list if c.args and c.args[0] == "job_queue:prod:pending"]
+    pushed = [json.loads(c.args[1]) for c in mock_r.rpush.call_args_list if c.args and c.args[0] == "run_events:prod"]
+    assert len(pushed) == 1
+    event = pushed[0]
+    assert event["type"] == "run_end"
+    assert event["run_id"] == "run-9"
+    assert event["job_id"] == "job-started"
+    assert event["status"] == "failed"
+    assert event["completion_reason"] == WORKER_OFFLINE_REASON
+    assert event["retry_attempt"] == 1
+    assert event["start_ts"] == 100.5
+    assert event["worker_id"] == "worker-a"
+    assert "stdout" not in event
+    mock_r.srem.assert_any_call("worker_running_set:prod:worker-a", "job-started")
+    mock_r.delete.assert_any_call("job_running:prod:job-started")
+
+
+def test_failover_run_end_goes_through_the_retry_policy():
+    """The synthetic run_end is handled like any failed run: retried while
+    max_retries allows, with the next attempt number."""
+    from unittest.mock import MagicMock, patch
+
+    from scheduler import run_events
+    from scheduler.utils.failover import worker_offline_run_end
+
+    event = worker_offline_run_end("prod", "worker-a", "job-r", {"run_id": "run-r", "retry_attempt": "0"})
+    db = MagicMock()
+    db.job_runs.find_one.return_value = {"status": "running", "start_ts": None}
+    db.job_runs.update_one.return_value = MagicMock(matched_count=1)
+    db.job_definitions.find_one.return_value = {"max_retries": 2, "retry_delay_seconds": 0, "priority": 6}
+
+    with patch.object(run_events, "get_db", return_value=db), \
+         patch.object(run_events, "append_worker_op"), \
+         patch.object(run_events, "_enqueue_job_for_retry") as retry:
+        run_events._handle_run_end(event)
+
+    retry.assert_called_once()
+    assert retry.call_args.kwargs["job_id"] == "job-r"
+    assert retry.call_args.kwargs["retry_attempt"] == 1
