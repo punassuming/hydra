@@ -77,6 +77,11 @@ def ensure_indexes() -> None:
     db.job_runs.create_index([("job_id", 1), ("start_ts", -1)])
     # Retention purge range-deletes by start_ts across all domains.
     db.job_runs.create_index([("start_ts", 1)])
+    # The run queue's reconcile pass (utils/run_queue.py): pending runs by queue time, dispatched runs by
+    # dispatch time, and a lost worker's dispatched runs.
+    db.job_runs.create_index([("domain", 1), ("status", 1), ("enqueued_ts", 1)])
+    db.job_runs.create_index([("domain", 1), ("status", 1), ("dispatched_ts", 1)])
+    db.job_runs.create_index([("worker_id", 1), ("status", 1)])
     # Full output of runs whose run document holds a clipped copy (utils/run_logs.py).
     run_logs.ensure_indexes(db)
 

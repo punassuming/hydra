@@ -291,7 +291,7 @@ GET /health/orchestration
 Example responses:
 
 ```json
-{"status": "ok", "age_seconds": 3.2, "loops": ["scheduling", "failover", "schedule_trigger", "run_event", "timeout", "sla", "backfill"]}
+{"status": "ok", "age_seconds": 3.2, "loops": ["scheduling", "failover", "schedule_trigger", "run_event", "timeout", "sla", "reconcile"]}
 {"status": "stale", "age_seconds": 45.1, "loops": [...]}
 {"status": "unknown", "message": "No orchestrator heartbeat found. ..."}
 ```
@@ -364,20 +364,25 @@ stateDiagram-v2
 
 | State | Redis keys present | MongoDB run status | How it ends |
 |---|---|---|---|
-| **pending** | `job_queue:<domain>:pending` entry | — (no run doc yet) | Worker found → dispatched; or removed |
-| **dispatched** | `job_queue:<domain>:<worker_id>` envelope | — (no run doc yet) | Worker BLPOP → running; or failover → pending |
+| **pending** | run id in `job_queue:<domain>:pending` (or `run_delayed:<domain>` until `not_before`) | `pending` | Worker found → dispatched; or removed |
+| **dispatched** | `job_queue:<domain>:<worker_id>` envelope carrying `run_id` | `dispatched` (with `worker_id`, `dispatched_ts`) | Worker BLPOP → running; or failover/reconcile → pending |
 | **running** | `job_running:<domain>:<job_id>`, `worker_running_set` entry | `running` | Job completes/fails → success/failed/timed_out |
 | **timed_out** | none (cleared on timeout kill) | `failed` (timeout) | Timeout enforcement sends kill signal |
 | **orphaned / failover-eligible** | Running keys present, heartbeat expired | `running` → `failed` via a synthetic `run_end` | `failover_loop` detects heartbeat expiry → retry policy decides |
-| **requeued** | Back in `job_queue:<domain>:pending` | Prior run marked `failed` | Next dispatch cycle picks it up |
+| **requeued** | Back in `job_queue:<domain>:pending` | Same run doc back to `pending` (`requeue_reason` set) | Next dispatch cycle picks it up |
 
-### Requeue metadata
+### Run records at enqueue
 
-Every job in the pending queue has an associated `job_enqueue_meta:<domain>:<job_id>` hash with:
-- `enqueued_ts` — Unix timestamp when this queue entry was created.
-- `reason` — Why this job entered (or re-entered) the queue: `immediate`, `schedule`, `retry`, `failover_requeue`, `no_worker`, `worker_detached`, etc.
-- `retry_attempt` — Retry counter (incremented by the worker on retry).
-- `no_worker_count` — How many times the dispatch loop has found no eligible worker for this job. Used for starvation detection and surfaced in queue/pressure APIs.
+Every trigger writes a `job_runs` document with status `pending` **before** anything goes to Redis, so a queued run survives a Redis restart or a lost queue entry. The doc carries:
+- `enqueued_ts` — when the run was queued.
+- `enqueue_reason` — why: `immediate`, `schedule`, `retry`, `dependency`, `artifact`, `backfill`, etc. A run that went back to the queue also has `requeue_reason` (`failover_requeue`, `worker_detached`, `reconcile_*`).
+- `retry_attempt`, `retry_of` — retry counter and the failed run this retry follows.
+- `not_before` — for a delayed run (a retry with backoff), the earliest dispatch time. Such a run waits in `run_delayed:<domain>` (sorted set, score = due epoch) until `run_reconcile_loop` promotes it.
+- `tick_ts` / `scheduled_ts` / `execution_date` — the schedule tick the run is for; passed to the run as `HYDRA_SCHEDULED_TS` and `HYDRA_EXECUTION_DATE`.
+- `params` — per-run parameters.
+- `no_worker_count` — how many times the dispatch loop found no eligible worker for this run. Used for starvation detection and surfaced in queue/pressure APIs.
+
+Redis holds only the run id. `run_reconcile_loop` re-queues a `pending` run with no Redis entry after `HYDRA_RECONCILE_PENDING_SECONDS` (default 60) and returns a `dispatched` run that its worker does not hold to `pending` after `HYDRA_RECONCILE_DISPATCHED_SECONDS` (default 600). Entries left by an older scheduler (job ids with a `job_enqueue_meta:<domain>:<job_id>` hash, and `backfill_queue` items) are adopted into run docs.
 
 ### No-worker starvation detection
 
@@ -459,9 +464,10 @@ Jobs with `bypass_concurrency: true` skip the normal capacity check during worke
 
 | Key Pattern | Owner | Purpose |
 |---|---|---|
-| `job_queue:<domain>:pending` | Scheduler (write) / Scheduler (read) | Pending jobs waiting for dispatch (sorted set, score = priority) |
+| `job_queue:<domain>:pending` | Scheduler (write) / Scheduler (read) | Run ids waiting for dispatch (sorted set, score = priority); the run itself is a `pending` doc in `job_runs` |
+| `run_delayed:<domain>` | Scheduler | Run ids not due yet (retry backoff; sorted set, score = due epoch) |
 | `job_queue:<domain>:<worker_id>` | Scheduler (write) / Worker (read) | Per-worker dispatch queue (list of job envelopes) |
-| `job_enqueue_meta:<domain>:<job_id>` | Scheduler | Metadata for each pending job: `enqueued_ts`, `reason`, `retry_attempt`, `no_worker_count` |
+| `job_enqueue_meta:<domain>:<job_id>` | Scheduler (legacy) | Left by schedulers before v0.4; adopted into a run doc when its entry is popped |
 | `workers:<domain>:<worker_id>` | Worker | Registration metadata + heartbeat |
 | `worker_heartbeats:<domain>` | Worker | Heartbeat timestamps (sorted set) |
 | `worker_running_set:<domain>:<worker_id>` | Worker | Set of currently running job IDs |
@@ -539,7 +545,7 @@ Workers maintain a persistent cache directory for source workspaces. Cache entri
 
 | State | Meaning |
 |---|---|
-| `pending` | Job has been enqueued in `job_queue:<domain>:pending` but not yet dispatched to a worker. |
+| `pending` | A run doc exists and its id is queued in `job_queue:<domain>:pending` (or `run_delayed:<domain>`), not yet dispatched to a worker. |
 | `dispatched` | Scheduler has pushed the job envelope to `job_queue:<domain>:<worker_id>`; the worker has not yet acknowledged execution start. |
 | `running` | Worker emitted `run_start`; execution is in progress. |
 | `success` | Worker emitted `run_end` with `status: success`. **Terminal.** |
@@ -555,7 +561,7 @@ pending → dispatched → running → success
                                → failed
                                → timed_out
 
-failed / timed_out → (re-enqueued as a new run with a fresh run_id)
+failed / timed_out → (retry: a new pending run with a fresh run_id, `retry_of` = the failed run, delayed by the backoff)
 ```
 
 Retries and failover always create a **new** run document with a new `run_id`.  The original run document is preserved in its terminal state so the full history of attempts is available in MongoDB.

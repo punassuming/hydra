@@ -37,6 +37,10 @@ def test_ensure_indexes_creates_expected_job_runs_indexes():
     assert [("status", 1)] in created_keys
     assert [("job_id", 1), ("start_ts", -1)] in created_keys
     assert [("start_ts", 1)] in created_keys
+    # The run queue's reconcile pass (scheduler/utils/run_queue.py).
+    assert [("domain", 1), ("status", 1), ("enqueued_ts", 1)] in created_keys
+    assert [("domain", 1), ("status", 1), ("dispatched_ts", 1)] in created_keys
+    assert [("worker_id", 1), ("status", 1)] in created_keys
 
 
 def test_ensure_indexes_creates_run_logs_indexes():
@@ -88,4 +92,4 @@ def test_ensure_indexes_survives_pre_existing_duplicate_data():
 
     # The non-unique performance indexes still get created regardless.
     created_keys = [keys for keys, _unique in db.job_runs.created]
-    assert len(created_keys) == 6
+    assert len(created_keys) == 9

@@ -330,7 +330,9 @@ def worker_main(shutdown_event: threading.Event | None = None):
             _incremented = True
             add_active_job(worker_id, job_id)
             _active_job_added = True
-            run_id = uuid.uuid4().hex
+            # The scheduler records every run before dispatching it and sends its id; an envelope from an older
+            # scheduler has none, so make one up.
+            run_id = str(envelope.get("run_id") or "") or uuid.uuid4().hex
             retries_remaining = int(job.get("retries", 0))
             retry_attempt = int(envelope.get("retry_attempt", 0))
             started_ts = time.time()

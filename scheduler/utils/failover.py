@@ -6,8 +6,8 @@ from typing import List, Tuple
 from ..event_bus import event_bus
 from ..mongo_client import get_db
 from ..redis_client import get_redis
+from . import run_queue
 from .logging import setup_logging
-from .requeue import requeue_meta
 from .worker_ops import append_worker_op
 
 log = setup_logging("scheduler.failover")
@@ -110,16 +110,21 @@ def worker_offline_run_end(domain: str, worker_id: str, job_id: str, running_inf
     }
 
 
-def _job_priority(db, job_id: str) -> float:
-    """The job's configured priority, so a failed-over job keeps its place in
-    the pending queue instead of being reset to the default. Falls back to the
-    default if the definition is gone or Mongo is unreachable -- failover must
-    still requeue the job."""
-    try:
-        doc = db.job_definitions.find_one({"_id": job_id}, {"priority": 1}) or {}
-        return float(doc.get("priority", DEFAULT_JOB_PRIORITY))
-    except Exception:
-        return float(DEFAULT_JOB_PRIORITY)
+def _requeue_unstarted(r, db, domain: str, worker_id: str, job_id: str) -> None:
+    """Return the dispatched runs of ``job_id`` on a lost worker to pending (or queue a new run, for a worker
+    that took its envelope from an older scheduler and so has no run record)."""
+    returned = 0
+    for doc in db.job_runs.find(
+        {"job_id": job_id, "worker_id": worker_id, "status": run_queue.DISPATCHED},
+        {"_id": 1},
+    ):
+        if run_queue.return_to_pending(r, db, doc["_id"], "failover_requeue"):
+            returned += 1
+    if returned:
+        return
+    job = db.job_definitions.find_one({"_id": job_id})
+    if job:
+        run_queue.enqueue_run(r, db, job, reason="failover_requeue", domain=domain)
 
 
 def requeue_jobs_for_worker(domain_and_worker: str):
@@ -138,8 +143,9 @@ def requeue_jobs_for_worker(domain_and_worker: str):
     2. **Dispatched-but-not-started jobs** – sitting in the per-worker queue
        ``job_queue:<domain>:<worker_id>`` after the scheduler pushed them but before
        the worker's BLPOP consumed them.  Without this drain, those envelopes are
-       silently lost when the worker dies.  We move them back to the domain pending
-       queue preserving their original priority and enqueue metadata.
+       silently lost when the worker dies.  Their runs go back to pending with their
+       params; so does any other run still dispatched to the worker (one it took
+       while at capacity and held in memory).
     """
     r = get_redis()
     db = get_db()
@@ -168,13 +174,8 @@ def requeue_jobs_for_worker(domain_and_worker: str):
             r.srem(set_key, job_id)
             event_bus.publish("job_run_lost", {"job_id": job_id, "run_id": run_id, "worker_id": worker_id, "domain": domain})
             continue
-        # Never started: put it back in the pending queue.
-        r.zadd(f"job_queue:{domain}:pending", {job_id: _job_priority(db, job_id)})
-        r.hset(
-            f"job_enqueue_meta:{domain}:{job_id}",
-            mapping={"enqueued_ts": time.time(), "reason": "failover_requeue"},
-        )
-        r.expire(f"job_enqueue_meta:{domain}:{job_id}", 24 * 3600)
+        # Never started: its run goes back to the pending queue.
+        _requeue_unstarted(r, db, domain, worker_id, job_id)
         r.srem(set_key, job_id)
         event_bus.publish("job_requeued", {"job_id": job_id, "worker_id": worker_id, "domain": domain})
 
@@ -193,20 +194,19 @@ def requeue_jobs_for_worker(domain_and_worker: str):
             r.expire(dead_letter_key, 7 * 24 * 3600)
             continue
         job_id = envelope.get("job_id")
-        if not job_id:
+        if not job_id and not envelope.get("run_id"):
             log.error("Envelope without job_id moved to %s during failover: %r", dead_letter_key, raw)
             r.rpush(dead_letter_key, raw)
             r.expire(dead_letter_key, 7 * 24 * 3600)
             continue
-        priority = float((envelope.get("job") or {}).get("priority", 5))
-        r.zadd(f"job_queue:{domain}:pending", {job_id: priority})
-        r.hset(
-            f"job_enqueue_meta:{domain}:{job_id}",
-            mapping=requeue_meta(envelope, "failover_requeue"),
-        )
-        r.expire(f"job_enqueue_meta:{domain}:{job_id}", 24 * 3600)
+        run_queue.requeue_envelope(r, db, domain, envelope, "failover_requeue")
         drained_count += 1
         event_bus.publish("job_requeued", {"job_id": job_id, "worker_id": worker_id, "domain": domain})
+    # A worker can take an envelope while at capacity and hold it in memory until a slot frees; those runs are
+    # in neither place above. Anything still dispatched to the lost worker goes back to pending.
+    for doc in db.job_runs.find({"worker_id": worker_id, "domain": domain, "status": run_queue.DISPATCHED}, {"_id": 1}):
+        if run_queue.return_to_pending(r, db, doc["_id"], "failover_requeue"):
+            drained_count += 1
     if drained_count:
         log.warning(
             "Drained %d dispatched-but-not-started envelope(s) from offline worker %s queue",

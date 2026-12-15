@@ -11,6 +11,7 @@ from .event_bus import event_bus
 from .models.job_definition import ScheduleConfig
 from .mongo_client import get_db
 from .redis_client import get_redis
+from .utils import run_queue
 from .utils.affinity import normalize_affinity, passes_affinity
 from .utils.auth import get_domain_token_hash
 from .utils.encryption import decrypt_payload
@@ -228,11 +229,34 @@ def list_online_workers(ttl_seconds: int, domain: str, respect_capacity: bool = 
     return workers
 
 
+def _load_popped_run(r, db, domain: str, member: str):
+    """The pending run behind a member popped from the due set, with its job: ``(run, job)`` or ``(None, None)``.
+
+    A member is a run id. A job id left by a scheduler from before run documents is adopted as a new run.
+    """
+    run = db.job_runs.find_one({"_id": member})
+    if run is None:
+        job = db.job_definitions.find_one({"_id": member})
+        if not job:
+            log.error("Popped %s from the %s queue, which is neither a run nor a job; skipping", member, domain)
+            return None, None
+        return run_queue.adopt_legacy_entry(r, db, job.get("domain", domain), job), job
+    if run.get("status") != run_queue.PENDING:
+        # Claimed by another scheduler, started by a late worker, or cancelled: nothing to do.
+        return None, None
+    job = db.job_definitions.find_one({"_id": run.get("job_id")})
+    if not job:
+        log.error("Run %s belongs to job %s, which no longer exists; dropping it", member, run.get("job_id"))
+        db.job_runs.delete_one({"_id": member, "status": run_queue.PENDING})
+        return None, None
+    return run, job
+
+
 def scheduling_loop(stop_event: threading.Event):
     r = get_redis()
     db = get_db()
     ttl = int(os.getenv("SCHEDULER_HEARTBEAT_TTL", "10"))
-    # After this many consecutive no-worker cycles for a single job, log a
+    # After this many consecutive no-worker cycles for a single run, log a
     # starvation warning so operators know the job is blocked.
     starvation_warn_threshold = int(os.getenv("SCHEDULER_STARVATION_WARN_THRESHOLD", "5"))
     # Hard cap on how many bypass_concurrency jobs a single worker may carry
@@ -242,42 +266,31 @@ def scheduling_loop(stop_event: threading.Event):
     while not stop_event.is_set():
         try:
             domains = list(r.smembers("hydra:domains") or []) or ["prod"]
-            pending_keys = [f"job_queue:{d}:pending" for d in domains]
+            pending_keys = [run_queue.pending_key(d) for d in domains]
             popped = r.bzpopmax(pending_keys, timeout=2)
             if not popped:
                 continue
-            key, job_id, _score = popped
+            key, member, _score = popped
             domain = key.split(":")[1] if ":" in key else "prod"
-            job = db.job_definitions.find_one({"_id": job_id})
-            if not job:
-                log.error("Received job_id %s with no definition; skipping", job_id)
+            run, job = _load_popped_run(r, db, domain, member)
+            if run is None:
                 continue
-            domain = job.get("domain", domain)
+            run_id = run["_id"]
+            job_id = job["_id"]
+            domain = run.get("domain") or job.get("domain", domain)
+            priority = run_queue.job_priority(job)
             bypass_concurrency = bool(job.get("bypass_concurrency", False))
-            meta_key = f"job_enqueue_meta:{domain}:{job_id}"
-            meta = r.hgetall(meta_key) or {}
-            enqueued_ts = float(meta.get("enqueued_ts", time.time()))
-            enqueue_reason = meta.get("reason")
-            retry_attempt = int(meta.get("retry_attempt", 0))
-            no_worker_count = int(meta.get("no_worker_count", 0))
-            params_raw = meta.get("params")
-            r.delete(meta_key)
+            enqueue_reason = run.get("enqueue_reason")
+            retry_attempt = int(run.get("retry_attempt") or 0)
+            no_worker_count = int(run.get("no_worker_count") or 0)
 
-            # overlap_policy=queue: wait while the previous run of this job is still executing (not a starvation
-            # condition, so no_worker_count is untouched); the entry goes back to the queue and is retried.
-            if (job.get("schedule") or {}).get("overlap_policy") == "queue" and r.exists(f"job_running:{domain}:{job_id}"):
-                r.zadd(f"job_queue:{domain}:pending", {job_id: float(job.get("priority", 5))})
-                held_meta: dict = {
-                    "enqueued_ts": enqueued_ts,
-                    "reason": enqueue_reason or "overlap_queue",
-                    "no_worker_count": no_worker_count,
-                }
-                if retry_attempt:
-                    held_meta["retry_attempt"] = str(retry_attempt)
-                if params_raw:
-                    held_meta["params"] = params_raw
-                r.hset(meta_key, mapping=held_meta)
-                r.expire(meta_key, 24 * 3600)
+            # overlap_policy=queue: wait while another run of this job is dispatched or executing (not a starvation
+            # condition, so no_worker_count is untouched); the run goes back to the queue and is retried.
+            if (job.get("schedule") or {}).get("overlap_policy") == "queue" and (
+                run_queue.open_run(db, job_id, run_queue.ACTIVE_STATES, exclude=run_id) is not None
+                or r.exists(f"job_running:{domain}:{job_id}")
+            ):
+                r.zadd(run_queue.pending_key(domain), {run_id: priority})
                 time.sleep(1)
                 continue
 
@@ -327,29 +340,29 @@ def scheduling_loop(stop_event: threading.Event):
                     )
                 else:
                     log.warning("No eligible worker for job %s; requeuing (no_worker_count=%d)", job_id, no_worker_count)
-                r.zadd(f"job_queue:{domain}:pending", {job_id: float(job.get("priority", 5))})
-                new_meta: dict = {
-                    "enqueued_ts": enqueued_ts,
-                    "reason": enqueue_reason or "no_worker",
-                    "no_worker_count": no_worker_count,
-                }
-                if params_raw:
-                    new_meta["params"] = params_raw
-                r.hset(meta_key, mapping=new_meta)
-                r.expire(meta_key, 24 * 3600)
+                db.job_runs.update_one(
+                    {"_id": run_id, "status": run_queue.PENDING}, {"$set": {"no_worker_count": no_worker_count}}
+                )
+                r.zadd(run_queue.pending_key(domain), {run_id: priority})
                 event_bus.publish(
                     "job_pending",
-                    {"job_id": job_id, "reason": "no_worker", "domain": domain, "no_worker_count": no_worker_count},
+                    {
+                        "job_id": job_id,
+                        "run_id": run_id,
+                        "reason": "no_worker",
+                        "domain": domain,
+                        "no_worker_count": no_worker_count,
+                    },
                 )
                 time.sleep(1)
                 continue
             wid = worker["worker_id"]
+            claimed = run_queue.claim_run(db, run_id, wid)
+            if not claimed:
+                log.info("Run %s of job %s was claimed elsewhere before dispatch; skipping", run_id, job_id)
+                continue
             dispatched_job = _resolve_credential_refs(job, db)
-            try:
-                params = json.loads(params_raw) if params_raw else {}
-            except (json.JSONDecodeError, TypeError):
-                log.warning("Invalid params JSON for job %s; using empty params", job_id)
-                params = {}
+            params = run_queue.run_params(job, claimed)
 
             # Warn when dispatching a bypass_concurrency job to a worker that is
             # already at or above its normal concurrency limit.
@@ -367,15 +380,19 @@ def scheduling_loop(stop_event: threading.Event):
                     )
 
             envelope = {
+                "run_id": run_id,
                 "job_id": job_id,
                 "domain": domain,
                 "job": _json_ready(dispatched_job),
-                "enqueued_ts": enqueued_ts,
+                "enqueued_ts": run_queue.to_epoch(claimed.get("enqueued_ts")) or time.time(),
                 "dispatch_ts": time.time(),
                 "enqueue_reason": enqueue_reason,
                 "retry_attempt": retry_attempt,
                 "params": params,
             }
+            scheduled_epoch = run_queue.to_epoch(claimed.get("tick_ts"))
+            if scheduled_epoch is not None:
+                envelope["scheduled_ts"] = scheduled_epoch
             r.rpush(f"job_queue:{domain}:{wid}", json.dumps(envelope))
             append_worker_op(
                 domain=domain,
@@ -384,22 +401,23 @@ def scheduling_loop(stop_event: threading.Event):
                 message=f"Job {job_id} dispatched",
                 details={
                     "job_id": job_id,
+                    "run_id": run_id,
                     "bypass_concurrency": bypass_concurrency,
                     "enqueue_reason": enqueue_reason,
                     "no_worker_count": no_worker_count,
                 },
             )
-            # Mark a pending run exists (worker updates on start)
             event_bus.publish(
                 "job_dispatched",
                 {
                     "job_id": job_id,
+                    "run_id": run_id,
                     "worker_id": wid,
                     "domain": domain,
                     "bypass_concurrency": bypass_concurrency,
                 },
             )
-            log.info("Dispatched job %s to worker %s (bypass_concurrency=%s)", job_id, wid, bypass_concurrency)
+            log.info("Dispatched run %s of job %s to worker %s (bypass_concurrency=%s)", run_id, job_id, wid, bypass_concurrency)
         except Exception as e:
             log.exception("Error in scheduling loop: %s", e)
             time.sleep(1)
@@ -417,11 +435,11 @@ def failover_loop(stop_event: threading.Event):
 
 
 def _trigger_job(r, db, domain: str, job: dict, now: datetime) -> int:
-    """Fire one due cron/interval job according to its misfire and overlap policies. Returns entries queued (0 or 1).
+    """Fire one due cron/interval job according to its misfire and overlap policies. Returns runs queued.
 
-    The planner is shared with the lite edition (``plan_ticks``/``select_ticks``). The pending queue holds one entry
-    per job id, so a ``catch_up`` backlog is replayed one tick per loop pass: the first selected tick is queued now and
-    the schedule is left pointing at the next one.
+    The planner is shared with the lite edition (``plan_ticks``/``select_ticks``). Each selected tick becomes its
+    own pending run carrying the tick as ``tick_ts``, so a ``catch_up`` backlog is queued in one pass and every
+    run knows which period it is for (``HYDRA_SCHEDULED_TS`` / ``HYDRA_EXECUTION_DATE``).
     """
     schedule_doc = job.get("schedule") or {}
     next_run_at = schedule_doc.get("next_run_at")
@@ -430,9 +448,6 @@ def _trigger_job(r, db, domain: str, job: dict, now: datetime) -> int:
     schedule = ScheduleConfig.model_validate(schedule_doc)
     ticks, next_schedule = plan_ticks(schedule, now)
     run_ticks, dropped = select_ticks(schedule, ticks, now)
-    if schedule.misfire_policy == "catch_up" and len(run_ticks) > 1:
-        next_schedule = next_schedule.model_copy(update={"next_run_at": run_ticks[1]})
-        run_ticks = run_ticks[:1]
     updated = db.job_definitions.find_one_and_update(
         {"_id": job["_id"], "schedule.next_run_at": next_run_at},
         {"$set": {"schedule": next_schedule.model_dump(by_alias=True)}},
@@ -450,22 +465,22 @@ def _trigger_job(r, db, domain: str, job: dict, now: datetime) -> int:
             dropped[-1].isoformat(),
         )
     queued = 0
-    priority = int(job.get("priority", 5))
-    pending_key = f"job_queue:{domain}:pending"
-    for _tick in run_ticks:
+    for tick in run_ticks:
         if schedule.overlap_policy == "skip" and (
-            r.zscore(pending_key, job["_id"]) is not None or r.exists(f"job_running:{domain}:{job['_id']}")
+            run_queue.open_run(db, job["_id"]) is not None or r.exists(f"job_running:{domain}:{job['_id']}")
         ):
             log.info("Job %s: tick skipped by overlap_policy=skip (previous run still pending or running)", job["_id"])
             event_bus.publish("job_tick_skipped", {"job_id": job["_id"], "domain": domain, "reason": "overlap"})
             continue
-        r.zadd(pending_key, {job["_id"]: priority})
+        run_id = run_queue.enqueue_run(r, db, job, reason="schedule", domain=domain, tick_ts=tick)
         queued += 1
         event_bus.publish(
             "job_scheduled",
             {
                 "job_id": job["_id"],
+                "run_id": run_id,
                 "mode": schedule.mode,
+                "scheduled_ts": run_queue.to_datetime(tick).isoformat() if run_queue.to_datetime(tick) else None,
                 "next_run_at": next_schedule.next_run_at.isoformat() if next_schedule.next_run_at else None,
                 "domain": domain,
             },
@@ -728,112 +743,64 @@ def timeout_enforcement_loop(stop_event: threading.Event):
         time.sleep(5)
 
 
-def backfill_dispatch_loop(stop_event: threading.Event):
-    """Process backfill queue items and dispatch them to available workers.
+def _adopt_legacy_backfill(r, db, domain: str, limit: int = 1000) -> int:
+    """Turn items an older scheduler left on ``backfill_queue:<domain>`` into pending backfill runs."""
+    adopted = 0
+    key = f"backfill_queue:{domain}"
+    for _ in range(limit):
+        raw = r.lpop(key)
+        if raw is None:
+            break
+        try:
+            item = json.loads(raw)
+        except (TypeError, ValueError):
+            log.warning("Dropping a backfill item that is not JSON: %r", raw)
+            continue
+        job = db.job_definitions.find_one({"_id": item.get("job_id")}) if item.get("job_id") else None
+        if not job or not item.get("execution_date"):
+            continue
+        run_queue.enqueue_run(
+            r,
+            db,
+            job,
+            reason="backfill",
+            domain=job.get("domain", domain),
+            params={"HYDRA_IS_BACKFILL": "true"},
+            execution_date=str(item["execution_date"]),
+        )
+        adopted += 1
+    return adopted
 
-    Each item in ``backfill_queue:{domain}`` (a Redis list) is a JSON object
-    with ``job_id``, ``execution_date``, ``priority``, and ``domain``.  For
-    each item, the loop selects an available worker using the same affinity and
-    capacity rules as the main scheduling loop, then pushes a job envelope to
-    the worker's queue with ``HYDRA_EXECUTION_DATE`` and ``HYDRA_IS_BACKFILL``
-    injected as runtime parameters (env vars).
+
+def run_reconcile_loop(stop_event: threading.Event):
+    """Keep Redis in step with the run documents (see ``run_queue.reconcile_domain``).
+
+    Each pass moves retries whose delay is over onto the due queue, re-queues pending runs Redis lost, returns
+    dispatched runs no worker holds to pending, and adopts backfill items an older scheduler left behind.
     """
     r = get_redis()
     db = get_db()
-    ttl = int(os.getenv("SCHEDULER_HEARTBEAT_TTL", "10"))
-    log.info("Backfill dispatch loop started (heartbeat TTL=%ss)", ttl)
+    interval = float(os.getenv("HYDRA_RECONCILE_INTERVAL_SECONDS", "2"))
+    pending_stale = float(os.getenv("HYDRA_RECONCILE_PENDING_SECONDS", "60"))
+    dispatched_stale = float(os.getenv("HYDRA_RECONCILE_DISPATCHED_SECONDS", "600"))
+    log.info(
+        "Run reconcile loop started (every %.0fs; pending after %.0fs, dispatched after %.0fs)",
+        interval,
+        pending_stale,
+        dispatched_stale,
+    )
     while not stop_event.is_set():
         try:
             domains = list(r.smembers("hydra:domains") or []) or ["prod"]
-            backfill_keys = [f"backfill_queue:{d}" for d in domains]
-            popped = r.blpop(backfill_keys, timeout=2)
-            if not popped:
-                continue
-            _key, raw = popped
-            try:
-                item = json.loads(raw)
-            except Exception:
-                log.warning("Invalid backfill queue item (not JSON): %s", raw)
-                continue
-
-            job_id = item.get("job_id", "")
-            execution_date = item.get("execution_date", "")
-            domain = item.get("domain", "prod")
-
-            if not job_id or not execution_date:
-                log.warning("Backfill item missing job_id or execution_date; skipping")
-                continue
-
-            job = db.job_definitions.find_one({"_id": job_id})
-            if not job:
-                log.error("Backfill: job_id %s not found; skipping date %s", job_id, execution_date)
-                continue
-
-            domain = job.get("domain", domain)
-            bypass_concurrency = bool(job.get("bypass_concurrency", False))
-
-            job = normalize_affinity(job)
-            candidates = [
-                w for w in list_online_workers(ttl, domain, respect_capacity=not bypass_concurrency) if passes_affinity(job, w)
-            ]
-            worker = select_best_worker(candidates)
-            if not worker:
-                # No worker available; put the item back at the front of the queue and back off.
-                log.warning(
-                    "Backfill: no eligible worker for job %s date %s; requeuing",
-                    job_id,
-                    execution_date,
+            for domain in domains:
+                _adopt_legacy_backfill(r, db, domain)
+                run_queue.reconcile_domain(
+                    r,
+                    db,
+                    domain,
+                    pending_stale_seconds=pending_stale,
+                    dispatched_stale_seconds=dispatched_stale,
                 )
-                r.lpush(f"backfill_queue:{domain}", raw)
-                time.sleep(2)
-                continue
-
-            wid = worker["worker_id"]
-            dispatched_job = _resolve_credential_refs(job, db)
-            enqueued_ts = time.time()
-            envelope = {
-                "job_id": job_id,
-                "domain": domain,
-                "job": _json_ready(dispatched_job),
-                "enqueued_ts": enqueued_ts,
-                "dispatch_ts": time.time(),
-                "enqueue_reason": "backfill",
-                "retry_attempt": 0,
-                "params": {
-                    "HYDRA_EXECUTION_DATE": execution_date,
-                    "HYDRA_IS_BACKFILL": "true",
-                },
-            }
-            r.rpush(f"job_queue:{domain}:{wid}", json.dumps(envelope))
-            append_worker_op(
-                domain=domain,
-                worker_id=wid,
-                op_type="dispatch",
-                message=f"Backfill job {job_id} dispatched (date={execution_date})",
-                details={
-                    "job_id": job_id,
-                    "execution_date": execution_date,
-                    "enqueue_reason": "backfill",
-                    "bypass_concurrency": bypass_concurrency,
-                },
-            )
-            event_bus.publish(
-                "job_dispatched",
-                {
-                    "job_id": job_id,
-                    "worker_id": wid,
-                    "domain": domain,
-                    "bypass_concurrency": bypass_concurrency,
-                    "execution_date": execution_date,
-                    "enqueue_reason": "backfill",
-                },
-            )
-            log.info(
-                "Dispatched backfill job %s (date=%s) to worker %s",
-                job_id,
-                execution_date,
-                wid,
-            )
-        except Exception as e:
-            log.exception("Error in backfill dispatch loop: %s", e)
-            time.sleep(1)
+        except Exception as exc:
+            log.exception("Error in run reconcile loop: %s", exc)
+        stop_event.wait(interval)

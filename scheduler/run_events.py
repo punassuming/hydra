@@ -11,6 +11,7 @@ from pymongo.errors import DuplicateKeyError
 from .models.job_run import TERMINAL_STATES
 from .mongo_client import get_db
 from .redis_client import get_redis
+from .utils import run_queue
 from .utils.encryption import decrypt_payload
 from .utils.logging import setup_logging
 from .utils.notifications import WEBHOOK_MAX_ERROR_LEN, fire_webhooks, fire_webhooks_async
@@ -52,45 +53,60 @@ def _to_datetime(value: Any) -> datetime | None:
     return None
 
 
-def _enqueue_job_for_retry(job_id: str, domain: str, priority: int, retry_attempt: int, delay_seconds: int = 0):
-    """Re-enqueue a failed job for a scheduler-level retry, with optional delay."""
+def _enqueue_job_for_retry(
+    job_id: str,
+    domain: str,
+    retry_attempt: int,
+    delay_seconds: int = 0,
+    failed_run: dict | None = None,
+    db=None,
+    r=None,
+):
+    """Queue a scheduler-level retry of a failed run as a new pending run.
 
-    def _do():
-        if delay_seconds > 0:
-            time.sleep(delay_seconds)
-        r = get_redis()
-        r.zadd(f"job_queue:{domain}:pending", {job_id: float(priority)})
-        r.hset(
-            f"job_enqueue_meta:{domain}:{job_id}",
-            mapping={
-                "enqueued_ts": time.time(),
-                "reason": f"scheduler_retry_{retry_attempt}",
-                "retry_attempt": str(retry_attempt),
-            },
-        )
-        r.expire(f"job_enqueue_meta:{domain}:{job_id}", 24 * 3600)
-        log.info("Requeued job %s for retry attempt %s (delay=%ss)", job_id, retry_attempt, delay_seconds)
+    The retry is a run document from the start (``not_before`` set to when the delay ends), so it survives a
+    scheduler restart, and it keeps the failed run's params and run dates.
+    """
+    db = db if db is not None else get_db()
+    r = r if r is not None else get_redis()
+    job = db.job_definitions.find_one({"_id": job_id})
+    if not job:
+        log.warning("Not retrying job %s: its definition is gone", job_id)
+        return None
+    failed_run = failed_run or {}
+    run_id = run_queue.enqueue_run(
+        r,
+        db,
+        job,
+        reason=f"scheduler_retry_{retry_attempt}",
+        domain=domain,
+        params=failed_run.get("params") or {},
+        retry_attempt=retry_attempt,
+        not_before=time.time() + max(0, int(delay_seconds or 0)),
+        tick_ts=failed_run.get("tick_ts"),
+        execution_date=failed_run.get("execution_date"),
+        extra={"retry_of": failed_run.get("_id")} if failed_run.get("_id") else None,
+    )
+    log.info("Queued run %s to retry job %s (attempt %s, delay=%ss)", run_id, job_id, retry_attempt, delay_seconds)
+    return run_id
 
-    t = threading.Thread(target=_do, daemon=True)
-    t.start()
 
-
-def _trigger_dependents(job_id: str, domain: str, db):
+def _trigger_dependents(job_id: str, domain: str, db, upstream_run_id: str | None = None):
     """Enqueue any jobs whose depends_on includes the just-completed job_id."""
     dependents = list(db.job_definitions.find({"domain": domain, "depends_on": job_id, "schedule.enabled": True}))
     if not dependents:
         return
     r = get_redis()
     for dep_job in dependents:
-        dep_id = dep_job["_id"]
-        priority = int(dep_job.get("priority", 5))
-        r.zadd(f"job_queue:{domain}:pending", {dep_id: float(priority)})
-        r.hset(
-            f"job_enqueue_meta:{domain}:{dep_id}",
-            mapping={"enqueued_ts": time.time(), "reason": f"dependency_of_{job_id}"},
+        run_queue.enqueue_run(
+            r,
+            db,
+            dep_job,
+            reason=f"dependency_of_{job_id}",
+            domain=domain,
+            extra={"upstream_job_id": job_id, "upstream_run_id": upstream_run_id},
         )
-        r.expire(f"job_enqueue_meta:{domain}:{dep_id}", 24 * 3600)
-        log.info("Triggered dependent job %s because %s succeeded", dep_id, job_id)
+        log.info("Triggered dependent job %s because %s succeeded", dep_job["_id"], job_id)
 
 
 _fire_webhooks = fire_webhooks
@@ -222,34 +238,56 @@ def _handle_run_start(payload: Dict[str, Any]):
         "bypass_concurrency": bool(payload.get("bypass_concurrency", False)),
     }
 
-    # Idempotent insert: $setOnInsert is a no-op when the document already
-    # exists, preventing duplicate run_start events from overwriting fields
-    # (including terminal status values written by a preceding run_end).
-    result = db.job_runs.update_one(
-        {"_id": run_id},
-        {"$setOnInsert": doc},
-        upsert=True,
-    )
-
-    if result.matched_count > 0:
-        # Document already existed — this is a duplicate or replayed event.
-        existing = db.job_runs.find_one({"_id": run_id}, {"status": 1})
-        existing_status = (existing or {}).get("status", "unknown")
-        if existing_status in TERMINAL_STATES:
-            log.warning(
-                "Duplicate run_start for already-terminal run %s (status=%s, job=%s); ignoring",
-                run_id,
-                existing_status,
-                job_id,
-            )
-        else:
-            log.warning(
-                "Duplicate run_start for run %s (current status=%s, job=%s); ignoring",
-                run_id,
-                existing_status,
-                job_id,
-            )
+    existing = db.job_runs.find_one({"_id": run_id}, {"status": 1, "scheduled_ts": 1, "enqueued_ts": 1})
+    if existing is not None and existing.get("status") in (run_queue.PENDING, run_queue.DISPATCHED):
+        # The normal path: the run was recorded when it was queued; the worker has now started it.
+        # A run that reconcile had put back to pending is taken too, so it is not dispatched a second time.
+        started = {k: v for k, v in doc.items() if k not in ("_id", "stdout", "stderr", "scheduled_ts")}
+        started["scheduled_ts"] = _to_datetime(existing.get("scheduled_ts")) or scheduled_ts
+        if started.get("queue_latency_ms") is None and existing.get("enqueued_ts") is not None:
+            enqueued = _to_datetime(existing.get("enqueued_ts"))
+            if enqueued is not None:
+                started["queue_latency_ms"] = max(0.0, (start_ts - enqueued).total_seconds() * 1000.0)
+        result = db.job_runs.update_one(
+            {"_id": run_id, "status": {"$in": [run_queue.PENDING, run_queue.DISPATCHED]}},
+            {"$set": started},
+        )
+        if result.matched_count == 0:
+            log.warning("run_start for run %s (job=%s) lost a race with another transition; ignoring", run_id, job_id)
+            return
+        try:
+            get_redis().zrem(run_queue.pending_key(payload.get("domain", "prod")), run_id)
+        except Exception:
+            pass  # a stale entry is skipped when popped: the run is no longer pending
+    elif existing is not None:
+        # Already running or terminal: a duplicate or replayed event.
+        existing_status = existing.get("status", "unknown")
+        log.warning(
+            "Duplicate run_start for run %s (current status=%s, job=%s); ignoring",
+            run_id,
+            existing_status,
+            job_id,
+        )
         return
+    else:
+        # A worker from before run ids were dispatched made up its own run id. Record the run under that id,
+        # carrying over what the scheduler's dispatched record knew, and drop that record so it doesn't look stuck.
+        placeholder = db.job_runs.find_one(
+            {"job_id": job_id, "worker_id": payload.get("worker_id"), "status": run_queue.DISPATCHED},
+            sort=[("dispatched_ts", 1)],
+        )
+        if placeholder:
+            for key in ("params", "tick_ts", "execution_date", "enqueue_reason", "enqueued_ts", "retry_attempt", "priority"):
+                if placeholder.get(key) is not None:
+                    doc[key] = placeholder[key]
+            if placeholder.get("tick_ts") is not None:
+                doc["scheduled_ts"] = placeholder["tick_ts"]
+        result = db.job_runs.update_one({"_id": run_id}, {"$setOnInsert": doc}, upsert=True)
+        if result.matched_count > 0:
+            log.warning("Duplicate run_start for run %s (job=%s); ignoring", run_id, job_id)
+            return
+        if placeholder:
+            db.job_runs.delete_one({"_id": placeholder["_id"], "status": run_queue.DISPATCHED})
 
     worker_id = payload.get("worker_id")
     domain = payload.get("domain", "prod")
@@ -276,7 +314,10 @@ def _handle_run_end(payload: Dict[str, Any]):
         return
 
     end_ts = _to_datetime(payload.get("end_ts")) or datetime.now(timezone.utc)
-    existing = db.job_runs.find_one({"_id": run_id}, {"start_ts": 1, "status": 1})
+    existing = db.job_runs.find_one(
+        {"_id": run_id},
+        {"start_ts": 1, "status": 1, "params": 1, "tick_ts": 1, "execution_date": 1, "enqueue_reason": 1, "retry_attempt": 1},
+    )
     start_ts = _to_datetime((existing or {}).get("start_ts")) or _to_datetime(payload.get("start_ts"))
     duration = (end_ts - start_ts).total_seconds() if start_ts else None
     status = payload.get("status", "failed")
@@ -414,14 +455,15 @@ def _handle_run_end(payload: Dict[str, Any]):
         )
     decision = decide_post_run(status, job_doc, int(payload.get("retry_attempt", 0)))
     if decision.action == TRIGGER_DEPENDENTS:
-        _trigger_dependents(job_id, domain, db)
+        _trigger_dependents(job_id, domain, db, upstream_run_id=run_id)
     elif decision.action == RETRY:
         _enqueue_job_for_retry(
             job_id=job_id,
             domain=domain,
-            priority=int((job_doc or {}).get("priority", 5)),
             retry_attempt=decision.retry_attempt,
             delay_seconds=decision.delay_seconds,
+            failed_run={**(existing or {}), "_id": run_id},
+            db=db,
         )
     elif decision.action == FINAL_FAILURE:
         webhooks = job_doc.get("on_failure_webhooks") or []
@@ -478,24 +520,22 @@ def _handle_artifact_emitted(payload: Dict[str, Any]):
     if not triggered_jobs:
         return
 
-    metadata_json = json.dumps(metadata)
-    params = json.dumps({"HYDRA_UPSTREAM_ARTIFACT_METADATA": metadata_json})
+    params = {"HYDRA_UPSTREAM_ARTIFACT_METADATA": json.dumps(metadata)}
     for dep_job in triggered_jobs:
         dep_id = dep_job["_id"]
-        priority = int(dep_job.get("priority", 5))
-        r.zadd(f"job_queue:{domain}:pending", {dep_id: float(priority)})
-        r.hset(
-            f"job_enqueue_meta:{domain}:{dep_id}",
-            mapping={
-                "enqueued_ts": time.time(),
-                "reason": f"artifact_trigger:{artifact_name}",
+        run_queue.enqueue_run(
+            r,
+            db,
+            dep_job,
+            reason=f"artifact_trigger:{artifact_name}",
+            domain=domain,
+            params=params,
+            extra={
                 "upstream_artifact_name": artifact_name,
                 "upstream_run_id": run_id,
                 "upstream_job_id": job_id,
-                "params": params,
             },
         )
-        r.expire(f"job_enqueue_meta:{domain}:{dep_id}", 24 * 3600)
         log.info(
             "Triggered job %s due to artifact '%s' update (upstream run %s)",
             dep_id,

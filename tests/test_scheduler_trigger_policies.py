@@ -5,8 +5,10 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
+from runqueue_fakes import FakeCollection, FakeRedis
 
-from scheduler.scheduler import _trigger_job, scheduling_loop
+from scheduler.models.job_definition import ScheduleConfig
+from scheduler.scheduler import _trigger_job
 from scheduler.utils.schedule import plan_ticks, select_ticks
 
 UTC = timezone.utc
@@ -28,18 +30,17 @@ class FakeJobs:
         return self.doc
 
 
-class FakeRedis:
-    def __init__(self, running=False, pending=False):
-        self.running, self.pending, self.added = running, pending, []
+class TriggerRedis(FakeRedis):
+    """The run-queue fake, plus a switch for "a previous run of this job is still executing"."""
 
-    def zscore(self, key, member):
-        return 1.0 if self.pending else None
+    def __init__(self, running=False):
+        super().__init__()
+        if running:
+            self.hset("job_running:prod:j1", mapping={"run_id": "earlier"})
 
-    def exists(self, key):
-        return 1 if self.running else 0
-
-    def zadd(self, key, mapping):
-        self.added.append((key, dict(mapping)))
+    @property
+    def added(self):
+        return [("job_queue:prod:pending", {m: s}) for m, s in self.zrange("job_queue:prod:pending", 0, -1, withscores=True)]
 
 
 def job(**schedule):
@@ -53,11 +54,13 @@ def job(**schedule):
     return {"_id": "j1", "priority": 7, "schedule": sched}
 
 
-def fire(doc, r=None, now=NOW):
+def fire(doc, r=None, now=NOW, runs=None):
     db = MagicMock()
     db.job_definitions = FakeJobs(doc)
-    r = r or FakeRedis()
+    db.job_runs = FakeCollection(runs)
+    r = r or TriggerRedis()
     queued = _trigger_job(r, db, "prod", doc, now)
+    fire.runs = db.job_runs
     return queued, r, db.job_definitions
 
 
@@ -65,9 +68,11 @@ def next_run(coll):
     return coll.doc["schedule"]["next_run_at"]
 
 
-def test_on_time_tick_queues_one_entry_and_advances():
+def test_on_time_tick_queues_one_run_and_advances():
     queued, r, coll = fire(job(next_run_at=NOW - timedelta(seconds=1)))
-    assert queued == 1 and r.added == [("job_queue:prod:pending", {"j1": 7.0})]
+    [run] = fire.runs.find({"job_id": "j1"})
+    assert queued == 1 and r.added == [("job_queue:prod:pending", {run["_id"]: 7.0})]
+    assert run["status"] == "pending" and run["tick_ts"] == NOW - timedelta(seconds=1) and run["enqueue_reason"] == "schedule"
     assert next_run(coll) == NOW - timedelta(seconds=1) + timedelta(seconds=60)
 
 
@@ -81,27 +86,13 @@ def test_skip_drops_missed_ticks():
     assert queued == 0 and r.added == [] and next_run(coll) > NOW  # the schedule still moves on
 
 
-def test_catch_up_replays_a_bounded_backlog_one_tick_per_pass():
+def test_catch_up_queues_a_bounded_backlog_in_one_pass_one_run_per_tick():
     doc = job(misfire_policy="catch_up", catch_up_limit=3)
-    total = 0
-    for _ in range(10):
-        queued, _r, coll = fire(doc)
-        total += queued
-        doc = coll.doc if coll.updates else doc
-        if next_run(coll) > NOW:
-            break
-    assert total == 3 and next_run(coll) > NOW  # 5 ticks were missed; at most catch_up_limit are replayed
-
-
-def test_catch_up_first_pass_points_the_schedule_at_the_next_backlog_tick():
-    queued, _r, coll = fire(job(misfire_policy="catch_up", catch_up_limit=3))
-    ticks, _ = plan_ticks(
-        __import__("scheduler.models.job_definition", fromlist=["ScheduleConfig"]).ScheduleConfig.model_validate(
-            job(misfire_policy="catch_up", catch_up_limit=3)["schedule"]
-        ),
-        NOW,
-    )
-    assert queued == 1 and next_run(coll) == ticks[-3 + 1]  # the oldest kept tick was queued; the next one is due next pass
+    ticks, _ = plan_ticks(ScheduleConfig.model_validate(doc["schedule"]), NOW)
+    queued, _r, coll = fire(doc)
+    runs = sorted(fire.runs.find({"job_id": "j1"}), key=lambda d: d["tick_ts"])
+    assert queued == 3 and next_run(coll) > NOW  # 5 ticks were missed; at most catch_up_limit are replayed
+    assert [d["tick_ts"] for d in runs] == ticks[-3:]  # each run knows which tick it is for
 
 
 @pytest.mark.parametrize(
@@ -115,10 +106,16 @@ def test_catch_up_first_pass_points_the_schedule_at_the_next_backlog_tick():
     ],
 )
 def test_overlap_policy_at_trigger_time(policy, running, pending, expect):
+    runs = [{"_id": "earlier", "job_id": "j1", "status": "pending"}] if pending else None
     queued, r, _ = fire(
-        job(next_run_at=NOW - timedelta(seconds=1), overlap_policy=policy), FakeRedis(running=running, pending=pending)
+        job(next_run_at=NOW - timedelta(seconds=1), overlap_policy=policy), TriggerRedis(running=running), runs=runs
     )
     assert queued == expect and len(r.added) == expect
+
+
+def test_skip_with_catch_up_queues_one_run_for_the_backlog():
+    queued, _r, _ = fire(job(misfire_policy="catch_up", catch_up_limit=3, overlap_policy="skip"))
+    assert queued == 1  # the first catch-up run is still pending when the next tick is considered
 
 
 def test_a_lost_compare_and_set_queues_nothing():
@@ -126,7 +123,7 @@ def test_a_lost_compare_and_set_queues_nothing():
     db = MagicMock()
     coll = FakeJobs({**doc, "schedule": {**doc["schedule"], "next_run_at": NOW}})  # someone already advanced it
     db.job_definitions = coll
-    r = FakeRedis()
+    r = TriggerRedis()
     assert _trigger_job(r, db, "prod", doc, NOW) == 0 and r.added == []
 
 
@@ -138,51 +135,4 @@ def test_the_shared_planner_gives_the_same_answer_the_lite_edition_uses():
 
 
 # ------------------------------------------------------------------------------------------- dispatch (queue)
-
-
-def _dispatch_once(running, overlap_policy):
-    stop = threading.Event()
-    r = MagicMock()
-    calls = {"n": 0}
-
-    def bzpopmax(keys, timeout=2):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return ("job_queue:prod:pending", "j1", 5.0)
-        stop.set()
-        return None
-
-    r.bzpopmax.side_effect = bzpopmax
-    r.smembers.return_value = {"prod"}
-    r.hgetall.return_value = {"enqueued_ts": "100.0", "params": '{"A": "1"}'}
-    r.exists.return_value = 1 if running else 0
-    db = MagicMock()
-    db.job_definitions.find_one.return_value = {
-        "_id": "j1",
-        "domain": "prod",
-        "priority": 5,
-        "executor": {"type": "shell"},
-        "schedule": {"overlap_policy": overlap_policy},
-    }
-    with (
-        patch("scheduler.scheduler.get_redis", return_value=r),
-        patch("scheduler.scheduler.get_db", return_value=db),
-        patch("scheduler.scheduler.time.sleep"),
-        patch("scheduler.scheduler.list_online_workers", return_value=[]),
-        patch("scheduler.scheduler.event_bus"),
-    ):
-        scheduling_loop(stop)
-    return r
-
-
-def test_overlap_queue_holds_a_job_while_its_previous_run_is_executing():
-    r = _dispatch_once(running=True, overlap_policy="queue")
-    assert ("job_queue:prod:pending", {"j1": 5.0}) in [(c.args[0], c.args[1]) for c in r.zadd.call_args_list]  # put back
-    held = r.hset.call_args.kwargs["mapping"]
-    assert held["params"] == '{"A": "1"}' and held["no_worker_count"] == 0  # params kept, not counted as starvation
-
-
-def test_overlap_queue_does_not_hold_when_nothing_is_running():
-    r = _dispatch_once(running=False, overlap_policy="queue")
-    held_calls = [c for c in r.hset.call_args_list if c.kwargs.get("mapping", {}).get("reason") == "overlap_queue"]
-    assert held_calls == []  # fell through to normal dispatch (here: "no eligible worker", a different requeue)
+# The overlap_policy=queue hold at dispatch time is covered in tests/test_run_queue.py.

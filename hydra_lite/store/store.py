@@ -29,6 +29,13 @@ TERMINAL_STATUSES = tuple(sorted(TERMINAL_STATES))
 OPEN_STATUSES = ("pending", "dispatched", "running")
 
 
+def run_date_params(scheduled_ts: datetime) -> dict:
+    """The params a scheduled run carries so the job knows which tick it is for (same names as the full edition)."""
+    tick = scheduled_ts if scheduled_ts.tzinfo else scheduled_ts.replace(tzinfo=timezone.utc)
+    tick = tick.astimezone(timezone.utc)
+    return {"HYDRA_SCHEDULED_TS": tick.isoformat(), "HYDRA_EXECUTION_DATE": tick.date().isoformat()}
+
+
 def _migrations() -> list[tuple[int, str, str]]:
     """(version, name, sql) for every ``migrations/NNNN_name.sql``, contiguous from 0002."""
     folder = resources.files("hydra_lite.store").joinpath("migrations")
@@ -590,7 +597,7 @@ class Store:
                         job_id,
                         "pending",
                         "schedule",
-                        "{}",
+                        _dumps(run_date_params(tick["scheduled_ts"])),
                         tick["priority"],
                         iso(tick["scheduled_ts"]),
                         ts,

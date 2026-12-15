@@ -46,6 +46,9 @@ def _job_doc(job_id="job-1", domain="prod"):
     }
 
 
+from runqueue_fakes import FakeCollection as RunsCollection  # noqa: E402
+
+
 class FakeCollection:
     def __init__(self, docs=None):
         self.docs = {d["_id"]: d for d in (docs or [])}
@@ -61,8 +64,9 @@ class FakeCollection:
 
 
 class FakeDB:
-    def __init__(self, jobs=None):
+    def __init__(self, jobs=None, runs=None):
         self.job_definitions = FakeCollection(jobs)
+        self.job_runs = RunsCollection(runs)
 
 
 class FakeRedis:
@@ -93,8 +97,24 @@ def test_delete_job_removes_definition_and_queue_entries():
     assert resp.status_code == 200
     assert resp.json() == {"job_id": "job-1", "deleted": True}
     assert db.job_definitions.deleted_ids == ["job-1"]
-    assert ("job_queue:prod:pending", "job-1") in r.zrem_calls
+    assert ("job_queue:prod:pending", "job-1") in r.zrem_calls  # an entry an older scheduler left
     assert "job_enqueue_meta:prod:job-1" in r.deleted_keys
+
+
+def test_delete_job_drops_its_pending_runs_but_keeps_history():
+    runs = [
+        {"_id": "run-queued", "job_id": "job-1", "status": "pending"},
+        {"_id": "run-done", "job_id": "job-1", "status": "success"},
+    ]
+    db = FakeDB([_job_doc("job-1", "prod")], runs)
+    r = FakeRedis()
+    with patch("scheduler.api.jobs.get_db", return_value=db), \
+         patch("scheduler.api.jobs.get_redis", return_value=r):
+        resp = client.delete("/jobs/job-1", headers=_admin_headers())
+    assert resp.status_code == 200
+    assert set(db.job_runs.docs) == {"run-done"}
+    assert ("job_queue:prod:pending", "run-queued") in r.zrem_calls
+    assert ("run_delayed:prod", "run-queued") in r.zrem_calls
 
 
 def test_delete_job_not_found():

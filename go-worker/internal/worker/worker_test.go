@@ -646,3 +646,14 @@ func TestMaxLogBytesFromEnv(t *testing.T) {
 		t.Fatalf("maxLogBytes invalid = %d", got)
 	}
 }
+
+func TestRunIDForUsesTheSchedulersRunID(t *testing.T) {
+	if got := runIDFor(&executor.JobEnvelope{RunID: "run-from-scheduler"}); got != "run-from-scheduler" {
+		t.Errorf("expected the envelope's run id, got %q", got)
+	}
+	a := runIDFor(&executor.JobEnvelope{})
+	b := runIDFor(&executor.JobEnvelope{})
+	if a == "" || a == b {
+		t.Errorf("expected a fresh run id for an envelope without one, got %q and %q", a, b)
+	}
+}

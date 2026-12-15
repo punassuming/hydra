@@ -116,3 +116,28 @@ def select_ticks(schedule: ScheduleConfig, ticks: list[datetime], now: datetime)
         limit = max(schedule.catch_up_limit, 1)
         return ticks[-limit:], ticks[:-limit]
     return ticks[-1:], ticks[:-1]
+
+
+def ticks_between(schedule: ScheduleConfig, start: datetime, end: datetime, limit: int = MAX_TICKS_WALKED) -> list[datetime]:
+    """The job's own cron or interval ticks in ``[start, end)``, oldest first (at most ``limit``; used by backfill).
+
+    Interval ticks are counted from ``schedule.start_at`` (or the current ``next_run_at``), so a backfilled run
+    lands on the same grid as the live ones. Other modes have no ticks and return an empty list.
+    """
+    ticks: list[datetime] = []
+    if schedule.mode == "cron" and schedule.cron:
+        current = cron_next(schedule, start - timedelta(microseconds=1))
+        while current < end and len(ticks) < limit:
+            ticks.append(current)
+            current = cron_next(schedule, current)
+    elif schedule.mode == "interval" and schedule.interval_seconds and schedule.interval_seconds > 0:
+        step = timedelta(seconds=schedule.interval_seconds)
+        anchor = schedule.start_at or schedule.next_run_at or start
+        if anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=timezone.utc)
+        steps = -((anchor - start) // step)  # ceil((start - anchor) / step)
+        current = anchor + steps * step
+        while current < end and len(ticks) < limit:
+            ticks.append(current)
+            current += step
+    return ticks

@@ -2,7 +2,7 @@
 
 Provides ``OrchestratorManager``, a lightweight registry for background
 reconciliation threads (scheduling, dispatch, failover, event ingestion,
-timeout/SLA/backfill monitoring).
+timeout/SLA monitoring, run-queue reconciliation).
 
 Usage — combined mode (API + orchestrator in one process, the default):
 
@@ -147,7 +147,8 @@ def create_standard_orchestrator() -> OrchestratorManager:
     * **run_event** — consume ``run_events:<domain>`` from Redis → persist to MongoDB
     * **timeout** — mark stale running jobs as failed
     * **sla** — check SLA deadlines and emit alerts
-    * **backfill** — dispatch historical backfill runs
+    * **reconcile** — keep the Redis queues in step with the run documents
+      (due retries, runs Redis lost, dispatched runs no worker holds)
     * **redis_acl_reconcile** — periodically re-apply persisted worker Redis ACL
       users, so a Redis-only restart self-heals without needing the scheduler
       to also restart
@@ -160,10 +161,10 @@ def create_standard_orchestrator() -> OrchestratorManager:
     """
     from .run_events import run_event_loop
     from .scheduler import (
-        backfill_dispatch_loop,
         failover_loop,
         mongo_health_check_loop,
         redis_acl_reconciliation_loop,
+        run_reconcile_loop,
         run_retention_loop,
         schedule_trigger_loop,
         scheduling_loop,
@@ -178,7 +179,7 @@ def create_standard_orchestrator() -> OrchestratorManager:
     mgr.register("run_event", run_event_loop)
     mgr.register("timeout", timeout_enforcement_loop)
     mgr.register("sla", sla_monitoring_loop)
-    mgr.register("backfill", backfill_dispatch_loop)
+    mgr.register("reconcile", run_reconcile_loop)
     mgr.register("redis_acl_reconcile", redis_acl_reconciliation_loop)
     mgr.register("mongo_health_check", mongo_health_check_loop)
     mgr.register("run_retention", run_retention_loop)

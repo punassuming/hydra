@@ -32,7 +32,7 @@ import (
 // protocol both worker flavors (Python and Go) speak, so a human can see
 // version skew at a glance on the workers list — not a dispatch-time gate.
 // Keep in sync with worker/worker.py's WORKER_PROTOCOL_VERSION.
-const workerProtocolVersion = "1.0"
+const workerProtocolVersion = "1.1"
 
 // execJob is executor.Execute by default; overridable in tests so a panic
 // deep in job execution can be simulated deterministically without needing
@@ -554,6 +554,16 @@ func (w *workerState) pollLoop(ctx context.Context, queueKey string) error {
 // Job execution
 // ---------------------------------------------------------------------------
 
+// runIDFor is the id a run is reported under. The scheduler records every
+// run before dispatching it and sends its id (worker protocol 1.1); an
+// envelope from an older scheduler has none, so one is made up.
+func runIDFor(env *executor.JobEnvelope) string {
+	if env.RunID != "" {
+		return env.RunID
+	}
+	return uuid.New().String()
+}
+
 func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 	jobID := env.JobID
 	if jobID == "" {
@@ -572,7 +582,7 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 	w.rdb.SAdd(ctx, fmt.Sprintf("worker_running_set:%s:%s", w.cfg.Domain, w.cfg.WorkerID), jobID)
 	w.rdb.HIncrBy(ctx, fmt.Sprintf("workers:%s:%s", w.cfg.Domain, w.cfg.WorkerID), "current_running", 1)
 
-	runID := uuid.New().String()
+	runID := runIDFor(env)
 	retriesRemaining := env.Job.Retries
 	retryAttempt := env.RetryAttempt
 	startedTS := float64(time.Now().UnixMilli()) / 1000.0
