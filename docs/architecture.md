@@ -274,13 +274,26 @@ sequenceDiagram
 
 ## Orchestration Health
 
-The `OrchestratorManager` (owned by either the combined API process or the standalone orchestrator) writes a heartbeat key to Redis every 10 seconds:
+### One leader, hot standbys
+
+Any number of orchestrators may run (two replicas of the separated orchestrator, or several combined API pods). They elect one leader through a Redis lease, `hydra:orchestrator:lease` (`SET NX PX`, holder id `<hostname>:<pid>:<suffix>`). Only the leader runs the control-plane loops; the others are hot standbys. The `mongo_health_check` loop is per process and runs everywhere.
+
+- The lease lasts `HYDRA_ORCHESTRATOR_LEASE_TTL_SECONDS` (default 15). The leader renews it every third of that.
+- When the leader cannot renew for two thirds of the TTL (Redis unreachable), it stops its loops, so they have stopped before the lease can expire and pass to a standby.
+- A leader that stops cleanly (SIGTERM) gives the lease up once its loops have returned, so a standby takes over within a few seconds. A leader that dies hands over within one TTL.
+- `HYDRA_ORCHESTRATOR_LEASE=false` turns the election off and every orchestrator runs every loop (the behaviour before 0.4; only safe with a single orchestrator).
+
+Dispatch and run-event ingestion are leader-only too: two processes consuming the same `run_events:<domain>` list could record a run's end before its start.
+
+### Heartbeat
+
+The leading `OrchestratorManager` (owned by either the combined API process or the standalone orchestrator) writes a heartbeat key to Redis every 10 seconds:
 
 ```
-hydra:orchestrator:heartbeat  →  {"ts": <unix timestamp>, "loops": ["scheduling", "failover", ...]}
+hydra:orchestrator:heartbeat  →  {"ts": <unix timestamp>, "loops": ["scheduling", "failover", ...], "holder": "<holder id>"}
 ```
 
-The key has a 30-second TTL; if the process dies the key expires automatically.
+The key has a 30-second TTL; if the process dies the key expires automatically. Each standby writes `hydra:orchestrator:standby:<holder id>` instead.
 
 To check orchestration health:
 
@@ -291,7 +304,7 @@ GET /health/orchestration
 Example responses:
 
 ```json
-{"status": "ok", "age_seconds": 3.2, "loops": ["scheduling", "failover", "schedule_trigger", "run_event", "timeout", "sla", "reconcile"]}
+{"status": "ok", "age_seconds": 3.2, "loops": ["scheduling", "failover", "schedule_trigger", "run_event", "timeout", "sla", "reconcile", ...], "leader": "hydra-orchestrator-5d9c:1:3fa2b1c0", "standbys": ["hydra-orchestrator-7f41:1:a81d22e9"]}
 {"status": "stale", "age_seconds": 45.1, "loops": [...]}
 {"status": "unknown", "message": "No orchestrator heartbeat found. ..."}
 ```

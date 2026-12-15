@@ -90,7 +90,10 @@ scheduler:
     enabled: false
     minAvailable: 1
 orchestrator:
-  replicas: 1
+  # Only used when scheduler.mode is "separated". The orchestrators elect one
+  # leader through a Redis lease; the second replica is a hot standby that
+  # takes over within seconds when the leader stops or its node goes away.
+  replicas: 2
   terminationGracePeriodSeconds: 30
   resources:
     requests:

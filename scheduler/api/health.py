@@ -5,7 +5,12 @@ import time
 from fastapi import APIRouter, Request
 
 from ..mongo_client import get_db
-from ..orchestrator import HEARTBEAT_TTL, ORCHESTRATOR_HEARTBEAT_KEY
+from ..orchestrator import (
+    HEARTBEAT_TTL,
+    ORCHESTRATOR_HEARTBEAT_KEY,
+    ORCHESTRATOR_LEASE_KEY,
+    ORCHESTRATOR_STANDBY_PREFIX,
+)
 from ..redis_client import get_redis
 
 router = APIRouter()
@@ -92,7 +97,27 @@ def orchestration_health():
     age_seconds = round(time.time() - ts, 1)
     loops = data.get("loops", [])
 
+    result = {"status": "ok", "age_seconds": age_seconds, "loops": loops}
     if age_seconds > HEARTBEAT_TTL:
-        return {"status": "stale", "age_seconds": age_seconds, "loops": loops}
+        result["status"] = "stale"
+    result.update(_lease_report(r, data.get("holder")))
+    return result
 
-    return {"status": "ok", "age_seconds": age_seconds, "loops": loops}
+
+def _decode(value):
+    return value.decode() if isinstance(value, bytes) else value
+
+
+def _lease_report(r, heartbeat_holder) -> dict:
+    """Which orchestrator holds the lease and which ones stand by (empty when leases are off)."""
+    try:
+        lease_holder = _decode(r.get(ORCHESTRATOR_LEASE_KEY))
+        standbys = sorted(
+            _decode(key)[len(ORCHESTRATOR_STANDBY_PREFIX):]
+            for key in r.scan_iter(match=f"{ORCHESTRATOR_STANDBY_PREFIX}*")
+        )
+    except Exception:
+        return {}
+    if lease_holder is None and heartbeat_holder is None and not standbys:
+        return {}
+    return {"leader": lease_holder, "standbys": [s for s in standbys if s != lease_holder]}

@@ -251,6 +251,14 @@ loops). Useful if you want to restart or scale the API independently of the
 control plane. Default is `combined` (one Deployment does both) — simplest,
 and what most home-lab setups want.
 
+The orchestrators (and, in `combined` mode, the scheduler pods) elect one
+leader through a Redis lease; only the leader runs the control-plane loops
+and the rest are hot standbys. `orchestrator.replicas` defaults to `2` so a
+standby takes over within seconds when the leader is restarted or its node
+drains (within `HYDRA_ORCHESTRATOR_LEASE_TTL_SECONDS`, default 15, when it
+dies outright). `GET /health/orchestration` names the leader and the
+standbys.
+
 ### Demo mode
 
 Off by default. Set `demoMode.enabled: true` to unlock demo/test UI
