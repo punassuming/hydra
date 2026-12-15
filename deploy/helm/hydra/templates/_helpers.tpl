@@ -121,17 +121,44 @@ Service (and Deployment) name for the UI.
 {{- end -}}
 
 {{/*
-In-cluster Redis connection URL.
+Redis connection URL: the in-cluster StatefulSet, or externalRedis.url when
+redis.enabled is false. Never carries a password (that is REDIS_PASSWORD).
 */}}
 {{- define "hydra.redis.url" -}}
+{{- if .Values.redis.enabled -}}
 redis://{{ include "hydra.redis.fullname" . }}:6379/0
+{{- else -}}
+{{- required "externalRedis.url is required when redis.enabled is false" .Values.externalRedis.url -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
-In-cluster MongoDB connection URL.
+MongoDB connection URL without credentials (in-cluster StatefulSet).
 */}}
 {{- define "hydra.mongodb.url" -}}
 mongodb://{{ include "hydra.mongodb.fullname" . }}:27017
+{{- end -}}
+
+{{/*
+env entries the scheduler and orchestrator need for external datastores whose
+credentials live in a Secret the user manages. They override the same names
+from the chart Secret's envFrom. Renders nothing for the in-cluster defaults.
+*/}}
+{{- define "hydra.datastoreEnv" -}}
+{{- if and (not .Values.redis.enabled) .Values.externalRedis.existingSecret }}
+- name: REDIS_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.externalRedis.existingSecret }}
+      key: {{ .Values.externalRedis.existingSecretPasswordKey }}
+{{- end }}
+{{- if and (not .Values.mongodb.enabled) .Values.externalMongodb.existingSecret }}
+- name: MONGO_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.externalMongodb.existingSecret }}
+      key: {{ .Values.externalMongodb.existingSecretUrlKey }}
+{{- end }}
 {{- end -}}
 
 {{/*

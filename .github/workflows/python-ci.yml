@@ -157,6 +157,69 @@ jobs:
           print("OK: env/envFrom rendered correctly with demoMode + extraEnv set")
           PY
 
+      - name: helm template — datastore auth, Redis AOF and external datastores
+        run: |
+          helm template hydra deploy/helm/hydra > /tmp/datastore-default.yaml
+          helm template hydra deploy/helm/hydra \
+            --set redis.enabled=false \
+            --set externalRedis.url=redis://redis.example:6379/0 \
+            --set externalRedis.existingSecret=hydra-redis \
+            --set mongodb.enabled=false \
+            --set externalMongodb.existingSecret=hydra-mongo \
+            --set scheduler.mode=separated \
+            > /tmp/datastore-external.yaml
+          helm template hydra deploy/helm/hydra \
+            --set redis.auth.enabled=false \
+            --set redis.appendOnly=false \
+            --set mongodb.auth.enabled=false \
+            > /tmp/datastore-noauth.yaml
+          if helm template hydra deploy/helm/hydra --set mongodb.enabled=false > /dev/null 2>&1; then
+            echo "expected a render error when mongodb is disabled with no external MongoDB configured"; exit 1
+          fi
+          python3 - <<'PY'
+          import yaml
+
+          def load(path):
+              return [d for d in yaml.safe_load_all(open(path)) if d]
+
+          def find(docs, kind, name):
+              return next(d for d in docs if d.get("kind") == kind and d["metadata"]["name"] == name)
+
+          def container(doc):
+              return doc["spec"]["template"]["spec"]["containers"][0]
+
+          docs = load("/tmp/datastore-default.yaml")
+          secret = find(docs, "Secret", "hydra-secrets")["stringData"]
+          assert secret.get("REDIS_PASSWORD"), "default render must generate a Redis password"
+          assert secret["MONGO_URL"].startswith("mongodb://hydra:") and "@hydra-mongodb:27017" in secret["MONGO_URL"], secret["MONGO_URL"]
+          assert "MONGO_URL" not in find(docs, "ConfigMap", "hydra-config")["data"], "MONGO_URL must not sit in the ConfigMap"
+          redis = container(find(docs, "StatefulSet", "hydra-redis"))
+          assert redis["args"] == ["--requirepass", "$(REDIS_PASSWORD)", "--appendonly", "yes", "--appendfsync", "everysec"], redis["args"]
+          assert {e["name"] for e in redis["env"]} == {"REDIS_PASSWORD", "REDISCLI_AUTH"}
+          mongo = container(find(docs, "StatefulSet", "hydra-mongodb"))
+          assert {e["name"] for e in mongo["env"]} == {"MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD"}
+          for pool in ("hydra-worker-python-default", "hydra-worker-go-lightweight"):
+              env = {e["name"]: e for e in container(find(docs, "Deployment", pool))["env"]}
+              assert "WORKER_SHUTDOWN_GRACE_SECONDS" in env, f"{pool} must get the shutdown grace"
+
+          docs = load("/tmp/datastore-external.yaml")
+          assert not [d for d in docs if d.get("kind") == "StatefulSet"], "no in-cluster datastores expected"
+          assert find(docs, "ConfigMap", "hydra-config")["data"]["REDIS_URL"] == "redis://redis.example:6379/0"
+          secret = find(docs, "Secret", "hydra-secrets")["stringData"]
+          assert "REDIS_PASSWORD" not in secret and "MONGO_URL" not in secret, secret.keys()
+          for name in ("hydra-scheduler", "hydra-orchestrator"):
+              env = {e["name"]: e for e in container(find(docs, "Deployment", name)).get("env", [])}
+              assert env["REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"] == {"name": "hydra-redis", "key": "redis-password"}, name
+              assert env["MONGO_URL"]["valueFrom"]["secretKeyRef"] == {"name": "hydra-mongo", "key": "mongo-url"}, name
+
+          docs = load("/tmp/datastore-noauth.yaml")
+          secret = find(docs, "Secret", "hydra-secrets")["stringData"]
+          assert "REDIS_PASSWORD" not in secret and secret["MONGO_URL"] == "mongodb://hydra-mongodb:27017"
+          redis = container(find(docs, "StatefulSet", "hydra-redis"))
+          assert "args" not in redis and "env" not in redis
+          print("OK: datastore auth, AOF and external datastores render as expected")
+          PY
+
       - name: helm template — UI container port (regression check for the nginx-unprivileged 8080 switch)
         run: |
           helm template hydra deploy/helm/hydra > /tmp/default-render.yaml

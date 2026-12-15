@@ -6,6 +6,9 @@ metadata:
     {{- include "hydra.labels" . | nindent 4 }}
 data:
   REDIS_URL: {{ include "hydra.redis.url" . | quote }}
-  MONGO_URL: {{ include "hydra.mongodb.url" . | quote }}
+  # MONGO_URL lives in the chart Secret: it carries the MongoDB credentials.
   MONGO_DB: {{ .Values.mongodb.database | quote }}
   SCHEDULER_HEARTBEAT_TTL: {{ .Values.scheduler.heartbeatTtl | quote }}
+  {{- if and (not .Values.redis.enabled) .Values.externalRedis.username }}
+  REDIS_USERNAME: {{ .Values.externalRedis.username | quote }}
+  {{- end }}

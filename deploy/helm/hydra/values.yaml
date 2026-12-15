@@ -4,6 +4,9 @@ demoMode:
   enabled: false
 redis:
   enabled: true
+  auth:
+    enabled: true
+  appendOnly: true
   image:
     repository: redis
     tag: 7-alpine
@@ -24,8 +27,17 @@ redis:
   podDisruptionBudget:
     enabled: false
     minAvailable: 1
+externalRedis:
+  url: ''
+  username: ''
+  password: ''
+  existingSecret: ''
+  existingSecretPasswordKey: redis-password
 mongodb:
   enabled: true
+  auth:
+    enabled: true
+    rootUsername: hydra
   image:
     repository: mongo
     tag: '6.0'
@@ -47,6 +59,10 @@ mongodb:
   podDisruptionBudget:
     enabled: false
     minAvailable: 1
+externalMongodb:
+  url: ''
+  existingSecret: ''
+  existingSecretUrlKey: mongo-url
 scheduler:
   enabled: true
   mode: combined
@@ -120,6 +136,7 @@ workers:
     terminationGracePeriodSeconds: 60
     workerState: online
     requireRedisAcl: true
+    extraEnv: []
     image:
       repository: hydra-worker
       tag: 0.3.0
@@ -148,6 +165,7 @@ workers:
     terminationGracePeriodSeconds: 60
     workerState: online
     requireRedisAcl: true
+    extraEnv: []
     image:
       repository: hydra-go-worker
       tag: 0.3.0

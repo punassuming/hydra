@@ -83,6 +83,9 @@ spec:
             - name: WORKER_REQUIRE_REDIS_ACL
               value: {{ $pool.requireRedisAcl | quote }}
             {{- end }}
+            {{- with $pool.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           resources:
             {{- toYaml $pool.resources | nindent 12 }}
           # The heartbeat loop touches this file every ~2s regardless of Redis
