@@ -19,6 +19,52 @@ def _is_allowed_path(path: str) -> bool:
     return path.startswith("/health")
 
 
+def _is_metrics_path(path: str) -> bool:
+    return path == "/metrics" or path.startswith("/metrics/")
+
+
+def _metrics_access(token: str | None) -> bool:
+    """Prometheus and KEDA read /metrics with HYDRA_METRICS_TOKEN (or the admin token); HYDRA_METRICS_PUBLIC opens it."""
+    if os.getenv("HYDRA_METRICS_PUBLIC", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    expected = os.getenv("HYDRA_METRICS_TOKEN", "").strip()
+    return bool(expected and token and hmac.compare_digest(token, expected))
+
+
+# The header a login proxy in front of Hydra (oauth2-proxy, see docs/login-proxy.md) sets to the signed-in user.
+# Only read when configured, and only as a label for the audit trail: it grants nothing, since requests still need
+# a token. Never point it at a header that clients can set directly.
+def _user_header() -> str:
+    return os.getenv("HYDRA_TRUSTED_USER_HEADER", "").strip()
+
+
+def _request_user_from_header(request: Request) -> str | None:
+    header = _user_header()
+    if not header:
+        return None
+    value = (request.headers.get(header) or "").strip()
+    return value[:256] or None
+
+
+def request_user(request: Request) -> str | None:
+    """The signed-in user the login proxy named for this request, if any."""
+    return getattr(request.state, "user", None)
+
+
+def _audit_change(request: Request) -> None:
+    """One log line per state-changing API call (POST, PUT, PATCH, DELETE), naming who made it."""
+    if request.method.upper() in ("GET", "HEAD", "OPTIONS"):
+        return
+    logger.info(
+        "audit method=%s path=%s domain=%s admin=%s user=%s",
+        request.method.upper(),
+        request.url.path,
+        getattr(request.state, "domain", "-"),
+        bool(getattr(request.state, "is_admin", False)),
+        request_user(request) or "-",
+    )
+
+
 def _extract_token(request: Request) -> str | None:
     header = request.headers.get("x-api-key") or request.headers.get("authorization", "").replace("Bearer ", "").strip()
     if header:
@@ -81,24 +127,35 @@ async def enforce_api_key(request: Request, call_next):
     token = _extract_token(request)
     req_domain = _extract_domain(request)
     admin_token = ADMIN_TOKEN or os.getenv("ADMIN_TOKEN")
+    request.state.user = _request_user_from_header(request)
 
     # Admin token short-circuit (respect ?domain override for observation)
     if admin_token and hmac.compare_digest(token or "", admin_token):
         # Audit trail: cross-domain overrides and every state-changing admin
         # call. Routine admin reads (UI polling) stay silent to avoid log spam.
         method = request.method.upper()
-        if req_domain or method not in ("GET", "HEAD"):
+        if req_domain and method in ("GET", "HEAD"):
             logger.info(
-                "admin token used method=%s domain=%s path=%s",
+                "admin token used method=%s domain=%s path=%s user=%s",
                 method,
-                req_domain or ADMIN_DOMAIN,
+                req_domain,
                 request.url.path,
+                request.state.user or "-",
             )
         request.state.domain = req_domain or ADMIN_DOMAIN
         request.state.is_admin = True
+        _audit_change(request)
         return await call_next(request)
 
     if _is_allowed_path(request.url.path):
+        return await call_next(request)
+
+    if _is_metrics_path(request.url.path):
+        if not _metrics_access(token):
+            return _unauthorized_response()
+        request.state.domain = req_domain or ADMIN_DOMAIN
+        request.state.is_admin = False
+        request.state.is_metrics = True
         return await call_next(request)
 
     if not token:
@@ -114,4 +171,5 @@ async def enforce_api_key(request: Request, call_next):
     request.state.domain = req_domain
     request.state.is_admin = False
     request.state.token_hash = token_hash
+    _audit_change(request)
     return await call_next(request)

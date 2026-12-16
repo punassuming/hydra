@@ -110,6 +110,25 @@ def test_update_job_records_a_version():
     assert version_doc["after"]["timeout"] == 99
 
 
+def test_update_job_records_the_login_proxy_user(monkeypatch):
+    monkeypatch.setenv("HYDRA_TRUSTED_USER_HEADER", "X-Forwarded-Email")
+    db = FakeDB([_job_doc("job-1", "prod")])
+    with patch("scheduler.api.jobs.get_db", return_value=db):
+        headers = {**_admin_headers(), "X-Forwarded-Email": "pat@example.com"}
+        resp = client.put("/jobs/job-1", json={"timeout": 99}, headers=headers)
+    assert resp.status_code == 200
+    assert db.job_versions.docs[0]["changed_by_user"] == "pat@example.com"
+
+
+def test_update_job_without_proxy_has_no_user(monkeypatch):
+    monkeypatch.delenv("HYDRA_TRUSTED_USER_HEADER", raising=False)
+    db = FakeDB([_job_doc("job-1", "prod")])
+    with patch("scheduler.api.jobs.get_db", return_value=db):
+        headers = {**_admin_headers(), "X-Forwarded-Email": "pat@example.com"}
+        client.put("/jobs/job-1", json={"timeout": 99}, headers=headers)
+    assert db.job_versions.docs[0]["changed_by_user"] is None
+
+
 def test_update_job_increments_version_across_multiple_updates():
     db = FakeDB([_job_doc("job-1", "prod")])
     with patch("scheduler.api.jobs.get_db", return_value=db):

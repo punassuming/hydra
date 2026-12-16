@@ -7,7 +7,7 @@ from typing import Dict, List
 
 from pymongo import ReturnDocument
 
-from . import pipelines
+from . import metrics, pipelines
 from .event_bus import event_bus
 from .models.job_definition import ScheduleConfig
 from .mongo_client import get_db
@@ -601,6 +601,7 @@ def sla_monitoring_loop(stop_event: threading.Event):
                     )
                     if result.modified_count == 0:
                         continue
+                    metrics.record_sla_miss(domain, r=get_redis())
                     log.warning(
                         "SLA missed for job %s run %s (%.1fs > %ss); firing alerts",
                         job_id,

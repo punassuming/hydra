@@ -19,6 +19,7 @@ from ..models.pipeline import PipelineDefinition, PipelineRerunRequest, Pipeline
 from ..mongo_client import get_db
 from ..redis_client import get_redis
 from ..utils import pipeline_engine as engine
+from ..utils.auth import request_user
 from ..utils.schedule import initialize_schedule, ticks_between
 
 router = APIRouter()
@@ -239,7 +240,9 @@ def run_pipeline(ref: str, request: Request, body: PipelineRunRequest = Body(def
     """Start a pipeline run now (it waits as ``queued`` while the pipeline is at its ``max_active_runs``)."""
     db = get_db()
     doc = _load_pipeline(db, ref, request)
-    run_id = pipelines.create_pipeline_run(get_redis(), db, doc, trigger="manual", params=body.params)
+    run_id = pipelines.create_pipeline_run(
+        get_redis(), db, doc, trigger="manual", params=body.params, requested_by=request_user(request)
+    )
     status = (db.pipeline_runs.find_one({"_id": run_id}, {"status": 1}) or {}).get("status")
     return {"pipeline_id": doc["_id"], "pipeline_run_id": run_id, "status": status}
 
@@ -274,6 +277,7 @@ def backfill_pipeline(ref: str, body: PipelineBackfillRequest, request: Request)
     params["HYDRA_IS_BACKFILL"] = "true"
 
     r = get_redis()
+    user = request_user(request)
     run_ids: List[str] = []
     if doc.get("schedule"):
         schedule = ScheduleConfig.model_validate(doc["schedule"])
@@ -286,12 +290,16 @@ def backfill_pipeline(ref: str, body: PipelineBackfillRequest, request: Request)
                 detail=f"backfill range covers more than {_MAX_BACKFILL_RUNS} of this pipeline's ticks; use a shorter range",
             )
         for tick in ticks:
-            run_ids.append(pipelines.create_pipeline_run(r, db, doc, trigger="backfill", params=params, tick_ts=tick))
+            run_ids.append(
+                pipelines.create_pipeline_run(r, db, doc, trigger="backfill", params=params, tick_ts=tick, requested_by=user)
+            )
     else:
         day = start
         while day <= end:
             run_ids.append(
-                pipelines.create_pipeline_run(r, db, doc, trigger="backfill", params=params, execution_date=day.isoformat())
+                pipelines.create_pipeline_run(
+                    r, db, doc, trigger="backfill", params=params, execution_date=day.isoformat(), requested_by=user
+                )
             )
             day += timedelta(days=1)
     return {"pipeline_id": doc["_id"], "queued_count": len(run_ids), "pipeline_run_ids": run_ids}

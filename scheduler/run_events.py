@@ -8,7 +8,7 @@ from typing import Any, Dict
 
 from pymongo.errors import DuplicateKeyError
 
-from . import pipelines
+from . import metrics, pipelines
 from .models.job_run import TERMINAL_STATES
 from .mongo_client import get_db
 from .redis_client import get_redis
@@ -275,6 +275,7 @@ def _handle_run_start(payload: Dict[str, Any]):
         except Exception:
             pass  # a stale entry is skipped when popped: the run is no longer pending
         pipeline_run = existing
+        doc["queue_latency_ms"] = started.get("queue_latency_ms")
     elif existing is not None:
         # Already running or terminal: a duplicate or replayed event.
         existing_status = existing.get("status", "unknown")
@@ -320,6 +321,9 @@ def _handle_run_start(payload: Dict[str, Any]):
 
     worker_id = payload.get("worker_id")
     domain = payload.get("domain", "prod")
+    latency_ms = doc.get("queue_latency_ms")
+    wait_s = float(latency_ms) / 1000.0 if isinstance(latency_ms, (int, float)) else None
+    metrics.record_run_started(domain, wait_s, r=get_redis())
     if worker_id:
         append_worker_op(
             domain=domain,
@@ -458,6 +462,8 @@ def _handle_run_end(payload: Dict[str, Any]):
                 {"$set": update_doc},
             )
 
+    metrics.record_run_finished(domain, status, duration, r=get_redis())
+
     if full_output:
         try:
             store_full_output(db, run_id, domain, full_output)
@@ -502,6 +508,7 @@ def _handle_run_end(payload: Dict[str, Any]):
         # what runs next.
         _trigger_dependents(job_id, domain, db, upstream_run_id=run_id)
     elif decision.action == RETRY:
+        metrics.record_retry(domain, r=get_redis())
         _enqueue_job_for_retry(
             job_id=job_id,
             domain=domain,

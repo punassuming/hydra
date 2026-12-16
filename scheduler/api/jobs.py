@@ -21,6 +21,7 @@ from ..models.run_params import PARAM_KEY_MAX_LENGTH, PARAM_KEY_PATTERN, RunJobR
 from ..mongo_client import get_db
 from ..redis_client import get_redis
 from ..utils import run_queue
+from ..utils.auth import request_user
 from ..utils.job_validation import validate_job_definition as _validate_job_definition
 from ..utils.schedule import initialize_schedule, ticks_between
 
@@ -64,7 +65,9 @@ def _sanitize_job_response(job: JobDefinition) -> dict:
 _VERSION_INSERT_ATTEMPTS = 5
 
 
-def _record_job_version(db, job_id: str, before: dict, after: JobDefinition, *, domain: str, is_admin: bool) -> None:
+def _record_job_version(
+    db, job_id: str, before: dict, after: JobDefinition, *, domain: str, is_admin: bool, user: str | None = None
+) -> None:
     """Insert an audit snapshot of a job update into job_versions.
 
     Diffing (if a version-history UI wants one) should compare at the
@@ -78,6 +81,8 @@ def _record_job_version(db, job_id: str, before: dict, after: JobDefinition, *, 
         "domain": domain,
         "changed_by_domain": domain,
         "changed_by_is_admin": is_admin,
+        # The signed-in user a login proxy named (HYDRA_TRUSTED_USER_HEADER), when there is one.
+        "changed_by_user": user,
         "before": _sanitize_job_dict(before),
         "after": _sanitize_job_dict(after.to_mongo()),
     }
@@ -170,6 +175,7 @@ def _enqueue_job(
     job: dict | None = None,
     execution_date: str | None = None,
     tick_ts=None,
+    requested_by: str | None = None,
 ) -> str | None:
     """Queue a run of ``job_id`` (a pending run document first, then its id on the pending queue). Returns the run id."""
     db = get_db()
@@ -189,6 +195,7 @@ def _enqueue_job(
         retry_attempt=retry_attempt,
         execution_date=execution_date,
         tick_ts=tick_ts,
+        extra={"requested_by": requested_by} if requested_by else None,
     )
     payload = {"job_id": job_id, "run_id": run_id, "reason": reason, "priority": run_queue.job_priority(job), "domain": domain}
     if extra_payload:
@@ -337,7 +344,7 @@ def update_job(job_id: str, updates: JobUpdate, request: Request):
         raise HTTPException(status_code=422, detail=validation.errors)
     job_def = _attach_schedule(job_def, force="schedule" in update_doc)
     _replace_job_definition(db, job_id, job_def)
-    _record_job_version(db, job_id, existing, job_def, domain=job_def.domain, is_admin=is_admin)
+    _record_job_version(db, job_id, existing, job_def, domain=job_def.domain, is_admin=is_admin, user=request_user(request))
     event_bus.publish("job_updated", {"job_id": job_id, "domain": job_def.domain})
     return _sanitize_job_response(job_def)
 
@@ -470,6 +477,7 @@ def run_job_now(job_id: str, request: Request, body: RunJobRequest = Body(defaul
         domain=doc.get("domain", "prod"),
         params=body.params or None,
         job=doc,
+        requested_by=request_user(request),
     )
     event_bus.publish("job_manual_run", {"job_id": job_id, "run_id": run_id, "domain": doc.get("domain", "prod")})
     return {"job_id": job_id, "queued": True, "run_id": run_id}
@@ -535,7 +543,15 @@ def backfill_job(job_id: str, body: BackfillRequest, request: Request):
                 detail=f"backfill range covers more than {_MAX_BACKFILL_RUNS} of this job's ticks; use a shorter range",
             )
         for tick in ticks:
-            _enqueue_job(job_id, reason="backfill", domain=job_domain, params=backfill_params, job=doc, tick_ts=tick)
+            _enqueue_job(
+                job_id,
+                reason="backfill",
+                domain=job_domain,
+                params=backfill_params,
+                job=doc,
+                tick_ts=tick,
+                requested_by=request_user(request),
+            )
         queued_count = len(ticks)
     else:
         current = start_dt
@@ -548,6 +564,7 @@ def backfill_job(job_id: str, body: BackfillRequest, request: Request):
                 params=backfill_params,
                 job=doc,
                 execution_date=current.isoformat(),
+                requested_by=request_user(request),
             )
             current += timedelta(days=1)
             queued_count += 1
@@ -610,7 +627,12 @@ def run_adhoc_job(job: JobCreate, request: Request):
     job_def = _attach_schedule(job_def, force=True)
     _insert_job_definition(db, job_def)
     _enqueue_job(
-        job_def.id, reason="adhoc_run", priority=job_def.priority, domain=domain, job=job_def.model_dump(by_alias=True)
+        job_def.id,
+        reason="adhoc_run",
+        priority=job_def.priority,
+        domain=domain,
+        job=job_def.model_dump(by_alias=True),
+        requested_by=request_user(request),
     )
     return _sanitize_job_response(job_def)
 

@@ -127,6 +127,15 @@ class FakeRedis:
     def hgetall(self, key):
         return dict(self.data.get(key) or {})
 
+    def hincrbyfloat(self, key, field, amount=1.0):
+        h = self.data.setdefault(key, {})
+        value = float(h.get(field, 0)) + float(amount)
+        h[field] = repr(value)
+        return value
+
+    def pipeline(self, transaction=True):
+        return _FakePipeline(self)
+
     # -- sets -----------------------------------------------------------------
     def sadd(self, key, *members):
         s = self.data.setdefault(key, set())
@@ -154,6 +163,28 @@ class FakeRedis:
 
     def get(self, key):
         return self.data.get(key)
+
+
+class _FakePipeline:
+    """Queues calls and runs them on execute(), like redis-py's pipeline."""
+
+    def __init__(self, redis):
+        self._redis = redis
+        self._calls = []
+
+    def __getattr__(self, name):
+        method = getattr(self._redis, name)
+
+        def queue(*args, **kwargs):
+            self._calls.append((method, args, kwargs))
+            return self
+
+        return queue
+
+    def execute(self):
+        results = [method(*args, **kwargs) for method, args, kwargs in self._calls]
+        self._calls = []
+        return results
 
 
 _MISSING = object()

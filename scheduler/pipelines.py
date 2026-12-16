@@ -58,6 +58,7 @@ def build_pipeline_run(
     tick_ts: Any = None,
     execution_date: Optional[str] = None,
     run_id: Optional[str] = None,
+    requested_by: Optional[str] = None,
 ) -> dict:
     tasks = engine.task_specs(pipeline.get("tasks") or [])
     now = _now()
@@ -71,6 +72,7 @@ def build_pipeline_run(
         "params": {str(k): str(v) for k, v in (params or {}).items()},
         "tick_ts": run_queue.to_datetime(tick_ts),
         "execution_date": execution_date,
+        "requested_by": requested_by,
         "created_ts": now,
         "started_ts": None,
         "finished_ts": None,

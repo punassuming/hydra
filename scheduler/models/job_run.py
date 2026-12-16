@@ -75,3 +75,5 @@ class JobRun(BaseModel):
     pipeline_id: Optional[str] = None
     pipeline_run_id: Optional[str] = None
     pipeline_task: Optional[str] = None
+    # Who asked for a manual, ad hoc or backfill run, when a login proxy named the user (HYDRA_TRUSTED_USER_HEADER).
+    requested_by: Optional[str] = None

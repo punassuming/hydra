@@ -59,6 +59,8 @@ def run_to_api(run: dict[str, Any], job: Optional[dict], logs: Optional[LogStore
         "pipeline_id": run.get("pipeline_id"),
         "pipeline_run_id": run.get("pipeline_run_id"),
         "pipeline_task": run.get("pipeline_task"),
+        # lite has no login proxy; kept for shape parity with the main edition
+        "requested_by": None,
     }
     return out
 
