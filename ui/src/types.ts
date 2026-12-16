@@ -391,3 +391,71 @@ export interface SchedulerEvent {
   payload: Record<string, unknown>;
   ts: number;
 }
+
+// ---------------------------------------------------------------------------------------------- pipelines
+
+export type PipelineTaskState =
+  | "none"
+  | "queued"
+  | "running"
+  | "success"
+  | "failed"
+  | "upstream_failed"
+  | "skipped";
+
+export type PipelineRunStatus = "queued" | "running" | "success" | "failed" | "cancelled";
+
+export interface PipelineTask {
+  name: string;
+  job: string;
+  job_id?: string | null;
+  depends_on: string[];
+  trigger_rule: string;
+  params?: Record<string, string>;
+}
+
+export interface Pipeline {
+  id: string;
+  name: string;
+  domain?: string;
+  description?: string;
+  schedule?: ScheduleConfig | null;
+  params?: Record<string, string>;
+  max_active_runs: number;
+  tags?: string[];
+  tasks: PipelineTask[];
+  latest_run?: { id: string; status: PipelineRunStatus; created_ts?: string } | null;
+}
+
+export interface PipelineTaskEntry {
+  state: PipelineTaskState;
+  run_id?: string | null;
+  reason?: string | null;
+  outputs?: Record<string, unknown>;
+  output_warnings?: string[];
+  previous_run_ids?: string[];
+  run?: { status: string; start_ts?: string; end_ts?: string; returncode?: number; worker_id?: string; retry_attempt?: number };
+}
+
+export interface PipelineRun {
+  id: string;
+  pipeline_id: string;
+  pipeline_name: string;
+  status: PipelineRunStatus;
+  trigger: string;
+  params?: Record<string, string>;
+  tick_ts?: string | null;
+  execution_date?: string | null;
+  created_ts: string;
+  started_ts?: string | null;
+  finished_ts?: string | null;
+  rerun_count?: number;
+  tasks: Record<string, PipelineTaskEntry>;
+  task_order?: string[];
+  task_counts?: Record<string, number>;
+}
+
+export interface PipelineGraph {
+  nodes: { id: string; job: string; job_id?: string; trigger_rule: string }[];
+  edges: { from: string; to: string }[];
+}

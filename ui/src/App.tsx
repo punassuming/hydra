@@ -7,6 +7,8 @@ import { HomePage } from "./pages/Home";
 import { JobDetailPage } from "./pages/JobDetail";
 import { ObservePage } from "./pages/Observe";
 import { WorkersPage } from "./pages/Workers";
+import { PipelinesPage } from "./pages/Pipelines";
+import { PipelineDetailPage } from "./pages/PipelineDetail";
 import { AdminPage } from "./pages/Admin";
 import { HydraLogo } from "./components/HydraLogo";
 import { HeaderSettings } from "./components/HeaderSettings";
@@ -66,6 +68,7 @@ function AppShell({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode: (
     () => {
       const items = [
         { value: "operate", label: "Operate", path: "/" },
+        { value: "pipelines", label: "Pipelines", path: "/pipelines" },
         { value: "observe", label: "Observe", path: "/observe" },
         { value: "workers", label: "Workers", path: "/workers" },
       ];
@@ -74,6 +77,7 @@ function AppShell({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode: (
     [],
   );
   const currentNav = useMemo(() => {
+    if (location.pathname.startsWith("/pipelines")) return "pipelines";
     if (location.pathname.startsWith("/observe")) return "observe";
     if (location.pathname.startsWith("/workers")) return "workers";
     if (location.pathname.startsWith("/admin")) return undefined;
@@ -217,6 +221,8 @@ function AppShell({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode: (
               element={<AdminPage />}
             />
             <Route path="/jobs/:jobId" element={<JobDetailPage />} />
+            <Route path="/pipelines" element={<PipelinesPage />} />
+            <Route path="/pipelines/:pipelineRef" element={<PipelineDetailPage />} />
           </Routes>
         </Content>
       </Layout>
