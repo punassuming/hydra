@@ -410,6 +410,27 @@ Operators can observe starvation via:
 - `GET /overview/pressure` — per-domain `stalled_count` and `max_no_worker_count`.
 - Scheduler logs (warning level).
 
+## Pipeline Runs
+
+A pipeline (see [pipelines.md](pipelines.md)) groups ordinary runs. Each trigger creates a `pipeline_runs` document
+holding a frozen copy of the tasks and, per task, its state, current run id and outputs. Task runs are normal
+`job_runs` documents with `pipeline_id`, `pipeline_run_id` and `pipeline_task`, queued and dispatched like any run.
+
+```mermaid
+flowchart LR
+    T[trigger loop / API / backfill] -->|create| PR[(pipeline_runs)]
+    PR -->|ready tasks| Q[run queue]
+    Q --> W[worker]
+    W -->|run_start / artifact_emitted / run_end| E[run_events]
+    E -->|on_task_run_changed| PR
+    RL[reconcile loop] -->|re-evaluate, requeue lost task runs| PR
+```
+
+Every change to a pipeline run is a compare-and-set on its `version`, so two scheduler replicas (or an event and
+the reconcile loop) never both start a task. When a task run ends, the run end handler decides retries as usual;
+a retry keeps the task `queued` and carries `retry_of`. A task run does not trigger its job's `depends_on`
+dependents. Lite runs the same engine (`scheduler/utils/pipeline_engine.py`) under its store lock.
+
 ## Failover Semantics
 
 ### Trigger conditions

@@ -17,6 +17,10 @@ Hydra's documentation is organized by topic so the `docs/` directory stays easy 
   - Run lifecycle and event ingestion semantics
   - Backpressure and queue visibility
 
+## Pipelines
+
+- [`pipelines.md`](pipelines.md) — pipeline files: tasks that wait for all their upstream tasks, trigger rules, run dates, small values passed between tasks, reruns, backfills, `hydra-ctl pipeline` and the API
+
 ## Deployment
 
 - [`windows-worker-bootstrap.md`](windows-worker-bootstrap.md) — running a Hydra worker on Windows as either a Task Scheduler watchdog or a Windows Service (NSSM)

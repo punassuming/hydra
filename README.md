@@ -18,6 +18,7 @@
 |---|---|
 | **Executors** | `shell`, `python`, `batch`, `powershell`, `sql` (Postgres/MySQL/MSSQL/Oracle/MongoDB), `http` (REST/webhooks), `external`, `sensor` (poll HTTP/SQL until a condition is met) |
 | **Scheduling** | Immediate, cron (with timezone), interval — with optional `start_at`/`end_at` windows |
+| **Pipelines** | Multi-task pipelines with fan-in, trigger rules, a shared run date, values passed between tasks, reruns and backfills |
 | **Source Provisioning** | Git clone (PAT auth, sparse checkout), local `copy`, SSH `rsync` |
 | **AI Assistance** | Natural-language job generation, run failure analysis, run-diff root-cause diagnosis, and duration prediction via Google Gemini or OpenAI — plus a canned, LLM-free "Investigate" sweep for common ops questions |
 | **Multi-Domain** | Full tenant isolation with per-domain tokens and Redis ACL scoping |
@@ -395,6 +396,7 @@ Target specific workers using the `affinity` block:
 - **Concurrency control**: `MAX_CONCURRENCY` per worker; `bypass_concurrency` for priority jobs
 - **Failover**: when a worker goes offline, jobs it had not started are requeued and started runs end `failed`, so each job's `max_retries` decides whether it runs again
 - **Dependency graph**: `depends_on` list; `GET /jobs/{job_id}/graph` returns full upstream/downstream graph
+- **Pipelines**: a separate YAML file of tasks and edges; each trigger makes one pipeline run that starts a task once its upstream tasks finished (trigger rules such as `all_success` and `all_done`), shares one run date and params, passes small values downstream, and reruns just the failed part. See [docs/pipelines.md](docs/pipelines.md)
 - **Completion criteria**: match on exit codes, stdout/stderr contains/not-contains
 
 ---

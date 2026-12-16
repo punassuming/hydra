@@ -1,0 +1,56 @@
+# Jobs used by examples/pipeline-nightly.yaml. Apply them first:
+#
+#   uv run python scripts/hydra-apply.py --file examples/pipeline-nightly-jobs.yaml \
+#       --token $API_TOKEN --domain prod
+#
+# Their schedules are disabled, so they run only as tasks of the pipeline (a pipeline task runs its job whether
+# or not the job's own schedule is enabled). Each prints a small output with the __HYDRA_ARTIFACT__ marker and
+# reads its upstream tasks' outputs from HYDRA_UPSTREAM_OUTPUTS.
+
+- name: demo-extract-orders
+  user: demo
+  executor:
+    type: python
+    code: |
+      import json, os
+      day = os.environ.get("HYDRA_EXECUTION_DATE", "manual")
+      print(f"extracting orders for {day}")
+      print("__HYDRA_ARTIFACT__: " + json.dumps({"name": "orders", "metadata": {"day": day, "rows": 1500}}))
+  timeout: 60
+  schedule: {mode: cron, cron: "0 0 1 1 *", enabled: false}
+
+- name: demo-clean-orders
+  user: demo
+  executor:
+    type: python
+    code: |
+      import json, os
+      shard = os.environ.get("SHARD", "all")
+      upstream = json.loads(os.environ.get("HYDRA_UPSTREAM_OUTPUTS", "{}"))
+      rows = upstream.get("extract", {}).get("orders", {}).get("rows", 0)
+      kept = rows // 2
+      print(f"cleaning shard {shard}: kept {kept} of {rows} rows")
+      print("__HYDRA_ARTIFACT__: " + json.dumps({"name": "clean", "metadata": {"shard": shard, "rows": kept}}))
+  timeout: 60
+  schedule: {mode: cron, cron: "0 0 1 1 *", enabled: false}
+
+- name: demo-load-warehouse
+  user: demo
+  executor:
+    type: python
+    code: |
+      import json, os
+      upstream = json.loads(os.environ.get("HYDRA_UPSTREAM_OUTPUTS", "{}"))
+      total = sum(task.get("clean", {}).get("rows", 0) for task in upstream.values())
+      print(f"loading {total} rows from {sorted(upstream)}")
+  timeout: 60
+  schedule: {mode: cron, cron: "0 0 1 1 *", enabled: false}
+
+- name: demo-send-report
+  user: demo
+  executor:
+    type: shell
+    shell: bash
+    script: echo "report for ${HYDRA_EXECUTION_DATE:-manual run} (pipeline run ${HYDRA_PIPELINE_RUN_ID})"
+  timeout: 30
+  schedule: {mode: cron, cron: "0 0 1 1 *", enabled: false}
