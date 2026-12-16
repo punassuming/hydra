@@ -413,6 +413,14 @@ def delete_job(job_id: str, request: Request):
     if not is_admin and job_domain != domain:
         raise HTTPException(status_code=403, detail="forbidden")
 
+    using = db.pipelines.find({"domain": job_domain, "tasks.job_id": job_id}, {"name": 1})
+    users = sorted({p.get("name", p["_id"]) for p in using})
+    if users:
+        raise HTTPException(
+            status_code=409,
+            detail=f"job is a task in pipeline(s) {', '.join(users)}; remove it from them first",
+        )
+
     db.job_definitions.delete_one({"_id": job_id})
 
     run_queue.cancel_pending_runs(get_redis(), db, job_id, job_domain)

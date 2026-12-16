@@ -63,10 +63,24 @@ class FakeCollection:
         self.docs.pop(job_id, None)
 
 
+class PipelinesCollection:
+    def __init__(self, docs=None):
+        self.docs = list(docs or [])
+
+    def find(self, query, projection=None):
+        return [
+            d
+            for d in self.docs
+            if d.get("domain", "prod") == query.get("domain", "prod")
+            and any(t.get("job_id") == query.get("tasks.job_id") for t in d.get("tasks", []))
+        ]
+
+
 class FakeDB:
-    def __init__(self, jobs=None, runs=None):
+    def __init__(self, jobs=None, runs=None, pipelines=None):
         self.job_definitions = FakeCollection(jobs)
         self.job_runs = RunsCollection(runs)
+        self.pipelines = PipelinesCollection(pipelines)
 
 
 class FakeRedis:
@@ -115,6 +129,17 @@ def test_delete_job_drops_its_pending_runs_but_keeps_history():
     assert set(db.job_runs.docs) == {"run-done"}
     assert ("job_queue:prod:pending", "run-queued") in r.zrem_calls
     assert ("run_delayed:prod", "run-queued") in r.zrem_calls
+
+
+def test_delete_job_used_by_a_pipeline_is_refused():
+    pipelines = [{"_id": "p1", "name": "nightly", "domain": "prod", "tasks": [{"name": "t", "job_id": "job-1"}]}]
+    db = FakeDB([_job_doc("job-1", "prod")], pipelines=pipelines)
+    with patch("scheduler.api.jobs.get_db", return_value=db), \
+         patch("scheduler.api.jobs.get_redis", return_value=FakeRedis()):
+        resp = client.delete("/jobs/job-1", headers=_admin_headers())
+    assert resp.status_code == 409
+    assert "nightly" in resp.json()["detail"]
+    assert db.job_definitions.deleted_ids == []
 
 
 def test_delete_job_not_found():

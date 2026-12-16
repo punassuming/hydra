@@ -89,6 +89,15 @@ def ensure_indexes() -> None:
     db.job_definitions.create_index([("domain", 1), ("created_at", -1)])
     db.job_definitions.create_index([("domain", 1), ("depends_on", 1)])
 
+    # Pipelines: schedule trigger scan, task runs of a pipeline run, pipeline runs by pipeline and state.
+    db.pipelines.create_index([("domain", 1), ("schedule.enabled", 1), ("schedule.next_run_at", 1)])
+    db.pipelines.create_index([("domain", 1), ("tasks.job_id", 1)])
+    db.pipeline_runs.create_index([("pipeline_id", 1), ("status", 1), ("created_ts", 1)])
+    db.pipeline_runs.create_index([("pipeline_id", 1), ("created_ts", -1)])
+    db.pipeline_runs.create_index([("status", 1)])
+    db.pipeline_runs.create_index([("finished_ts", 1)])
+    db.job_runs.create_index([("pipeline_run_id", 1)], sparse=True)
+    db.job_runs.create_index([("retry_of", 1)], sparse=True)
     db.job_versions.create_index([("job_id", 1), ("version", -1)])
     db.job_versions.create_index([("domain", 1), ("changed_at", -1)])
 
@@ -103,6 +112,7 @@ def ensure_indexes() -> None:
         (db.job_definitions, [("domain", 1), ("name", 1)]),
         (db.credentials, [("domain", 1), ("name", 1)]),
         (db.domains, [("domain", 1)]),
+        (db.pipelines, [("domain", 1), ("name", 1)]),
     ):
         try:
             collection.create_index(keys, unique=True)

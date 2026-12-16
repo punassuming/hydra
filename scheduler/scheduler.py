@@ -7,6 +7,7 @@ from typing import Dict, List
 
 from pymongo import ReturnDocument
 
+from . import pipelines
 from .event_bus import event_bus
 from .models.job_definition import ScheduleConfig
 from .mongo_client import get_db
@@ -488,6 +489,34 @@ def _trigger_job(r, db, domain: str, job: dict, now: datetime) -> int:
     return queued
 
 
+def _trigger_pipeline(r, db, pipeline: dict, now: datetime) -> int:
+    """Create a pipeline run for each due tick of a scheduled pipeline (misfire policy as for jobs). Returns runs made.
+
+    Overlap is the pipeline's ``max_active_runs``: a run beyond it waits as ``queued``.
+    """
+    schedule_doc = pipeline.get("schedule") or {}
+    next_run_at = schedule_doc.get("next_run_at")
+    if not next_run_at:
+        return 0
+    schedule = ScheduleConfig.model_validate(schedule_doc)
+    ticks, next_schedule = plan_ticks(schedule, now)
+    run_ticks, dropped = select_ticks(schedule, ticks, now)
+    updated = db.pipelines.find_one_and_update(
+        {"_id": pipeline["_id"], "schedule.next_run_at": next_run_at},
+        {"$set": {"schedule": next_schedule.model_dump(by_alias=True)}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        return 0
+    if dropped:
+        log.info(
+            "Pipeline %s: %d missed tick(s) dropped by misfire_policy=%s", pipeline["_id"], len(dropped), schedule.misfire_policy
+        )
+    for tick in run_ticks:
+        pipelines.create_pipeline_run(r, db, updated, trigger="schedule", tick_ts=tick)
+    return len(run_ticks)
+
+
 def schedule_trigger_loop(stop_event: threading.Event):
     r = get_redis()
     db = get_db()
@@ -507,6 +536,15 @@ def schedule_trigger_loop(stop_event: threading.Event):
                 ).limit(100)
                 for job in due_jobs:
                     _trigger_job(r, db, domain, job, now)
+                due_pipelines = db.pipelines.find(
+                    {
+                        "domain": domain,
+                        "schedule.enabled": True,
+                        "schedule.next_run_at": {"$ne": None, "$lte": now},
+                    }
+                ).limit(100)
+                for pipeline in due_pipelines:
+                    _trigger_pipeline(r, db, pipeline, now)
         except Exception as exc:
             log.exception("Error in schedule trigger loop: %s", exc)
             time.sleep(1)
@@ -679,6 +717,8 @@ def _purge_old_runs(db, retention_days: int) -> int:
     result = db.job_runs.delete_many({"start_ts": {"$lt": cutoff}})
     # Full output kept outside run documents (utils/run_logs.py) ages out with them.
     delete_output_older_than(db, cutoff)
+    # Finished pipeline runs age out the same way (a run still in progress is kept whatever its age).
+    db.pipeline_runs.delete_many({"finished_ts": {"$ne": None, "$lt": cutoff}})
     return result.deleted_count
 
 
@@ -776,13 +816,17 @@ def run_reconcile_loop(stop_event: threading.Event):
     """Keep Redis in step with the run documents (see ``run_queue.reconcile_domain``).
 
     Each pass moves retries whose delay is over onto the due queue, re-queues pending runs Redis lost, returns
-    dispatched runs no worker holds to pending, and adopts backfill items an older scheduler left behind.
+    dispatched runs no worker holds to pending, and adopts backfill items an older scheduler left behind. Every
+    ``HYDRA_RECONCILE_PIPELINE_SECONDS`` it also brings the running pipeline runs up to date.
     """
     r = get_redis()
     db = get_db()
     interval = float(os.getenv("HYDRA_RECONCILE_INTERVAL_SECONDS", "2"))
     pending_stale = float(os.getenv("HYDRA_RECONCILE_PENDING_SECONDS", "60"))
     dispatched_stale = float(os.getenv("HYDRA_RECONCILE_DISPATCHED_SECONDS", "600"))
+    # Pipeline runs move forward on run events; this pass only catches what slipped through.
+    pipeline_interval = float(os.getenv("HYDRA_RECONCILE_PIPELINE_SECONDS", "15"))
+    last_pipeline_pass = 0.0
     log.info(
         "Run reconcile loop started (every %.0fs; pending after %.0fs, dispatched after %.0fs)",
         interval,
@@ -801,6 +845,10 @@ def run_reconcile_loop(stop_event: threading.Event):
                     pending_stale_seconds=pending_stale,
                     dispatched_stale_seconds=dispatched_stale,
                 )
+            now = time.monotonic()
+            if now - last_pipeline_pass >= pipeline_interval:
+                last_pipeline_pass = now
+                pipelines.reconcile(r, db)
         except Exception as exc:
             log.exception("Error in run reconcile loop: %s", exc)
         stop_event.wait(interval)

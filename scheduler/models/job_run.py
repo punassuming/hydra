@@ -69,3 +69,9 @@ class JobRun(BaseModel):
     duration: Optional[float] = None
     bypass_concurrency: Optional[bool] = None
     sla_miss_alerted: bool = False
+    # Set on a retry run: the run it retries.
+    retry_of: Optional[str] = None
+    # Set on a run that is one task of a pipeline run.
+    pipeline_id: Optional[str] = None
+    pipeline_run_id: Optional[str] = None
+    pipeline_task: Optional[str] = None

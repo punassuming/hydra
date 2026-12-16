@@ -209,16 +209,41 @@ def _matches(doc, query):
     return True
 
 
+def _set_path(doc, path, value):
+    parts = path.split(".")
+    cur = doc
+    for part in parts[:-1]:
+        cur = cur.setdefault(part, {})
+    cur[parts[-1]] = value
+
+
 def _apply(doc, update):
     for op, fields in update.items():
         if op == "$set":
-            doc.update(copy.deepcopy(fields))
+            for k, v in fields.items():
+                _set_path(doc, k, copy.deepcopy(v))
         elif op == "$inc":
             for k, v in fields.items():
-                doc[k] = doc.get(k, 0) + v
+                current = _get(doc, k)
+                _set_path(doc, k, (0 if current is _MISSING or current is None else current) + v)
         elif op == "$unset":
             for k in fields:
-                doc.pop(k, None)
+                parts = k.split(".")
+                parent = _get(doc, ".".join(parts[:-1])) if len(parts) > 1 else doc
+                if isinstance(parent, dict):
+                    parent.pop(parts[-1], None)
+        elif op == "$push":
+            for k, v in fields.items():
+                current = _get(doc, k)
+                items = list(current) if isinstance(current, list) else []
+                if isinstance(v, dict) and "$each" in v:
+                    items.extend(copy.deepcopy(v["$each"]))
+                    if "$slice" in v:
+                        n = v["$slice"]
+                        items = items[n:] if n < 0 else items[:n]
+                else:
+                    items.append(copy.deepcopy(v))
+                _set_path(doc, k, items)
         elif op == "$setOnInsert":
             pass
         else:
@@ -303,6 +328,14 @@ class FakeCollection:
                 return SimpleNamespace(deleted_count=1)
         return SimpleNamespace(deleted_count=0)
 
+    def distinct(self, field, query=None):
+        out = []
+        for d in self.find(query or {}):
+            v = _get(d, field)
+            if v is not _MISSING and v not in out:
+                out.append(v)
+        return out
+
     def delete_many(self, query):
         keys = [k for k, d in self.docs.items() if _matches(d, query)]
         for k in keys:
@@ -316,3 +349,5 @@ class FakeMongo:
         self.job_runs = FakeCollection(runs)
         self.run_logs = FakeCollection()
         self.artifacts = FakeCollection()
+        self.pipelines = FakeCollection()
+        self.pipeline_runs = FakeCollection()

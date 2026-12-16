@@ -9,7 +9,7 @@ class _FakeCollection:
         self.fail_unique = fail_unique
         self.created = []
 
-    def create_index(self, keys, unique=False):
+    def create_index(self, keys, unique=False, **_kwargs):
         if unique and self.fail_unique:
             raise Exception("E11000 duplicate key error (simulated pre-existing data)")
         self.created.append((keys, unique))
@@ -23,6 +23,8 @@ class _FakeDB:
         self.credentials = _FakeCollection("credentials", fail_unique=fail_unique)
         self.domains = _FakeCollection("domains", fail_unique=fail_unique)
         self.run_logs = _FakeCollection("run_logs")
+        self.pipelines = _FakeCollection("pipelines", fail_unique=fail_unique)
+        self.pipeline_runs = _FakeCollection("pipeline_runs")
 
 
 def test_ensure_indexes_creates_expected_job_runs_indexes():
@@ -41,6 +43,19 @@ def test_ensure_indexes_creates_expected_job_runs_indexes():
     assert [("domain", 1), ("status", 1), ("enqueued_ts", 1)] in created_keys
     assert [("domain", 1), ("status", 1), ("dispatched_ts", 1)] in created_keys
     assert [("worker_id", 1), ("status", 1)] in created_keys
+    # Pipeline task runs and retry chains.
+    assert [("pipeline_run_id", 1)] in created_keys
+    assert [("retry_of", 1)] in created_keys
+
+
+def test_ensure_indexes_creates_pipeline_indexes():
+    db = _FakeDB()
+    with patch("scheduler.startup.get_db", return_value=db):
+        ensure_indexes()
+
+    assert ([("domain", 1), ("name", 1)], True) in db.pipelines.created
+    assert [("domain", 1), ("tasks.job_id", 1)] in [keys for keys, _ in db.pipelines.created]
+    assert [("pipeline_id", 1), ("created_ts", -1)] in [keys for keys, _ in db.pipeline_runs.created]
 
 
 def test_ensure_indexes_creates_run_logs_indexes():
@@ -92,4 +107,4 @@ def test_ensure_indexes_survives_pre_existing_duplicate_data():
 
     # The non-unique performance indexes still get created regardless.
     created_keys = [keys for keys, _unique in db.job_runs.created]
-    assert len(created_keys) == 9
+    assert len(created_keys) == 11

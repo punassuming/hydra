@@ -8,6 +8,7 @@ from typing import Any, Dict
 
 from pymongo.errors import DuplicateKeyError
 
+from . import pipelines
 from .models.job_run import TERMINAL_STATES
 from .mongo_client import get_db
 from .redis_client import get_redis
@@ -85,10 +86,21 @@ def _enqueue_job_for_retry(
         not_before=time.time() + max(0, int(delay_seconds or 0)),
         tick_ts=failed_run.get("tick_ts"),
         execution_date=failed_run.get("execution_date"),
-        extra={"retry_of": failed_run.get("_id")} if failed_run.get("_id") else None,
+        extra=_retry_extra(failed_run),
     )
     log.info("Queued run %s to retry job %s (attempt %s, delay=%ss)", run_id, job_id, retry_attempt, delay_seconds)
     return run_id
+
+
+def _retry_extra(failed_run: dict) -> dict | None:
+    """Fields a retry run inherits: the run it retries, and its place in a pipeline run."""
+    extra = {key: failed_run[key] for key in _PIPELINE_RUN_FIELDS if failed_run.get(key)}
+    if failed_run.get("_id"):
+        extra["retry_of"] = failed_run["_id"]
+    return extra or None
+
+
+_PIPELINE_RUN_FIELDS = ("pipeline_id", "pipeline_run_id", "pipeline_task")
 
 
 def _trigger_dependents(job_id: str, domain: str, db, upstream_run_id: str | None = None):
@@ -238,7 +250,10 @@ def _handle_run_start(payload: Dict[str, Any]):
         "bypass_concurrency": bool(payload.get("bypass_concurrency", False)),
     }
 
-    existing = db.job_runs.find_one({"_id": run_id}, {"status": 1, "scheduled_ts": 1, "enqueued_ts": 1})
+    existing = db.job_runs.find_one(
+        {"_id": run_id}, {"status": 1, "scheduled_ts": 1, "enqueued_ts": 1, "pipeline_run_id": 1, "pipeline_task": 1}
+    )
+    pipeline_run = None
     if existing is not None and existing.get("status") in (run_queue.PENDING, run_queue.DISPATCHED):
         # The normal path: the run was recorded when it was queued; the worker has now started it.
         # A run that reconcile had put back to pending is taken too, so it is not dispatched a second time.
@@ -259,6 +274,7 @@ def _handle_run_start(payload: Dict[str, Any]):
             get_redis().zrem(run_queue.pending_key(payload.get("domain", "prod")), run_id)
         except Exception:
             pass  # a stale entry is skipped when popped: the run is no longer pending
+        pipeline_run = existing
     elif existing is not None:
         # Already running or terminal: a duplicate or replayed event.
         existing_status = existing.get("status", "unknown")
@@ -277,7 +293,17 @@ def _handle_run_start(payload: Dict[str, Any]):
             sort=[("dispatched_ts", 1)],
         )
         if placeholder:
-            for key in ("params", "tick_ts", "execution_date", "enqueue_reason", "enqueued_ts", "retry_attempt", "priority"):
+            for key in (
+                "params",
+                "tick_ts",
+                "execution_date",
+                "enqueue_reason",
+                "enqueued_ts",
+                "retry_attempt",
+                "priority",
+                "retry_of",
+                *_PIPELINE_RUN_FIELDS,
+            ):
                 if placeholder.get(key) is not None:
                     doc[key] = placeholder[key]
             if placeholder.get("tick_ts") is not None:
@@ -288,6 +314,9 @@ def _handle_run_start(payload: Dict[str, Any]):
             return
         if placeholder:
             db.job_runs.delete_one({"_id": placeholder["_id"], "status": run_queue.DISPATCHED})
+            if placeholder.get("pipeline_run_id"):
+                pipelines.replace_task_run(db, placeholder, run_id)
+                pipeline_run = placeholder
 
     worker_id = payload.get("worker_id")
     domain = payload.get("domain", "prod")
@@ -305,6 +334,8 @@ def _handle_run_start(payload: Dict[str, Any]):
             },
             ts=start_ts.timestamp(),
         )
+    if pipeline_run is not None:
+        pipelines.on_task_run_changed(get_redis(), db, pipeline_run)
 
 
 def _handle_run_end(payload: Dict[str, Any]):
@@ -316,7 +347,18 @@ def _handle_run_end(payload: Dict[str, Any]):
     end_ts = _to_datetime(payload.get("end_ts")) or datetime.now(timezone.utc)
     existing = db.job_runs.find_one(
         {"_id": run_id},
-        {"start_ts": 1, "status": 1, "params": 1, "tick_ts": 1, "execution_date": 1, "enqueue_reason": 1, "retry_attempt": 1},
+        {
+            "start_ts": 1,
+            "status": 1,
+            "params": 1,
+            "tick_ts": 1,
+            "execution_date": 1,
+            "enqueue_reason": 1,
+            "retry_attempt": 1,
+            "pipeline_id": 1,
+            "pipeline_run_id": 1,
+            "pipeline_task": 1,
+        },
     )
     start_ts = _to_datetime((existing or {}).get("start_ts")) or _to_datetime(payload.get("start_ts"))
     duration = (end_ts - start_ts).total_seconds() if start_ts else None
@@ -454,7 +496,10 @@ def _handle_run_end(payload: Dict[str, Any]):
             },
         )
     decision = decide_post_run(status, job_doc, int(payload.get("retry_attempt", 0)))
-    if decision.action == TRIGGER_DEPENDENTS:
+    in_pipeline = isinstance((existing or {}).get("pipeline_run_id"), str)
+    if decision.action == TRIGGER_DEPENDENTS and not in_pipeline:
+        # A task run inside a pipeline doesn't start its job's own depends_on dependents: the pipeline decides
+        # what runs next.
         _trigger_dependents(job_id, domain, db, upstream_run_id=run_id)
     elif decision.action == RETRY:
         _enqueue_job_for_retry(
@@ -480,6 +525,9 @@ def _handle_run_end(payload: Dict[str, Any]):
             run_id,
             stderr_text[:_WEBHOOK_MAX_ERROR_LEN],
         )
+    if in_pipeline:
+        # After the retry (if any) is queued, so the pipeline run sees the task still in progress.
+        pipelines.on_task_run_changed(get_redis(), db, existing)
 
 
 def _handle_artifact_emitted(payload: Dict[str, Any]):
@@ -512,6 +560,9 @@ def _handle_artifact_emitted(payload: Dict[str, Any]):
         upsert=True,
     )
     log.info("Upserted artifact '%s' in domain '%s' from run %s", artifact_name, domain, run_id)
+    if run_id:
+        # Inside a pipeline the artifact is also one of the task's outputs, passed to its downstream tasks.
+        pipelines.record_output(db, run_id, artifact_name, metadata)
 
     # Find jobs that should be triggered when this artifact is updated.
     triggered_jobs = list(
