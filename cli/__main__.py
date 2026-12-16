@@ -20,6 +20,20 @@ from cli._output import write_document, write_error, write_table
 TABLES = {
     "jobs": [("NAME", "name"), ("ID", "_display_id"), ("SCHEDULE", "_schedule"), ("ENABLED", "enabled"), ("DOMAIN", "domain")],
     "runs": [("RUN", "_display_id"), ("JOB", "job_id"), ("STATUS", "status"), ("WORKER", "worker_id"), ("STARTED", "start_ts")],
+    "pipelines": [
+        ("NAME", "name"),
+        ("ID", "_display_id"),
+        ("TASKS", "_task_count"),
+        ("SCHEDULE", "_schedule"),
+        ("LAST RUN", "_last"),
+    ],
+    "pipelineruns": [
+        ("RUN", "_display_id"),
+        ("PIPELINE", "pipeline_name"),
+        ("STATUS", "status"),
+        ("TASKS", "_task_counts"),
+        ("CREATED", "created_ts"),
+    ],
     "workers": [
         ("WORKER", "_display_id"),
         ("DOMAIN", "domain"),
@@ -59,13 +73,13 @@ def build_parser() -> argparse.ArgumentParser:
     output_parent.add_argument("-o", "--output", choices=("table", "json", "yaml"), default="table")
 
     get = commands.add_parser("get", parents=[output_parent], help="List or fetch resources")
-    get.add_argument("resource", choices=("jobs", "runs", "workers"))
-    get.add_argument("name", nargs="?")
+    get.add_argument("resource", choices=("jobs", "runs", "workers", "pipelines", "pipelineruns"))
+    get.add_argument("name", nargs="?", help="One resource; for pipelineruns, the pipeline whose runs to list")
     get.add_argument("--search")
     get.add_argument("--limit", type=int, default=100)
 
     describe = commands.add_parser("describe", parents=[output_parent], help="Show one resource")
-    describe.add_argument("resource", choices=("job", "run", "worker"))
+    describe.add_argument("resource", choices=("job", "run", "worker", "pipeline", "pipelinerun"))
     describe.add_argument("name")
 
     logs = commands.add_parser("logs", help="Print a run's logs")
@@ -78,14 +92,16 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--wait", action="store_true", help="Wait for the newly-created run to finish")
     run.add_argument("--wait-timeout", type=float, default=60, help="Maximum seconds to wait (default: 60)")
 
-    apply = commands.add_parser("apply", parents=[output_parent], help="Create a job from YAML or JSON")
+    apply = commands.add_parser(
+        "apply", parents=[output_parent], help="Create a job, or create or update a pipeline, from YAML or JSON"
+    )
     apply.add_argument("-f", "--filename", required=True)
 
-    validate = commands.add_parser("validate", parents=[output_parent], help="Validate a job YAML or JSON document")
+    validate = commands.add_parser("validate", parents=[output_parent], help="Validate a job or pipeline YAML or JSON document")
     validate.add_argument("-f", "--filename", required=True)
 
     delete = commands.add_parser("delete", parents=[output_parent], help="Delete a resource")
-    delete.add_argument("resource", choices=("job",))
+    delete.add_argument("resource", choices=("job", "pipeline"))
     delete.add_argument("name")
 
     kill = commands.add_parser("kill", parents=[output_parent], help="Terminate a run")
@@ -100,6 +116,26 @@ def build_parser() -> argparse.ArgumentParser:
     backfill.add_argument("job")
     backfill.add_argument("--from", dest="from_time", required=True)
     backfill.add_argument("--to", dest="to_time", required=True)
+
+    pipeline = commands.add_parser("pipeline", parents=[output_parent], help="Run, rerun, cancel or backfill pipelines")
+    pipeline_commands = pipeline.add_subparsers(dest="pipeline_command", required=True)
+    p_run = pipeline_commands.add_parser("run", parents=[output_parent], help="Start a pipeline run")
+    p_run.add_argument("pipeline")
+    p_run.add_argument("--param", action="append", default=[], metavar="KEY=VALUE")
+    p_run.add_argument("--wait", action="store_true", help="Wait for the pipeline run to finish")
+    p_run.add_argument("--wait-timeout", type=float, default=600, help="Maximum seconds to wait (default: 600)")
+    p_rerun = pipeline_commands.add_parser(
+        "rerun", parents=[output_parent], help="Run a finished pipeline run's failed tasks and everything below them again"
+    )
+    p_rerun.add_argument("pipeline_run_id")
+    p_rerun.add_argument("--from", dest="from_task", help="Rerun this task and everything below it instead")
+    p_cancel = pipeline_commands.add_parser("cancel", parents=[output_parent], help="Cancel a pipeline run")
+    p_cancel.add_argument("pipeline_run_id")
+    p_backfill = pipeline_commands.add_parser("backfill", parents=[output_parent], help="Backfill a pipeline")
+    p_backfill.add_argument("pipeline")
+    p_backfill.add_argument("--from", dest="from_time", required=True)
+    p_backfill.add_argument("--to", dest="to_time", required=True)
+    p_backfill.add_argument("--param", action="append", default=[], metavar="KEY=VALUE")
 
     worker = commands.add_parser("worker", parents=[output_parent], help="Manage workers")
     worker_commands = worker.add_subparsers(dest="worker_command", required=True)
@@ -184,13 +220,27 @@ def main(argv: list[str] | None = None, client_factory: type[HydraClient] = Hydr
                 return EXIT_RUN_FAILED
         elif args.command == "apply":
             document = _load_document(args.filename)
-            _show(client.submit(document), args.output)
+            if _is_pipeline(document):
+                _show(client.request("POST", "/pipelines/apply", body=document), args.output)
+            else:
+                _show(client.submit(document), args.output)
         elif args.command == "validate":
             document = _load_document(args.filename)
-            _show(client.validate(document), args.output)
+            if _is_pipeline(document):
+                result = client.request("POST", "/pipelines/validate", body=document)
+                _show(result, args.output)
+                if isinstance(result, dict) and result.get("valid") is False:
+                    return EXIT_ERROR
+            else:
+                _show(client.validate(document), args.output)
         elif args.command == "delete":
-            job_id = _resolve_job(client, args.name)
-            _show(client.request("DELETE", f"/jobs/{_quote(job_id)}"), args.output)
+            if args.resource == "pipeline":
+                _show(client.request("DELETE", f"/pipelines/{_quote(args.name)}"), args.output)
+            else:
+                job_id = _resolve_job(client, args.name)
+                _show(client.request("DELETE", f"/jobs/{_quote(job_id)}"), args.output)
+        elif args.command == "pipeline":
+            return _pipeline(client, args)
         elif args.command == "kill":
             result = client.cancel(args.run_id)
             if args.wait:
@@ -245,11 +295,22 @@ def main(argv: list[str] | None = None, client_factory: type[HydraClient] = Hydr
 
 
 def _get(client: HydraClient, args: argparse.Namespace) -> int:
-    if args.name:
+    if args.name and args.resource != "pipelineruns":
         singular = args.resource.removesuffix("s")
         return _describe(client, argparse.Namespace(resource=singular, name=args.name, output=args.output))
-    path = {"jobs": "/jobs/", "runs": "/history/", "workers": "/workers/"}[args.resource]
-    query = {"limit": args.limit, "search": args.search} if args.resource != "workers" else None
+    path = {
+        "jobs": "/jobs/",
+        "runs": "/history/",
+        "workers": "/workers/",
+        "pipelines": "/pipelines/",
+        "pipelineruns": f"/pipelines/{_quote(args.name)}/runs" if args.name else "/pipeline-runs/",
+    }[args.resource]
+    if args.resource in ("workers", "pipelines"):
+        query = None
+    elif args.resource == "pipelineruns":
+        query = {"limit": args.limit}
+    else:
+        query = {"limit": args.limit, "search": args.search}
     payload = client.request("GET", path, query=query)
     rows = _items(payload, args.resource)
     if args.output != "table":
@@ -264,6 +325,10 @@ def _describe(client: HydraClient, args: argparse.Namespace) -> int:
         item = client.request("GET", f"/jobs/{_quote(_resolve_job(client, args.name))}")
     elif args.resource == "run":
         item = client.request("GET", f"/runs/{_quote(args.name)}")
+    elif args.resource == "pipeline":
+        item = client.request("GET", f"/pipelines/{_quote(args.name)}")
+    elif args.resource == "pipelinerun":
+        item = client.request("GET", f"/pipeline-runs/{_quote(args.name)}")
     else:
         workers = _items(client.request("GET", "/workers/"), "workers")
         item = next((worker for worker in workers if str(_id(worker)) == args.name), None)
@@ -422,6 +487,45 @@ def _resolve_job(client: HydraClient, value: str) -> str:
     raise APIError(f"job name {value!r} is ambiguous; use its ID")
 
 
+PIPELINE_RUN_DONE = {"success", "failed", "cancelled"}
+
+
+def _is_pipeline(document: dict[str, Any]) -> bool:
+    """A pipeline file names itself with ``pipeline:`` (or ``kind: pipeline``); a job file never has either."""
+    return str(document.get("kind", "")).lower() == "pipeline" or "pipeline" in document
+
+
+def _pipeline(client: HydraClient, args: argparse.Namespace) -> int:
+    command = args.pipeline_command
+    if command == "run":
+        result = client.request("POST", f"/pipelines/{_quote(args.pipeline)}/run", body={"params": _params(args.param)})
+        if args.wait:
+            result["pipeline_run"] = _wait_for_pipeline_run(client, result["pipeline_run_id"], args.wait_timeout)
+        _show(result, args.output)
+        if args.wait and result["pipeline_run"].get("status") != "success":
+            return EXIT_RUN_FAILED
+    elif command == "rerun":
+        body = {"from_task": args.from_task} if args.from_task else {}
+        _show(client.request("POST", f"/pipeline-runs/{_quote(args.pipeline_run_id)}/rerun", body=body), args.output)
+    elif command == "cancel":
+        _show(client.request("POST", f"/pipeline-runs/{_quote(args.pipeline_run_id)}/cancel", body={}), args.output)
+    else:
+        body = {"start_date": args.from_time, "end_date": args.to_time, "params": _params(args.param)}
+        _show(client.request("POST", f"/pipelines/{_quote(args.pipeline)}/backfill", body=body), args.output)
+    return 0
+
+
+def _wait_for_pipeline_run(client: HydraClient, pipeline_run_id: str, timeout: float) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        run = client.request("GET", f"/pipeline-runs/{_quote(pipeline_run_id)}")
+        if run.get("status") in PIPELINE_RUN_DONE:
+            return run
+        if time.monotonic() >= deadline:
+            raise APIError(f"pipeline run {pipeline_run_id} did not finish within {timeout:g}s (it is {run.get('status')})")
+        time.sleep(1)
+
+
 def _load_document(filename: str) -> dict[str, Any]:
     text = sys.stdin.read() if filename == "-" else Path(filename).read_text(encoding="utf-8")
     document = yaml.safe_load(text)
@@ -470,8 +574,14 @@ def _display_row(item: dict[str, Any], resource: str) -> dict[str, Any]:
     row = dict(item)
     row["_display_id"] = _id(item)
     schedule = item.get("schedule")
-    if resource == "jobs" and isinstance(schedule, dict):
+    if resource in ("jobs", "pipelines") and isinstance(schedule, dict):
         row["_schedule"] = schedule.get("cron") or schedule.get("mode") or schedule.get("interval_seconds")
+    if resource == "pipelines":
+        row["_task_count"] = len(item.get("tasks") or [])
+        row["_last"] = (item.get("latest_run") or {}).get("status")
+    if resource == "pipelineruns":
+        counts = item.get("task_counts") or {}
+        row["_task_counts"] = " ".join(f"{state}={n}" for state, n in sorted(counts.items()))
     return row
 
 

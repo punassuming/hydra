@@ -346,3 +346,83 @@ def test_http_client_decodes_api_error(monkeypatch):
     assert raised.value.body == {"detail": "wrong domain"}
     assert raised.value.method == "GET"
     assert raised.value.path == "/jobs/"
+
+
+# ----------------------------------------------------------------------------------------------- pipelines
+
+PIPELINE_YAML = """\
+pipeline: nightly
+schedule: {mode: cron, cron: "0 2 * * *"}
+tasks:
+  - {name: extract, job: extract}
+  - {name: load, job: load, depends_on: [extract]}
+"""
+
+
+def test_apply_and_validate_send_a_pipeline_file_to_the_pipeline_api(tmp_path, capsys):
+    path = tmp_path / "nightly.yaml"
+    path.write_text(PIPELINE_YAML, encoding="utf-8")
+    client = FakeClient(
+        {
+            ("POST", "/pipelines/apply"): {"id": "p1", "name": "nightly", "created": True},
+            ("POST", "/pipelines/validate"): {"valid": False, "errors": ["task 'load': no job named 'load'"]},
+        }
+    )
+    assert invoke(client, "apply", "-f", str(path), "-o", "json") == 0
+    method, url, body, _ = client.calls[0]
+    assert (method, url) == ("POST", "/pipelines/apply") and body["tasks"][1]["depends_on"] == ["extract"]
+    assert invoke(client, "validate", "-f", str(path)) == 1  # invalid: non-zero exit for scripts
+    assert "no job named" in capsys.readouterr().out
+
+
+def test_a_kind_pipeline_file_is_a_pipeline_too():
+    from cli.__main__ import _is_pipeline
+
+    assert _is_pipeline({"kind": "Pipeline", "name": "x", "tasks": []})
+    assert not _is_pipeline({"name": "job", "executor": {"type": "shell"}})
+
+
+def test_get_pipelines_and_their_runs(capsys):
+    client = FakeClient(
+        {
+            ("GET", "/pipelines/"): [{"id": "p1", "name": "nightly", "tasks": [{}, {}], "latest_run": {"status": "failed"}}],
+            ("GET", "/pipelines/nightly/runs"): [
+                {"id": "r1", "pipeline_name": "nightly", "status": "failed", "task_counts": {"success": 1, "failed": 1}}
+            ],
+        }
+    )
+    assert invoke(client, "get", "pipelines") == 0
+    out = capsys.readouterr().out
+    assert "nightly" in out and "failed" in out
+    assert invoke(client, "get", "pipelineruns", "nightly") == 0
+    assert "failed=1 success=1" in capsys.readouterr().out
+
+
+def test_pipeline_run_waits_and_returns_the_run_failed_code(monkeypatch):
+    monkeypatch.setattr("cli.__main__.time.sleep", lambda s: None)
+    states = iter(["running", "failed"])
+    client = FakeClient(
+        {
+            ("POST", "/pipelines/nightly/run"): {"pipeline_run_id": "r1", "status": "running"},
+            ("GET", "/pipeline-runs/r1"): lambda q: {"id": "r1", "status": next(states)},
+        }
+    )
+    assert invoke(client, "pipeline", "run", "nightly", "--param", "DAY=1", "--wait") == 5
+    assert client.calls[0][2] == {"params": {"DAY": "1"}}
+
+
+def test_pipeline_rerun_cancel_backfill_and_delete():
+    client = FakeClient(
+        {
+            ("POST", "/pipeline-runs/r1/rerun"): {"tasks": ["load"]},
+            ("POST", "/pipeline-runs/r1/cancel"): {"cancelled": True},
+            ("POST", "/pipelines/nightly/backfill"): {"queued_count": 3},
+            ("DELETE", "/pipelines/nightly"): {"deleted": True},
+        }
+    )
+    assert invoke(client, "pipeline", "rerun", "r1", "--from", "load") == 0
+    assert client.calls[-1][2] == {"from_task": "load"}
+    assert invoke(client, "pipeline", "cancel", "r1") == 0
+    assert invoke(client, "pipeline", "backfill", "nightly", "--from", "2026-12-01", "--to", "2026-12-03") == 0
+    assert client.calls[-1][2] == {"start_date": "2026-12-01", "end_date": "2026-12-03", "params": {}}
+    assert invoke(client, "delete", "pipeline", "nightly") == 0
