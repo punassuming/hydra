@@ -9,17 +9,22 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Optional
 
 from scheduler.utils.notifications import WEBHOOK_MAX_ERROR_LEN, fire_webhooks_async
 from scheduler.utils.post_run import FINAL_FAILURE, RETRY, TRIGGER_DEPENDENTS, decide_post_run
 
 from .logs import LogStore
+from .pipelines import Pipelines
 from .store import NotFound, Store
 from .store.store import now_utc
 
 log = logging.getLogger("hydra_lite.lifecycle")
+
+
+def _parse_ts(value: Optional[str]) -> Optional[datetime]:
+    return datetime.fromisoformat(value) if value else None
 
 
 class Lifecycle:
@@ -27,6 +32,7 @@ class Lifecycle:
         self.store = store
         self.logs = logs
         self.wake = wake or threading.Event()
+        self.pipelines = Pipelines(store, self.wake)
 
     def finalize(
         self,
@@ -54,6 +60,7 @@ class Lifecycle:
         re-triggered by its own artifact (that is an unbounded loop).
         """
         self.store.upsert_artifact(name, run["id"], run["job_id"], metadata)
+        self.pipelines.record_output(run, name, metadata)  # a pipeline task's outputs go to its downstream tasks
         started = []
         for job in self.store.find_artifact_subscribers(name):
             if job["_id"] == run["job_id"]:
@@ -90,8 +97,18 @@ class Lifecycle:
             return None
 
     def _follow_up(self, run: dict) -> None:
+        self._post_run(run)
+        # After any retry is queued, so the pipeline run sees the task still in progress.
+        self.pipelines.on_run_changed(run)
+
+    def _post_run(self, run: dict) -> None:
         job = self._job(run["job_id"])
         decision = decide_post_run(run["status"], job, int(run.get("retry_attempt") or 0))
+        in_pipeline = bool(run.get("pipeline_run_id"))
+        if decision.action == TRIGGER_DEPENDENTS and in_pipeline:
+            # A task run inside a pipeline doesn't start its job's own depends_on dependents: the pipeline decides
+            # what runs next.
+            return
         if decision.action == TRIGGER_DEPENDENTS:
             for dep in self.store.find_dependents(run["job_id"]):
                 queued = self.store.enqueue_run(dep["_id"], trigger="dependency", priority=int(dep.get("priority", 5)))
@@ -106,6 +123,11 @@ class Lifecycle:
                 priority=int(job.get("priority", 5)),
                 retry_attempt=decision.retry_attempt,
                 not_before=not_before,
+                scheduled_ts=_parse_ts(run.get("scheduled_ts")),
+                pipeline_id=run.get("pipeline_id"),
+                pipeline_run_id=run.get("pipeline_run_id"),
+                pipeline_task=run.get("pipeline_task"),
+                retry_of=run["id"],
             )
             self.store.add_event(
                 run["id"],

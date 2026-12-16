@@ -35,6 +35,8 @@ def test_lite_cli_and_shared_modules_import_without_the_full_extra():
         "scheduler.models.job_run",
         "scheduler.models.worker_info",
         "scheduler.models.run_params",
+        "scheduler.models.pipeline",
+        "scheduler.utils.pipeline_engine",
         "scheduler.utils.schedule",
         "scheduler.utils.post_run",
         "scheduler.utils.retry",

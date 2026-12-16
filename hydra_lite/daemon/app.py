@@ -22,6 +22,7 @@ from ..serialize import run_to_api, worker_to_api
 from ..store import DuplicateJobName, NotFound
 from ..store.store import TERMINAL_STATUSES
 from .internal import register_internal
+from .pipelines_api import register_pipelines
 from .runtime import Daemon
 
 UNSUPPORTED_PREFIXES = ("/admin", "/domain", "/credentials", "/ai", "/investigations", "/events")
@@ -176,6 +177,9 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
     @app.delete("/jobs/{job_id}")
     def delete_job(job_id: str):
         job_or_404(job_id)
+        used_by = store.pipelines_using_job(job_id)
+        if used_by:
+            raise HTTPException(409, f"job is a task of pipeline(s) {', '.join(used_by)}; remove it from them first")
         store.delete_job(job_id)
         return {"job_id": job_id, "deleted": True}
 
@@ -418,6 +422,7 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
         return {"shutdown": True}
 
     register_internal(app, daemon)
+    register_pipelines(app, daemon)
 
     # ------------------------------------------------------- unsupported area
     for prefix in UNSUPPORTED_PREFIXES:

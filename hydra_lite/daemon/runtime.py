@@ -59,7 +59,11 @@ class Daemon:
         if lost:
             log.warning("marked %d run(s) lost after unclean shutdown", lost)
         t = threading.Thread(
-            target=trigger_loop, args=(self.store, self.stop, self.lifecycle.wake), name="hydra-trigger", daemon=True
+            target=trigger_loop,
+            args=(self.store, self.stop, self.lifecycle.wake),
+            kwargs={"pipelines": self.lifecycle.pipelines},
+            name="hydra-trigger",
+            daemon=True,
         )
         t.start()
         self._threads.append(t)
