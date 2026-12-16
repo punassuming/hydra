@@ -26,7 +26,7 @@
 | **Reliability** | Retries with delay, timeout enforcement, failover requeue, dependency graph (`depends_on`) |
 | **Alerting** | On-failure webhooks and SMTP email alerts (domain-scoped credentials) |
 | **Security** | Domain-scoped tokens, encrypted credential store, per-domain Redis ACL, Linux user impersonation, Kerberos pre-auth |
-| **Observability** | Real-time SSE log streaming, Gantt/concurrency timeline, worker metrics trends, operational event history |
+| **Observability** | Real-time SSE log streaming, Gantt/concurrency timeline, worker metrics trends, operational event history, Prometheus metrics with a sample Grafana dashboard ([docs/metrics.md](docs/metrics.md)) |
 | **Deployment** | Docker Compose (single/multi worker pool), Kubernetes Helm chart, Windows Task Scheduler/Service, Redis Sentinel HA |
 
 ---
@@ -457,6 +457,11 @@ helm install hydra deploy/helm/hydra -n hydra --create-namespace \
   --set ui.apiBaseUrl=http://localhost:8000
 ```
 
+The chart can also scale worker pools on the queue with KEDA, down to zero
+([docs/metrics.md](docs/metrics.md)), and put an oauth2-proxy sign-in in front of
+the UI and API that records who changed or ran what
+([docs/login-proxy.md](docs/login-proxy.md)).
+
 ---
 
 ## Operator Scripts
@@ -578,6 +583,7 @@ worker_metrics:<domain>:<worker_id>:history
 run_events:<domain>
 worker_ops:<domain>:<worker_id>
 log_stream:<domain>:<run_id>*
+hydra:metrics:v1
 ```
 
 ---

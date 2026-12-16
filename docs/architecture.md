@@ -511,6 +511,7 @@ Jobs with `bypass_concurrency: true` skip the normal capacity check during worke
 | `run_events:<domain>` | Worker (write) / Scheduler (read) | Run lifecycle event stream |
 | `worker_ops:<domain>:<worker_id>` | Worker | Operational event log |
 | `log_stream:<domain>:<run_id>*` | Worker | Real-time log chunks |
+| `hydra:metrics:v1` | Scheduler | Prometheus counters and histograms (hash: series name to value), served by `GET /metrics` |
 
 ## Security Boundaries
 
