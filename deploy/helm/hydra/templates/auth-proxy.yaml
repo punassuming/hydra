@@ -1,0 +1,136 @@
+{{- /*
+Stopgap sign-in (authProxy.enabled): oauth2-proxy signs users in with an OpenID Connect provider and serves the
+UI at / and the scheduler API at /api on the UI host. It replaces any X-Forwarded-Email the browser sends with the
+signed-in user's email; the scheduler (HYDRA_TRUSTED_USER_HEADER) logs it on changes and stores it on manual runs.
+The API still needs its tokens: the proxy decides who can reach Hydra, the tokens decide what they may do.
+*/ -}}
+{{- if .Values.authProxy.enabled }}
+{{- if not .Values.authProxy.issuerUrl }}
+{{- fail "authProxy.issuerUrl is required when authProxy.enabled is true" }}
+{{- end }}
+{{- if not .Values.authProxy.clientId }}
+{{- fail "authProxy.clientId is required when authProxy.enabled is true" }}
+{{- end }}
+{{- if not .Values.authProxy.existingSecret }}
+{{- fail "authProxy.existingSecret (keys client-secret and cookie-secret) is required when authProxy.enabled is true" }}
+{{- end }}
+{{- if not (and .Values.ui.enabled .Values.scheduler.enabled) }}
+{{- fail "authProxy needs ui.enabled and scheduler.enabled" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hydra.authProxy.fullname" . }}
+  labels:
+    {{- include "hydra.componentLabels" (dict "root" . "component" "auth-proxy") | nindent 4 }}
+data:
+  alpha-config.yaml: |
+    {{- include "hydra.authProxy.alphaConfig" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hydra.authProxy.fullname" . }}
+  labels:
+    {{- include "hydra.componentLabels" (dict "root" . "component" "auth-proxy") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "auth-proxy") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.authProxy.service.port }}
+      targetPort: 4180
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "hydra.authProxy.fullname" . }}
+  labels:
+    {{- include "hydra.componentLabels" (dict "root" . "component" "auth-proxy") | nindent 4 }}
+spec:
+  replicas: {{ .Values.authProxy.replicas }}
+  selector:
+    matchLabels:
+      {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "auth-proxy") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "auth-proxy") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "hydra.authProxy.alphaConfig" . | sha256sum | trunc 16 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.authProxy.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.authProxy.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.authProxy.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: oauth2-proxy
+          image: {{ include "hydra.image" .Values.authProxy.image }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          args:
+            - --alpha-config=/etc/oauth2-proxy/alpha-config.yaml
+            - --reverse-proxy=true
+            - --skip-provider-button=true
+            # Browser API calls get 401 instead of a redirect to the sign-in page when the session has ended.
+            - --api-route=^/api/
+            {{- range .Values.authProxy.emailDomains }}
+            - --email-domain={{ . }}
+            {{- end }}
+            {{- with .Values.authProxy.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.authProxy.existingSecret }}
+                  key: cookie-secret
+          ports:
+            - name: http
+              containerPort: 4180
+          volumeMounts:
+            - name: config
+              mountPath: /etc/oauth2-proxy/alpha-config.yaml
+              subPath: alpha-config.yaml
+              readOnly: true
+            - name: client-secret
+              mountPath: /etc/oauth2-proxy/client-secret
+              subPath: client-secret
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: 4180
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: 4180
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.authProxy.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "hydra.authProxy.fullname" . }}
+        - name: client-secret
+          secret:
+            secretName: {{ .Values.authProxy.existingSecret }}
+            items:
+              - key: client-secret
+                path: client-secret
+{{- end }}

@@ -248,6 +248,84 @@ jobs:
           print("OK: UI Service/Deployment/probes all agree on container port 8080")
           PY
 
+      - name: helm template — metrics, ServiceMonitor, login proxy and KEDA worker autoscaling
+        run: |
+          python3 - <<'PY'
+          import yaml
+
+          values = yaml.safe_load(open("deploy/helm/hydra/values.yaml"))
+          pools = values["workers"]
+          pools[0]["autoscaling"].update(enabled=True, type="keda", minReplicas=0)
+          pools[1]["autoscaling"].update(enabled=True)
+          yaml.safe_dump({"workers": pools}, open("/tmp/phase4-workers.yaml", "w"))
+          PY
+          helm template hydra deploy/helm/hydra -f /tmp/phase4-workers.yaml \
+            --set metrics.serviceMonitor.enabled=true \
+            --set ingress.enabled=true \
+            --set ingress.scheduler.enabled=false \
+            --set authProxy.enabled=true \
+            --set authProxy.issuerUrl=https://idp.example.com \
+            --set authProxy.clientId=hydra \
+            --set authProxy.existingSecret=hydra-oauth \
+            --set 'authProxy.allowedGroups[0]=hydra-users' \
+            > /tmp/phase4-render.yaml
+          if helm template hydra deploy/helm/hydra --set authProxy.enabled=true > /dev/null 2>&1; then
+            echo "expected a render error when authProxy is enabled without issuerUrl/clientId/existingSecret"; exit 1
+          fi
+          python3 - <<'PY'
+          import yaml
+
+          pools = yaml.safe_load(open("deploy/helm/hydra/values.yaml"))["workers"]
+          pools[0]["autoscaling"].update(enabled=True, minReplicas=0)
+          yaml.safe_dump({"workers": pools}, open("/tmp/hpa-zero.yaml", "w"))
+          PY
+          if helm template hydra deploy/helm/hydra -f /tmp/hpa-zero.yaml > /dev/null 2>&1; then
+            echo "expected a render error for an HPA with minReplicas 0"; exit 1
+          fi
+          python3 - <<'PY'
+          import yaml
+
+          docs = [d for d in yaml.safe_load_all(open("/tmp/phase4-render.yaml")) if d]
+          def one(kind, name):
+              return next(d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name)
+
+          secret = one("Secret", "hydra-secrets")
+          assert secret["stringData"]["HYDRA_METRICS_TOKEN"], "metrics token missing"
+          sm = one("ServiceMonitor", "hydra-scheduler")
+          assert sm["spec"]["endpoints"][0]["authorization"]["credentials"]["key"] == "HYDRA_METRICS_TOKEN"
+
+          cm = one("ConfigMap", "hydra-config")
+          assert cm["data"]["HYDRA_TRUSTED_USER_HEADER"] == "X-Forwarded-Email", cm["data"]
+          proxy_cm = one("ConfigMap", "hydra-auth-proxy")
+          alpha = yaml.safe_load(next(iter(proxy_cm["data"].values())))
+          ups = {u["id"]: u for u in alpha["upstreamConfig"]["upstreams"]}
+          assert ups["api"]["uri"] == "http://hydra-scheduler:8000" and ups["api"]["rewriteTarget"] == "/$1"
+          assert ups["ui"]["uri"] == "http://hydra-ui:80"
+          assert alpha["injectRequestHeaders"][0]["name"] == "X-Forwarded-Email"
+          assert alpha["providers"][0]["allowedGroups"] == ["hydra-users"]
+          one("Deployment", "hydra-auth-proxy")
+          ui_ing = one("Ingress", "hydra-ui")
+          backend = ui_ing["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]
+          assert backend["name"] == "hydra-auth-proxy", backend
+          assert not [d for d in docs if d["kind"] == "Ingress" and d["metadata"]["name"] == "hydra-scheduler"]
+          ui = one("Deployment", "hydra-ui")
+          env = {e["name"]: e["value"] for e in ui["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert env["HYDRA_API_BASE_URL"] == "/api", env
+
+          workers = [d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"].startswith("hydra-worker-")]
+          assert workers and all("replicas" not in d["spec"] for d in workers), "autoscaled pools must leave replicas alone"
+          so = next(d for d in docs if d["kind"] == "ScaledObject")
+          assert so["spec"]["minReplicaCount"] == 0
+          trig = so["spec"]["triggers"][0]
+          assert trig["type"] == "metrics-api" and trig["metadata"]["valueLocation"] == "demand"
+          assert trig["metadata"]["url"] == "http://hydra-scheduler:8000/metrics/queue?domain=prod", trig
+          assert trig["metadata"]["targetValue"] == "4"
+          ta = one("TriggerAuthentication", trig["authenticationRef"]["name"])
+          assert ta["spec"]["secretTargetRef"][0]["key"] == "HYDRA_METRICS_TOKEN"
+          assert [d for d in docs if d["kind"] == "HorizontalPodAutoscaler"], "second pool keeps its CPU autoscaler"
+          print("OK: metrics, login proxy and KEDA render as expected")
+          PY
+
   ui:
     runs-on: ubuntu-latest
     permissions:

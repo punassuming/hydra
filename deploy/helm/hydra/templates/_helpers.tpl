@@ -167,3 +167,72 @@ Deployment/Service name for a worker pool: pass (dict "root" $ "pool" $poolEntry
 {{- define "hydra.worker.fullname" -}}
 {{ include "hydra.fullname" .root }}-worker-{{ .pool.name }}
 {{- end -}}
+
+{{/*
+oauth2-proxy Deployment/Service name (authProxy.enabled).
+*/}}
+{{- define "hydra.authProxy.fullname" -}}
+{{ include "hydra.fullname" . }}-auth-proxy
+{{- end -}}
+
+{{/*
+Header the login proxy sends with the signed-in user's email; the scheduler logs it as the user on changes.
+*/}}
+{{- define "hydra.authProxy.userHeader" -}}
+X-Forwarded-Email
+{{- end -}}
+
+{{/*
+Where the browser reaches the API: ui.apiBaseUrl, or "/api" on the UI host when the login proxy is on.
+*/}}
+{{- define "hydra.ui.apiBaseUrl" -}}
+{{- if .Values.ui.apiBaseUrl -}}
+{{- .Values.ui.apiBaseUrl -}}
+{{- else if .Values.authProxy.enabled -}}
+/api
+{{- end -}}
+{{- end -}}
+
+{{/*
+oauth2-proxy alpha config (authProxy.enabled); see templates/auth-proxy.yaml.
+*/}}
+{{- define "hydra.authProxy.alphaConfig" -}}
+server:
+  BindAddress: 0.0.0.0:4180
+upstreamConfig:
+  upstreams:
+    # /api/<path> -> the scheduler's /<path>
+    - id: api
+      path: ^/api/(.*)$
+      rewriteTarget: /$1
+      uri: http://{{ include "hydra.scheduler.fullname" . }}:{{ .Values.scheduler.service.port }}
+      flushInterval: 1s
+    - id: ui
+      path: /
+      uri: http://{{ include "hydra.ui.fullname" . }}:{{ .Values.ui.service.port }}
+injectRequestHeaders:
+  # Always the signed-in user: a value the browser sends is dropped (preserveRequestValue defaults to false).
+  - name: {{ include "hydra.authProxy.userHeader" . }}
+    values:
+      - claim: email
+  - name: X-Forwarded-User
+    values:
+      - claim: user
+providers:
+  - id: oidc
+    provider: oidc
+    clientID: {{ .Values.authProxy.clientId | quote }}
+    clientSecretFile: /etc/oauth2-proxy/client-secret
+    scope: {{ .Values.authProxy.scopes | quote }}
+    {{- with .Values.authProxy.allowedGroups }}
+    allowedGroups:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    oidcConfig:
+      issuerURL: {{ .Values.authProxy.issuerUrl | quote }}
+      emailClaim: email
+      userIDClaim: email
+      groupsClaim: groups
+      audienceClaims: ["aud"]
+      insecureSkipNonce: true
+{{- end -}}

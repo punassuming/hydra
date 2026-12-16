@@ -12,3 +12,10 @@ data:
   {{- if and (not .Values.redis.enabled) .Values.externalRedis.username }}
   REDIS_USERNAME: {{ .Values.externalRedis.username | quote }}
   {{- end }}
+  {{- if .Values.metrics.public }}
+  HYDRA_METRICS_PUBLIC: "true"
+  {{- end }}
+  {{- if .Values.authProxy.enabled }}
+  # Set by the login proxy (never taken from the browser); logged as the user on changes and stored on manual runs.
+  HYDRA_TRUSTED_USER_HEADER: {{ include "hydra.authProxy.userHeader" . | quote }}
+  {{- end }}

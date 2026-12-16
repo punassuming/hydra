@@ -5,6 +5,12 @@ metadata:
   name: {{ include "hydra.scheduler.fullname" . }}
   labels:
     {{- include "hydra.componentLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+  {{- if .Values.metrics.public }}
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/path: /metrics
+    prometheus.io/port: "8000"
+  {{- end }}
 spec:
   type: {{ .Values.scheduler.service.type }}
   selector:

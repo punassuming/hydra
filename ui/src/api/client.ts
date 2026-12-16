@@ -3,7 +3,14 @@
 // so one built image can be deployed against different scheduler endpoints
 // without a rebuild — needed for the Helm chart's "build once" story.
 const runtimeApiBase = (window as Window & { __HYDRA_API_BASE__?: string }).__HYDRA_API_BASE__;
-const API_BASE = (runtimeApiBase && runtimeApiBase.trim()) || import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+const API_BASE_RAW = (runtimeApiBase && runtimeApiBase.trim()) || import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+// The base may be a path on the UI's own host (e.g. "/api" behind the Helm chart's login proxy) or carry a path
+// prefix, so it is resolved against the page and API paths are appended to it rather than replacing its path.
+const API_BASE = new URL(API_BASE_RAW, window.location.origin).toString().replace(/\/+$/, "");
+
+export function apiUrl(path: string): URL {
+  return new URL(API_BASE + (path.startsWith("/") ? path : `/${path}`));
+}
 
 type TokenMap = Record<string, string>;
 
@@ -152,7 +159,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (token) {
     headers.set("x-api-key", token);
   }
-  const url = new URL(path, API_BASE);
+  const url = apiUrl(path);
   if (!url.searchParams.has("domain")) {
     url.searchParams.set("domain", activeDomain);
   }
@@ -183,7 +190,7 @@ export const apiClient = {
 async function requestWithExplicitToken(path: string, token: string, domain?: string): Promise<Response> {
   const headers = new Headers();
   headers.set("x-api-key", token);
-  const url = new URL(path, API_BASE);
+  const url = apiUrl(path);
   if (domain && !url.searchParams.has("domain")) {
     url.searchParams.set("domain", domain);
   }
@@ -208,7 +215,7 @@ export async function validateAdminToken(token: string): Promise<void> {
 
 export const streamUrl = () => {
   const { token, activeDomain } = getTokenContext();
-  const url = new URL("/events/stream", API_BASE);
+  const url = apiUrl("/events/stream");
   if (token) {
     url.searchParams.set("token", token);
   }
@@ -219,7 +226,7 @@ export const streamUrl = () => {
 };
 export const runStreamUrl = (runId: string) => {
   const { token, activeDomain } = getTokenContext();
-  const url = new URL(`/runs/${runId}/stream`, API_BASE);
+  const url = apiUrl(`/runs/${runId}/stream`);
   if (token) {
     url.searchParams.set("token", token);
   }

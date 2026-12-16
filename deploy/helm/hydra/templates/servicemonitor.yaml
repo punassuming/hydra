@@ -1,0 +1,30 @@
+{{- if and .Values.scheduler.enabled .Values.metrics.serviceMonitor.enabled }}
+{{- if not (or .Values.metrics.enabled .Values.metrics.public) }}
+{{- fail "metrics.serviceMonitor.enabled needs metrics.enabled (for the scrape token) or metrics.public" }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "hydra.scheduler.fullname" . }}
+  labels:
+    {{- include "hydra.componentLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "scheduler") | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout }}
+      {{- if .Values.metrics.enabled }}
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ include "hydra.secretName" . }}
+          key: HYDRA_METRICS_TOKEN
+      {{- end }}
+{{- end }}

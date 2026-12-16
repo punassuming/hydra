@@ -21,8 +21,10 @@ image tags all move together on release).
 | MongoDB | StatefulSet + headless Service | single instance, PVC-backed, root user on by default, no `--replSet`; optional PodDisruptionBudget; can be swapped for an external MongoDB |
 | Scheduler | Deployment + Service | `scheduler.mode: separated` splits API and orchestrator into two Deployments; optional PodDisruptionBudget |
 | UI | Deployment + Service | nginx serving the built React app, runtime-configurable API URL |
-| Worker pool(s) | one Deployment (+ optional HPA) per `workers[]` entry | mix Python and Go workers freely |
-| Domain seed Secret | Secret | ADMIN_TOKEN, CREDENTIAL_ENCRYPTION_KEY, default-domain token/password, Redis and MongoDB passwords and MONGO_URL — generated once, preserved across upgrades |
+| Worker pool(s) | one Deployment (+ optional HPA, or KEDA ScaledObject) per `workers[]` entry | mix Python and Go workers freely; KEDA scales a pool on its domain's queue, down to zero |
+| Metrics | `HYDRA_METRICS_TOKEN` in the Secret, optional ServiceMonitor | `GET /metrics` on the scheduler; see [docs/metrics.md](../../../docs/metrics.md) |
+| Login proxy | Deployment + Service + ConfigMap (only if `authProxy.enabled`) | oauth2-proxy in front of the UI and API; see [docs/login-proxy.md](../../../docs/login-proxy.md) |
+| Domain seed Secret | Secret | ADMIN_TOKEN, CREDENTIAL_ENCRYPTION_KEY, default-domain token/password, Redis and MongoDB passwords, MONGO_URL and HYDRA_METRICS_TOKEN — generated once, preserved across upgrades |
 | Domain seed Job | Job + RBAC (only if `domainSeed.extraDomains` set) | provisions additional domains beyond the default one |
 | Ingress | Ingress ×2 (only if `ingress.enabled`) | one for the UI, one for the scheduler API |
 
@@ -115,6 +117,7 @@ explicitly to whatever URL **your browser** can reach:
 - Port-forwarding both services: `http://localhost:8000`
 - NodePort: `http://<any-node-ip>:<scheduler-nodeport>`
 - Ingress enabled: `http://<ingress.scheduler.host value>`
+- Login proxy on (`authProxy.enabled`): leave it empty; it defaults to `/api` on the UI host
 
 Leaving it empty means the UI falls back to its build-time default
 (`http://localhost:8000`), which only works if you're port-forwarding the
@@ -211,6 +214,27 @@ workers:
   auto-seeded credentials automatically — no extra setup.
 - A pool targeting a domain **other than** `defaultDomain` needs that domain
   listed in `domainSeed.extraDomains` so the seed Job provisions it (see below).
+- `autoscaling.type: keda` (KEDA must be installed) scales the pool on its
+  domain's queued and running runs instead of CPU, and `minReplicas: 0` lets it
+  sleep when idle. See [docs/metrics.md](../../../docs/metrics.md#worker-pools-that-scale-on-the-queue-keda).
+  With autoscaling on, the chart leaves the pod count to the autoscaler.
+
+### Metrics
+
+`metrics.enabled` (on by default) generates a scrape token; Prometheus reads
+`GET /metrics` on the scheduler Service with it. Set
+`metrics.serviceMonitor.enabled` if you run the Prometheus Operator, or
+`metrics.public: true` to drop the token and use `prometheus.io/scrape`
+annotations (only where nothing untrusted reaches the scheduler). Metric names,
+alerts and a sample Grafana dashboard: [docs/metrics.md](../../../docs/metrics.md).
+
+### Login proxy (stopgap)
+
+`authProxy.enabled` puts oauth2-proxy in front of the UI host: people sign in
+with your OpenID Connect provider, the UI and API are served from that one
+host (API at `/api`), and Hydra records the signed-in user on job edits and
+manual runs. Tokens are still needed inside the UI. Setup and limits:
+[docs/login-proxy.md](../../../docs/login-proxy.md).
 
 ### Multiple domains
 
@@ -291,6 +315,9 @@ ingress:
   scheduler:
     host: hydra-api.home.lab
 ```
+
+With the login proxy on, set `ingress.scheduler.enabled: false` unless
+clients outside the cluster (such as `hydra-ctl`) need the API host directly.
 
 ### High availability (PodDisruptionBudgets)
 
