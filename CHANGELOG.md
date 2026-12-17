@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.4.0](https://github.com/punassuming/hydra/compare/v0.3.0...v0.4.0) (2026-12-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scheduler:** the pending queue holds run ids and envelopes carry run_id (worker protocol 1.1). Upgrade the scheduler before the workers; old queue entries and backfill_queue items are adopted on first start. Scheduled runs now get HYDRA_SCHEDULED_TS/HYDRA_EXECUTION_DATE params, and a backfill of a cron job runs once per tick rather than once per day.
+* **worker:** a job whose worker dies or is stopped mid-run is no longer rerun automatically unless it has max_retries set.
+
+### Features
+
+* **cli:** pipeline commands ([a8a8c91](https://github.com/punassuming/hydra/commit/a8a8c9136a971ccbc4139b4f6d986f13262e28ca))
+* **helm:** datastore passwords, Redis append-only file and external datastores ([aa25f3e](https://github.com/punassuming/hydra/commit/aa25f3e2965db3e3c49292fd83a934cddfdd923d))
+* **helm:** metrics token and ServiceMonitor, oauth2-proxy login, KEDA worker autoscaling ([8c40d7a](https://github.com/punassuming/hydra/commit/8c40d7a3049d76b114694cc61ffd5758bdd703e9))
+* **lite:** pipelines on SQLite ([e3c8175](https://github.com/punassuming/hydra/commit/e3c8175af3033f7e7572dc5957d2792449b61ad7))
+* **scheduler:** cap run output on the run document and keep the full log retrievable ([3769bc1](https://github.com/punassuming/hydra/commit/3769bc1d66976bb5e451c11062bb30767552057d))
+* **scheduler:** elect one orchestrator through a Redis lease ([0fa54fa](https://github.com/punassuming/hydra/commit/0fa54fa004a6f0a1b175e835e82ff0fd4f74674e))
+* **scheduler:** pipelines with fan-in, trigger rules, outputs and reruns ([e5de75a](https://github.com/punassuming/hydra/commit/e5de75a8044e682b2353ce092ed900ab5dd4d257))
+* **scheduler:** prometheus metrics, KEDA queue numbers and the signed-in user on changes ([538247d](https://github.com/punassuming/hydra/commit/538247d939376c41e961d53e571b6e38e4525fff))
+* **scheduler:** record runs at enqueue and dispatch by run id ([703daf1](https://github.com/punassuming/hydra/commit/703daf120fb6ca4ff1ac43ec6ef136f8590ffddb))
+* **ui:** pipelines pages ([8f4a707](https://github.com/punassuming/hydra/commit/8f4a7076f1941bbf0b7178988634d9dc7552aae2))
+* **worker:** drain workers on SIGTERM and let cut-off runs follow max_retries ([6a49425](https://github.com/punassuming/hydra/commit/6a49425ab47fef11a941d5b581a683ff0d49c642))
+
+
+### Documentation
+
+* metrics, sample Grafana dashboard, KEDA autoscaling and the login proxy ([7b543a7](https://github.com/punassuming/hydra/commit/7b543a7ce05393ed57750556a51f82a139cff354))
+* pipelines guide, example pipeline and params reference ([437ada1](https://github.com/punassuming/hydra/commit/437ada16314c39c9e6663af06e1726faeac4c09d))
+
 ## [0.3.0](https://github.com/punassuming/hydra/compare/v0.2.0...v0.3.0) (2026-10-25)
 
 
