@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import threading
 import time
 import uuid
@@ -115,6 +116,109 @@ def register_worker(worker_id: str, max_concurrency: int):
     )
 
 
+DEFAULT_SHUTDOWN_GRACE_SECONDS = 25.0
+# How long to wait for killed jobs to publish their run_end after the grace
+# period, before exiting anyway (mirrors the Go worker's forcedCancelWait).
+FORCED_CANCEL_WAIT_SECONDS = 5.0
+SHUTDOWN_COMPLETION_REASON = "worker shutdown: grace period expired"
+
+
+def get_shutdown_grace_seconds() -> float:
+    """How long in-flight jobs may keep running after SIGTERM before they are killed.
+
+    Keep it below the container/pod stop timeout (Kubernetes
+    terminationGracePeriodSeconds, ``docker stop -t``).
+    """
+    raw = (os.getenv("WORKER_SHUTDOWN_GRACE_SECONDS") or "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if value >= 0:
+                return value
+        except ValueError:
+            pass
+    return DEFAULT_SHUTDOWN_GRACE_SECONDS
+
+
+DEFAULT_MAX_LOG_BYTES = 64 * 1024 * 1024
+
+
+def get_max_log_bytes() -> int:
+    """Most bytes of each output stream a run_end carries (HYDRA_MAX_LOG_BYTES, default 64 MiB)."""
+    try:
+        value = int(os.getenv("HYDRA_MAX_LOG_BYTES", "") or DEFAULT_MAX_LOG_BYTES)
+    except ValueError:
+        return DEFAULT_MAX_LOG_BYTES
+    return value if value > 0 else DEFAULT_MAX_LOG_BYTES
+
+
+def clip_output(text: str, limit: int) -> tuple[str, bool]:
+    """Keep the first and last ``limit // 2`` bytes of ``text``, marking what was left out."""
+    data = (text or "").encode("utf-8", errors="replace")
+    if len(data) <= limit:
+        return text or "", False
+    half = max(1, limit // 2)
+    omitted = len(data) - 2 * half
+    head = data[:half].decode("utf-8", errors="ignore")
+    tail = data[-half:].decode("utf-8", errors="ignore")
+    return f"{head}\n[hydra] ... {omitted} bytes omitted by the worker (HYDRA_MAX_LOG_BYTES) ...\n{tail}", True
+
+
+def install_shutdown_handlers(shutdown_event: threading.Event) -> None:
+    """Set ``shutdown_event`` on SIGTERM/SIGINT so the poll loop can drain.
+
+    Signal handlers can only be installed from the main thread; elsewhere
+    (tests driving worker_main in a thread) this is a no-op.
+    """
+
+    def _handle(signum, _frame):
+        print(f"[worker] received signal {signum}; draining in-flight jobs")
+        shutdown_event.set()
+
+    for name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _handle)
+        except (ValueError, OSError):
+            pass
+
+
+def drain_in_flight(
+    get_active_jobs,
+    kill_events: dict,
+    kill_lock: threading.Lock,
+    grace_seconds: float,
+    forced_wait_seconds: float = FORCED_CANCEL_WAIT_SECONDS,
+    poll_interval: float = 0.25,
+) -> bool:
+    """Wait for in-flight jobs to finish; kill the rest once the grace period ends.
+
+    Each killed job still publishes its own run_end (with
+    SHUTDOWN_COMPLETION_REASON), so the scheduler applies the job's retry
+    policy to it. Returns True when every job finished on its own.
+    """
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    if get_active_jobs():
+        print(f"[worker] shutting down; waiting up to {grace_seconds:.0f}s for {len(get_active_jobs())} in-flight job(s)")
+    while get_active_jobs() and time.monotonic() < deadline:
+        time.sleep(poll_interval)
+    if not get_active_jobs():
+        return True
+    print("[worker] grace period expired; killing in-flight jobs")
+    with kill_lock:
+        events = list(kill_events.values())
+    for evt in events:
+        evt.set()
+    forced_deadline = time.monotonic() + max(0.0, forced_wait_seconds)
+    while get_active_jobs() and time.monotonic() < forced_deadline:
+        time.sleep(poll_interval)
+    if get_active_jobs():
+        print("[worker] jobs still running after forced kill; exiting anyway")
+    return False
+
+
 def _should_retry(success: bool, kill_event: threading.Event) -> bool:
     """Whether the retry loop should run another attempt.
 
@@ -125,7 +229,19 @@ def _should_retry(success: bool, kill_event: threading.Event) -> bool:
     return not success and not kill_event.is_set()
 
 
-def worker_main():
+def worker_main(shutdown_event: threading.Event | None = None):
+    """Run the worker until SIGTERM/SIGINT (or ``shutdown_event``), then drain.
+
+    On shutdown the worker stops taking work and marks itself ``draining`` so
+    the scheduler dispatches nothing more to it; running jobs get
+    WORKER_SHUTDOWN_GRACE_SECONDS to finish, after which they are killed and
+    each publishes a failed run_end, so the job's own retry policy decides
+    whether it runs again. Envelopes still queued for this worker are returned
+    to the pending queue by the scheduler's failover once the heartbeat stops.
+    """
+    if shutdown_event is None:
+        shutdown_event = threading.Event()
+        install_shutdown_handlers(shutdown_event)
     r = get_redis()
     worker_id = get_worker_id()
     max_concurrency = get_max_concurrency()
@@ -214,7 +330,9 @@ def worker_main():
             _incremented = True
             add_active_job(worker_id, job_id)
             _active_job_added = True
-            run_id = uuid.uuid4().hex
+            # The scheduler records every run before dispatching it and sends its id; an envelope from an older
+            # scheduler has none, so make one up.
+            run_id = str(envelope.get("run_id") or "") or uuid.uuid4().hex
             retries_remaining = int(job.get("retries", 0))
             retry_attempt = int(envelope.get("retry_attempt", 0))
             started_ts = time.time()
@@ -235,6 +353,9 @@ def worker_main():
                     "user": job.get("user", ""),
                     "domain": domain,
                     "run_id": run_id,
+                    # Lets the scheduler's failover apply the job's retry
+                    # policy (with the right attempt count) if this worker dies.
+                    "retry_attempt": retry_attempt,
                 },
             )
             publish_run_event(
@@ -352,6 +473,8 @@ def worker_main():
                 if not _should_retry(success, kill_event):
                     break
 
+            if not success and kill_event.is_set() and shutdown_event.is_set():
+                last_reason = SHUTDOWN_COMPLETION_REASON
             end_ts = time.time()
             # rc == 124 alone isn't reliable: a normally-exiting command can
             # legitimately return 124 for its own reasons, which would
@@ -360,6 +483,9 @@ def worker_main():
             # work). timed_out_holder is set explicitly by the subprocess
             # layer only when a wait actually timed out.
             status = "success" if success else ("timed_out" if timed_out_holder.get("timed_out") else "failed")
+            max_log_bytes = get_max_log_bytes()
+            stdout_sent, stdout_clipped = clip_output(stdout, max_log_bytes)
+            stderr_sent, stderr_clipped = clip_output(stderr, max_log_bytes)
             publish_run_event(
                 {
                     "type": "run_end",
@@ -370,8 +496,9 @@ def worker_main():
                     "worker_id": worker_id,
                     "status": status,
                     "returncode": rc,
-                    "stdout": stdout,
-                    "stderr": stderr,
+                    "stdout": stdout_sent,
+                    "stderr": stderr_sent,
+                    "output_truncated": stdout_clipped or stderr_clipped,
                     "attempt": attempts_used,
                     "completion_reason": last_reason or "criteria not met",
                     "end_ts": end_ts,
@@ -419,7 +546,7 @@ def worker_main():
                     active_jobs.discard(job_id)
 
     print(f"Worker {worker_id} starting with max_concurrency={max_concurrency}")
-    while True:
+    while not shutdown_event.is_set():
         try:
             item = r.blpop([f"job_queue:{domain}:{worker_id}"], timeout=2)
         except RedisError as exc:
@@ -445,6 +572,26 @@ def worker_main():
             threading.Thread(target=run_job, args=(envelope, True), daemon=True).start()
         else:
             executor.submit(run_job, envelope, False)
+
+    _shutdown(r, domain, worker_id, get_active_jobs, active_kill_events, active_kill_lock)
+    executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _shutdown(r, domain: str, worker_id: str, get_active_jobs, kill_events: dict, kill_lock: threading.Lock) -> None:
+    """Stop receiving dispatches and drain running jobs (see worker_main)."""
+    try:
+        r.hset(f"workers:{domain}:{worker_id}", mapping={"state": "draining"})
+        append_worker_op(
+            r=r,
+            domain=domain,
+            worker_id=worker_id,
+            op_type="state",
+            message="Worker shutting down; draining in-flight jobs",
+            details={"active_jobs": len(get_active_jobs()), "grace_seconds": get_shutdown_grace_seconds()},
+        )
+    except RedisError as exc:
+        print(f"Worker {worker_id} could not mark itself draining: {exc}")
+    drain_in_flight(get_active_jobs, kill_events, kill_lock, get_shutdown_grace_seconds())
 
 
 if __name__ == "__main__":

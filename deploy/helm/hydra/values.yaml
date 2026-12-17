@@ -4,6 +4,9 @@ demoMode:
   enabled: false
 redis:
   enabled: true
+  auth:
+    enabled: true
+  appendOnly: true
   image:
     repository: redis
     tag: 7-alpine
@@ -24,8 +27,17 @@ redis:
   podDisruptionBudget:
     enabled: false
     minAvailable: 1
+externalRedis:
+  url: ''
+  username: ''
+  password: ''
+  existingSecret: ''
+  existingSecretPasswordKey: redis-password
 mongodb:
   enabled: true
+  auth:
+    enabled: true
+    rootUsername: hydra
   image:
     repository: mongo
     tag: '6.0'
@@ -47,6 +59,10 @@ mongodb:
   podDisruptionBudget:
     enabled: false
     minAvailable: 1
+externalMongodb:
+  url: ''
+  existingSecret: ''
+  existingSecretUrlKey: mongo-url
 scheduler:
   enabled: true
   mode: combined
@@ -74,7 +90,10 @@ scheduler:
     enabled: false
     minAvailable: 1
 orchestrator:
-  replicas: 1
+  # Only used when scheduler.mode is "separated". The orchestrators elect one
+  # leader through a Redis lease; the second replica is a hot standby that
+  # takes over within seconds when the leader stops or its node goes away.
+  replicas: 2
   terminationGracePeriodSeconds: 30
   resources:
     requests:
@@ -98,6 +117,7 @@ ui:
   service:
     type: ClusterIP
     port: 80
+  # Where the browser reaches the API. Empty: "/api" when authProxy is on, otherwise set it to the API host.
   apiBaseUrl: ''
   resources:
     requests:
@@ -120,6 +140,7 @@ workers:
     terminationGracePeriodSeconds: 60
     workerState: online
     requireRedisAcl: true
+    extraEnv: []
     image:
       repository: hydra-worker
       tag: 0.3.0
@@ -132,9 +153,18 @@ workers:
         memory: 1Gi
     autoscaling:
       enabled: false
+      # hpa: scale on CPU (needs metrics-server). keda: scale on the domain's queue (needs KEDA installed),
+      # including down to zero pods when minReplicas is 0 and nothing is queued or running.
+      type: hpa
       minReplicas: 1
       maxReplicas: 10
       targetCPUUtilizationPercentage: 70
+      keda:
+        # Runs (pending + dispatched + running) per pod before KEDA adds a pod; empty = the pool's maxConcurrency.
+        targetRunsPerPod: null
+        pollingInterval: 15
+        # Seconds with nothing queued or running before scaling to zero (only when minReplicas is 0).
+        cooldownPeriod: 300
     nodeSelector: {}
     tolerations: []
     affinity: {}
@@ -148,6 +178,7 @@ workers:
     terminationGracePeriodSeconds: 60
     workerState: online
     requireRedisAcl: true
+    extraEnv: []
     image:
       repository: hydra-go-worker
       tag: 0.3.0
@@ -160,9 +191,18 @@ workers:
         memory: 256Mi
     autoscaling:
       enabled: false
+      # hpa: scale on CPU (needs metrics-server). keda: scale on the domain's queue (needs KEDA installed),
+      # including down to zero pods when minReplicas is 0 and nothing is queued or running.
+      type: hpa
       minReplicas: 1
       maxReplicas: 10
       targetCPUUtilizationPercentage: 70
+      keda:
+        # Runs (pending + dispatched + running) per pod before KEDA adds a pod; empty = the pool's maxConcurrency.
+        targetRunsPerPod: null
+        pollingInterval: 15
+        # Seconds with nothing queued or running before scaling to zero (only when minReplicas is 0).
+        cooldownPeriod: 300
     nodeSelector: {}
     tolerations: []
     affinity: {}
@@ -180,6 +220,57 @@ ingress:
     host: hydra.local
     tls: []
   scheduler:
+    # A separate API host for hydra-ctl and other clients. With authProxy on, the UI reaches the API through the
+    # proxy at /api on the UI host, so turn this off unless clients outside the cluster need the API directly.
+    enabled: true
     host: hydra-api.local
     tls: []
+
+# Prometheus metrics (GET /metrics on the scheduler) and the queue numbers KEDA scales on (GET /metrics/queue).
+metrics:
+  # Generates HYDRA_METRICS_TOKEN in the chart Secret; Prometheus and KEDA read with it as a bearer token.
+  enabled: true
+  # Serve /metrics and /metrics/queue with no token (and add prometheus.io scrape annotations to the Service).
+  # Only for clusters where nothing untrusted can reach the scheduler Service.
+  public: false
+  serviceMonitor:
+    # Needs the Prometheus Operator's CRDs. Scrapes with the metrics token from the chart Secret.
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
+# Stopgap sign-in: oauth2-proxy in front of the UI and API on the UI host, signing users in with your OpenID
+# Connect identity provider. The API still needs its tokens; the proxy adds who is signed in, which the scheduler
+# records on job edits and manual runs. See docs/login-proxy.md.
+authProxy:
+  enabled: false
+  replicas: 1
+  image:
+    repository: quay.io/oauth2-proxy/oauth2-proxy
+    tag: v7.15.6
+  # OpenID Connect issuer, e.g. https://accounts.google.com or https://login.microsoftonline.com/<tenant>/v2.0
+  issuerUrl: ''
+  clientId: ''
+  # Secret with keys client-secret and cookie-secret (32 random bytes, base64). Required.
+  existingSecret: ''
+  # Who may sign in: email domains ("*" = anyone your identity provider lets through).
+  emailDomains: ['*']
+  scopes: openid email profile
+  # Only members of these groups may sign in (from the provider's groups claim); empty = no group check.
+  allowedGroups: []
+  # Extra oauth2-proxy flags, e.g. ["--cookie-expire=8h"]. Provider and upstream flags are set by the chart.
+  extraArgs: []
+  service:
+    port: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 commonLabels: {}

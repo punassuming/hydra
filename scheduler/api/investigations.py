@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from ..mongo_client import get_db
 from ..redis_client import get_redis
+from ..utils import run_queue
 from .ai import MAX_PREDICTION_SAMPLE_SIZE, duration_percentiles
 
 router = APIRouter(prefix="/investigations", tags=["Investigations"])
@@ -374,43 +375,37 @@ def _as_utc(value: Any) -> Optional[datetime]:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _investigate_queue_starvation(r, jobs: list) -> list:
-    """Jobs sitting in a domain's pending queue that the scheduler keeps
-    requeueing because no worker is eligible (job_enqueue_meta.no_worker_count,
-    maintained by the scheduling loop)."""
+def _investigate_queue_starvation(r, jobs: list, db=None) -> list:
+    """Jobs with a run sitting in a domain's pending queue that the scheduler keeps
+    requeueing because no worker is eligible (the run's no_worker_count,
+    maintained by the scheduling loop). One row per job, for its worst run."""
     threshold = int(os.getenv("SCHEDULER_STARVATION_WARN_THRESHOLD", "5"))
+    db = db if db is not None else get_db()
     by_domain: dict = {}
     for job in jobs:
         by_domain.setdefault(job.get("domain", "prod"), {})[job["_id"]] = job
-    results = []
+    worst: dict = {}
     for domain, domain_jobs in by_domain.items():
-        for job_id in r.zrange(f"job_queue:{domain}:pending", 0, -1):
+        members = r.zrange(run_queue.pending_key(domain), 0, -1) or []
+        for member, info in run_queue.describe_members(r, db, domain, members).items():
+            job_id = info.get("job_id") or member
             job = domain_jobs.get(job_id)
             if job is None:
                 continue
-            meta = r.hgetall(f"job_enqueue_meta:{domain}:{job_id}") or {}
-            try:
-                misses = int(meta.get("no_worker_count", 0))
-            except (TypeError, ValueError):
+            misses = int(info.get("no_worker_count") or 0)
+            if misses < threshold or misses <= worst.get(job_id, {}).get("metric_value", -1):
                 continue
-            if misses < threshold:
-                continue
-            enqueued = meta.get("enqueued_ts")
-            try:
-                enqueued_iso = datetime.fromtimestamp(float(enqueued), tz=timezone.utc).isoformat()
-            except (TypeError, ValueError):
-                enqueued_iso = None
-            results.append(
-                {
-                    "job_id": job_id,
-                    "job_name": job.get("name", job_id),
-                    "domain": domain,
-                    "metric_label": "scheduling attempts with no eligible worker",
-                    "metric_value": misses,
-                    "last_run_id": None,
-                    "last_run_at": enqueued_iso,
-                }
-            )
+            enqueued = info.get("enqueued_ts")
+            worst[job_id] = {
+                "job_id": job_id,
+                "job_name": job.get("name", job_id),
+                "domain": domain,
+                "metric_label": "scheduling attempts with no eligible worker",
+                "metric_value": misses,
+                "last_run_id": info.get("run_id"),
+                "last_run_at": enqueued.isoformat() if enqueued else None,
+            }
+    results = list(worst.values())
     results.sort(key=lambda row: row["metric_value"], reverse=True)
     return results
 
@@ -511,7 +506,7 @@ def run_investigation(key: str, request: Request):
     elif key == "retry_storm":
         results = _investigate_retry_storm(db, jobs)
     elif key == "queue_starvation":
-        results = _investigate_queue_starvation(get_redis(), jobs)
+        results = _investigate_queue_starvation(get_redis(), jobs, db)
     elif key == "worker_offline":
         scope = _scope_query(request)
         if "domain" in scope:

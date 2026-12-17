@@ -17,8 +17,14 @@ Hydra's documentation is organized by topic so the `docs/` directory stays easy 
   - Run lifecycle and event ingestion semantics
   - Backpressure and queue visibility
 
+## Pipelines
+
+- [`pipelines.md`](pipelines.md) — pipeline files: tasks that wait for all their upstream tasks, trigger rules, run dates, small values passed between tasks, reruns, backfills, `hydra-ctl pipeline` and the API
+
 ## Deployment
 
+- [`metrics.md`](metrics.md) — Prometheus metrics, alerts, the sample Grafana dashboard, and worker pools that scale on the queue with KEDA
+- [`login-proxy.md`](login-proxy.md) — signing in through oauth2-proxy in front of the UI and API, and recording who changed or ran what
 - [`windows-worker-bootstrap.md`](windows-worker-bootstrap.md) — running a Hydra worker on Windows as either a Task Scheduler watchdog or a Windows Service (NSSM)
 - [`../deploy/helm/hydra/README.md`](../deploy/helm/hydra/README.md) — Kubernetes deployment via the Helm chart (multi-domain worker pools, home-lab image loading, ingress)
 

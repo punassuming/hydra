@@ -46,6 +46,9 @@ def _job_doc(job_id="job-1", domain="prod"):
     }
 
 
+from runqueue_fakes import FakeCollection as RunsCollection  # noqa: E402
+
+
 class FakeCollection:
     def __init__(self, docs=None):
         self.docs = {d["_id"]: d for d in (docs or [])}
@@ -60,9 +63,24 @@ class FakeCollection:
         self.docs.pop(job_id, None)
 
 
+class PipelinesCollection:
+    def __init__(self, docs=None):
+        self.docs = list(docs or [])
+
+    def find(self, query, projection=None):
+        return [
+            d
+            for d in self.docs
+            if d.get("domain", "prod") == query.get("domain", "prod")
+            and any(t.get("job_id") == query.get("tasks.job_id") for t in d.get("tasks", []))
+        ]
+
+
 class FakeDB:
-    def __init__(self, jobs=None):
+    def __init__(self, jobs=None, runs=None, pipelines=None):
         self.job_definitions = FakeCollection(jobs)
+        self.job_runs = RunsCollection(runs)
+        self.pipelines = PipelinesCollection(pipelines)
 
 
 class FakeRedis:
@@ -93,8 +111,35 @@ def test_delete_job_removes_definition_and_queue_entries():
     assert resp.status_code == 200
     assert resp.json() == {"job_id": "job-1", "deleted": True}
     assert db.job_definitions.deleted_ids == ["job-1"]
-    assert ("job_queue:prod:pending", "job-1") in r.zrem_calls
+    assert ("job_queue:prod:pending", "job-1") in r.zrem_calls  # an entry an older scheduler left
     assert "job_enqueue_meta:prod:job-1" in r.deleted_keys
+
+
+def test_delete_job_drops_its_pending_runs_but_keeps_history():
+    runs = [
+        {"_id": "run-queued", "job_id": "job-1", "status": "pending"},
+        {"_id": "run-done", "job_id": "job-1", "status": "success"},
+    ]
+    db = FakeDB([_job_doc("job-1", "prod")], runs)
+    r = FakeRedis()
+    with patch("scheduler.api.jobs.get_db", return_value=db), \
+         patch("scheduler.api.jobs.get_redis", return_value=r):
+        resp = client.delete("/jobs/job-1", headers=_admin_headers())
+    assert resp.status_code == 200
+    assert set(db.job_runs.docs) == {"run-done"}
+    assert ("job_queue:prod:pending", "run-queued") in r.zrem_calls
+    assert ("run_delayed:prod", "run-queued") in r.zrem_calls
+
+
+def test_delete_job_used_by_a_pipeline_is_refused():
+    pipelines = [{"_id": "p1", "name": "nightly", "domain": "prod", "tasks": [{"name": "t", "job_id": "job-1"}]}]
+    db = FakeDB([_job_doc("job-1", "prod")], pipelines=pipelines)
+    with patch("scheduler.api.jobs.get_db", return_value=db), \
+         patch("scheduler.api.jobs.get_redis", return_value=FakeRedis()):
+        resp = client.delete("/jobs/job-1", headers=_admin_headers())
+    assert resp.status_code == 409
+    assert "nightly" in resp.json()["detail"]
+    assert db.job_definitions.deleted_ids == []
 
 
 def test_delete_job_not_found():

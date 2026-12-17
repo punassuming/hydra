@@ -51,6 +51,37 @@ spec:
         - name: redis
           image: {{ include "hydra.image" .Values.redis.image }}
           imagePullPolicy: {{ .Values.imagePullPolicy }}
+          {{- if or .Values.redis.auth.enabled .Values.redis.appendOnly }}
+          args:
+            {{- if .Values.redis.auth.enabled }}
+            # Password for the default user (the scheduler's). Workers sign
+            # in as their domain's ACL user, which the scheduler creates.
+            - "--requirepass"
+            - "$(REDIS_PASSWORD)"
+            {{- end }}
+            {{- if .Values.redis.appendOnly }}
+            # Append-only file: queues, running markers and run events survive
+            # a Redis restart (losing at most about a second of writes).
+            - "--appendonly"
+            - "yes"
+            - "--appendfsync"
+            - "everysec"
+            {{- end }}
+          {{- end }}
+          {{- if .Values.redis.auth.enabled }}
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "hydra.secretName" . }}
+                  key: REDIS_PASSWORD
+            # redis-cli (the probes below) signs in with this.
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "hydra.secretName" . }}
+                  key: REDIS_PASSWORD
+          {{- end }}
           ports:
             - name: redis
               containerPort: 6379

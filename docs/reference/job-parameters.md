@@ -10,7 +10,7 @@ job definition. They reach the job as **environment variables**.
 | API | `POST /jobs/{id}/run` with `{"params": {"DATE": "2026-07-22"}}` |
 | CLI | `hydra-ctl run nightly-report --param DATE=2026-07-22 --param REGION=eu` |
 | UI | Job detail -> **Run Now** -> "Run with Parameters", one `KEY=VALUE` per line |
-| Scheduler | Backfills and artifact triggers add the `HYDRA_*` params listed below |
+| Scheduler | Scheduled runs, backfills and artifact triggers add the `HYDRA_*` params listed below |
 
 ## Naming convention
 
@@ -60,9 +60,24 @@ These are ordinary params whose keys happen to start with `HYDRA_`:
 
 | Name | Set when | Value |
 | --- | --- | --- |
-| `HYDRA_EXECUTION_DATE` | a backfill run | `YYYY-MM-DD` being backfilled |
+| `HYDRA_SCHEDULED_TS` | a run made by the schedule or a backfill, and its retries | the schedule tick the run is for, ISO 8601 in UTC (`2026-07-22T02:00:00+00:00`) |
+| `HYDRA_EXECUTION_DATE` | the same runs | the tick's date, `YYYY-MM-DD` (UTC) |
 | `HYDRA_IS_BACKFILL` | a backfill run | `true` |
 | `HYDRA_UPSTREAM_ARTIFACT_METADATA` | a job triggered by an artifact | JSON string of the artifact's metadata |
+| `HYDRA_PIPELINE`, `HYDRA_PIPELINE_RUN_ID`, `HYDRA_PIPELINE_TASK` | a task run of a [pipeline](../pipelines.md) | the pipeline's name, the pipeline run's id, the task's name |
+| `HYDRA_UPSTREAM_OUTPUTS` | a pipeline task whose direct upstream tasks emitted outputs | JSON: `{task: {output name: metadata}}` |
+
+A value you pass yourself under one of these names wins over the scheduler's.
+A late run (a catch-up after downtime, or a retry) still gets the tick it was
+meant for, not the time it started, so use these instead of `date` in a job
+that processes "yesterday's" data.
+
+A backfill walks the job's own schedule: a cron or interval job gets one run
+per tick in the range (at most 5000), and any other job one run per day.
+Lite sets `HYDRA_SCHEDULED_TS` and `HYDRA_EXECUTION_DATE` on its scheduled runs
+the same way. Every task of a scheduled or backfilled pipeline run gets the
+pipeline run's tick, so the whole pipeline works on the same day; params given
+when a pipeline is triggered override the pipeline's and the task's own.
 
 ## Changed in this release
 

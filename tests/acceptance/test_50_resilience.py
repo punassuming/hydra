@@ -15,7 +15,7 @@ import pytest
 from ._config import SKIP_REASON, enabled
 from ._domains import wait_for_worker_online
 from ._infra import wait_until
-from ._jobs import submit_and_wait, wait_for_terminal_run
+from ._jobs import submit_and_wait
 
 pytestmark = pytest.mark.skipif(not enabled(), reason=SKIP_REASON)
 
@@ -47,6 +47,9 @@ def test_worker_failover_reassigns_a_job_killed_mid_run(domain_factory, infra, c
             "name": "failover-check",
             "executor": {"type": "shell", "shell": "bash", "script": "sleep 8 && echo survived"},
             "timeout": 60,
+            # A run cut off by a lost worker ends failed and follows the job's
+            # retry policy, so the job needs a retry to be run again.
+            "max_retries": 1,
         },
     )
     job_id = job.get("_id") or job.get("id")
@@ -66,9 +69,17 @@ def test_worker_failover_reassigns_a_job_killed_mid_run(domain_factory, infra, c
 
     # Heartbeat TTL (default 10s) + failover_loop's own poll cadence (2s) +
     # re-dispatch + the job's own runtime, with slack for slower hardware.
-    latest = wait_for_terminal_run(domain.client, job_id, timeout=max(90, config.timeout_seconds))
-    assert latest.get("status") == "success", (
-        f"job did not recover after its worker was killed: {latest}"
+    def _recovered():
+        runs = domain.client.get(f"/jobs/{job_id}/runs")
+        return bool(runs) and runs[0].get("status") == "success"
+
+    wait_until(_recovered, timeout=max(90, config.timeout_seconds), interval=1.0,
+               description="the failed-over job to succeed on its retry")
+    runs = domain.client.get(f"/jobs/{job_id}/runs")
+    latest = runs[0]
+    cut_off = [r for r in runs[1:] if r.get("worker_id") == running_worker]
+    assert cut_off and cut_off[0].get("status") == "failed", (
+        f"expected the run on the killed worker to be recorded as failed: {runs}"
     )
     assert latest.get("worker_id") == other_worker, (
         f"expected the surviving worker '{other_worker}' to pick up the failed-over job, "

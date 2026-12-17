@@ -46,9 +46,26 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
-        "minReplicas": { "type": "integer", "minimum": 1 },
+        "type": {
+          "type": "string",
+          "enum": ["hpa", "keda"],
+          "description": "hpa scales on CPU; keda scales on the domain's queue (needs KEDA installed)."
+        },
+        "minReplicas": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0 only with type keda: the pool sleeps while nothing is queued or running."
+        },
         "maxReplicas": { "type": "integer", "minimum": 1 },
-        "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 1, "maximum": 100 }
+        "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "keda": {
+          "type": "object",
+          "properties": {
+            "targetRunsPerPod": { "type": ["integer", "null"], "minimum": 1 },
+            "pollingInterval": { "type": "integer", "minimum": 1 },
+            "cooldownPeriod": { "type": "integer", "minimum": 0 }
+          }
+        }
       }
     },
     "podDisruptionBudget": {
@@ -83,6 +100,13 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
+        "auth": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "description": "Require a password for the default user, generated once and kept in the chart Secret as REDIS_PASSWORD." }
+          }
+        },
+        "appendOnly": { "type": "boolean", "description": "Run with an append-only file so queues and run events survive a Redis restart." },
         "image": { "$ref": "#/$defs/image" },
         "resources": { "$ref": "#/$defs/resources" },
         "persistence": {
@@ -102,10 +126,28 @@
         "podDisruptionBudget": { "$ref": "#/$defs/podDisruptionBudget" }
       }
     },
+    "externalRedis": {
+      "type": "object",
+      "description": "Used when redis.enabled is false. The scheduler's user must be allowed to manage ACL users (workers sign in as per-domain ACL users).",
+      "properties": {
+        "url": { "type": "string", "description": "Redis URL without a password, e.g. redis://redis.example:6379/0. Empty is a sentinel: required only when redis.enabled is false." },
+        "username": { "type": "string" },
+        "password": { "type": "string", "description": "Stored in the chart Secret. Prefer existingSecret." },
+        "existingSecret": { "type": "string", "description": "Secret holding the password. Empty means none." },
+        "existingSecretPasswordKey": { "type": "string" }
+      }
+    },
     "mongodb": {
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
+        "auth": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "description": "Create a root user on first start (empty data volume only) and connect with it." },
+            "rootUsername": { "type": "string", "minLength": 1 }
+          }
+        },
         "image": { "$ref": "#/$defs/image" },
         "database": { "type": "string" },
         "resources": { "$ref": "#/$defs/resources" },
@@ -121,6 +163,15 @@
         "tolerations": { "type": "array" },
         "affinity": { "type": "object" },
         "podDisruptionBudget": { "$ref": "#/$defs/podDisruptionBudget" }
+      }
+    },
+    "externalMongodb": {
+      "type": "object",
+      "description": "Used when mongodb.enabled is false.",
+      "properties": {
+        "url": { "type": "string", "description": "Full MongoDB URL including credentials. Prefer existingSecret. Empty is a sentinel: one of url or existingSecret is required only when mongodb.enabled is false." },
+        "existingSecret": { "type": "string", "description": "Secret holding the URL. Empty means none." },
+        "existingSecretUrlKey": { "type": "string" }
       }
     },
     "scheduler": {
@@ -216,6 +267,7 @@
           },
           "workerState": { "type": "string", "enum": ["online", "draining", "offline"] },
           "requireRedisAcl": { "type": "boolean" },
+          "extraEnv": { "type": "array", "items": { "type": "object" }, "description": "Extra env entries for this pool's worker containers." },
           "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1, "description": "Pod stop timeout in seconds." },
           "image": { "$ref": "#/$defs/image" },
           "resources": { "$ref": "#/$defs/resources" },
@@ -256,10 +308,47 @@
         "scheduler": {
           "type": "object",
           "properties": {
+            "enabled": { "type": "boolean" },
             "host": { "type": "string" },
             "tls": { "type": "array" }
           }
         }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "public": { "type": "boolean" },
+        "serviceMonitor": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "interval": { "type": "string" },
+            "scrapeTimeout": { "type": "string" },
+            "labels": { "type": "object" }
+          }
+        }
+      }
+    },
+    "authProxy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "image": { "$ref": "#/$defs/image" },
+        "issuerUrl": { "type": "string" },
+        "clientId": { "type": "string" },
+        "existingSecret": { "type": "string", "description": "Secret with keys client-secret and cookie-secret." },
+        "emailDomains": { "type": "array", "items": { "type": "string" } },
+        "scopes": { "type": "string" },
+        "allowedGroups": { "type": "array", "items": { "type": "string" } },
+        "extraArgs": { "type": "array", "items": { "type": "string" } },
+        "service": { "type": "object", "properties": { "port": { "type": "integer" } } },
+        "resources": { "type": "object" },
+        "nodeSelector": { "type": "object" },
+        "tolerations": { "type": "array" },
+        "affinity": { "type": "object" }
       }
     },
     "commonLabels": {

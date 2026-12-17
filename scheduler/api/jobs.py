@@ -1,5 +1,4 @@
 import copy
-import json
 import os
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -21,8 +20,10 @@ from ..models.job_run import JobRun
 from ..models.run_params import PARAM_KEY_MAX_LENGTH, PARAM_KEY_PATTERN, RunJobRequest  # noqa: F401 - re-exported
 from ..mongo_client import get_db
 from ..redis_client import get_redis
+from ..utils import run_queue
+from ..utils.auth import request_user
 from ..utils.job_validation import validate_job_definition as _validate_job_definition
-from ..utils.schedule import initialize_schedule
+from ..utils.schedule import initialize_schedule, ticks_between
 
 router = APIRouter()
 
@@ -64,7 +65,9 @@ def _sanitize_job_response(job: JobDefinition) -> dict:
 _VERSION_INSERT_ATTEMPTS = 5
 
 
-def _record_job_version(db, job_id: str, before: dict, after: JobDefinition, *, domain: str, is_admin: bool) -> None:
+def _record_job_version(
+    db, job_id: str, before: dict, after: JobDefinition, *, domain: str, is_admin: bool, user: str | None = None
+) -> None:
     """Insert an audit snapshot of a job update into job_versions.
 
     Diffing (if a version-history UI wants one) should compare at the
@@ -78,6 +81,8 @@ def _record_job_version(db, job_id: str, before: dict, after: JobDefinition, *, 
         "domain": domain,
         "changed_by_domain": domain,
         "changed_by_is_admin": is_admin,
+        # The signed-in user a login proxy named (HYDRA_TRUSTED_USER_HEADER), when there is one.
+        "changed_by_user": user,
         "before": _sanitize_job_dict(before),
         "after": _sanitize_job_dict(after.to_mongo()),
     }
@@ -167,22 +172,36 @@ def _enqueue_job(
     domain: str = "prod",
     params: dict | None = None,
     retry_attempt: int = 0,
-):
+    job: dict | None = None,
+    execution_date: str | None = None,
+    tick_ts=None,
+    requested_by: str | None = None,
+) -> str | None:
+    """Queue a run of ``job_id`` (a pending run document first, then its id on the pending queue). Returns the run id."""
+    db = get_db()
     r = get_redis()
-    score = float(priority if priority is not None else 5)
-    r.sadd("hydra:domains", domain)
-    r.zadd(f"job_queue:{domain}:pending", {job_id: score})
-    meta_mapping: dict = {"enqueued_ts": time.time(), "reason": reason}
-    if params:
-        meta_mapping["params"] = json.dumps(params)
-    if retry_attempt > 0:
-        meta_mapping["retry_attempt"] = str(retry_attempt)
-    r.hset(f"job_enqueue_meta:{domain}:{job_id}", mapping=meta_mapping)
-    r.expire(f"job_enqueue_meta:{domain}:{job_id}", 24 * 3600)
-    payload = {"job_id": job_id, "reason": reason, "priority": score, "domain": domain}
+    job = job if job is not None else db.job_definitions.find_one({"_id": job_id})
+    if not job:
+        return None
+    if priority is not None:
+        job = {**job, "priority": priority}
+    run_id = run_queue.enqueue_run(
+        r,
+        db,
+        job,
+        reason=reason,
+        domain=domain,
+        params=params,
+        retry_attempt=retry_attempt,
+        execution_date=execution_date,
+        tick_ts=tick_ts,
+        extra={"requested_by": requested_by} if requested_by else None,
+    )
+    payload = {"job_id": job_id, "run_id": run_id, "reason": reason, "priority": run_queue.job_priority(job), "domain": domain}
     if extra_payload:
         payload.update(extra_payload)
     event_bus.publish("job_enqueued", payload)
+    return run_id
 
 
 def _attach_schedule(job_def: JobDefinition, force: bool = False) -> JobDefinition:
@@ -254,7 +273,13 @@ def submit_job(job: JobCreate, request: Request):
     # mode=immediate, so don't also run it once at creation. It can still be
     # started manually with POST /jobs/{id}/run.
     if job_def.schedule.mode == "immediate" and not job_def.depends_on:
-        _enqueue_job(job_def.id, reason="immediate_submit", priority=job_def.priority, domain=job_def.domain)
+        _enqueue_job(
+            job_def.id,
+            reason="immediate_submit",
+            priority=job_def.priority,
+            domain=job_def.domain,
+            job=job_def.model_dump(by_alias=True),
+        )
     event_bus.publish(
         "job_submitted",
         {
@@ -319,7 +344,7 @@ def update_job(job_id: str, updates: JobUpdate, request: Request):
         raise HTTPException(status_code=422, detail=validation.errors)
     job_def = _attach_schedule(job_def, force="schedule" in update_doc)
     _replace_job_definition(db, job_id, job_def)
-    _record_job_version(db, job_id, existing, job_def, domain=job_def.domain, is_admin=is_admin)
+    _record_job_version(db, job_id, existing, job_def, domain=job_def.domain, is_admin=is_admin, user=request_user(request))
     event_bus.publish("job_updated", {"job_id": job_id, "domain": job_def.domain})
     return _sanitize_job_response(job_def)
 
@@ -395,11 +420,17 @@ def delete_job(job_id: str, request: Request):
     if not is_admin and job_domain != domain:
         raise HTTPException(status_code=403, detail="forbidden")
 
+    using = db.pipelines.find({"domain": job_domain, "tasks.job_id": job_id}, {"name": 1})
+    users = sorted({p.get("name", p["_id"]) for p in using})
+    if users:
+        raise HTTPException(
+            status_code=409,
+            detail=f"job is a task in pipeline(s) {', '.join(users)}; remove it from them first",
+        )
+
     db.job_definitions.delete_one({"_id": job_id})
 
-    r = get_redis()
-    r.zrem(f"job_queue:{job_domain}:pending", job_id)
-    r.delete(f"job_enqueue_meta:{job_domain}:{job_id}")
+    run_queue.cancel_pending_runs(get_redis(), db, job_id, job_domain)
 
     event_bus.publish("job_deleted", {"job_id": job_id, "domain": job_domain, "name": existing.get("name")})
     return {"job_id": job_id, "deleted": True}
@@ -439,18 +470,22 @@ def run_job_now(job_id: str, request: Request, body: RunJobRequest = Body(defaul
     if not is_admin and doc.get("domain", "prod") != domain:
         raise HTTPException(status_code=403, detail="forbidden")
     priority = doc.get("priority", 5)
-    _enqueue_job(
+    run_id = _enqueue_job(
         job_id,
         reason="manual_run",
         priority=priority,
         domain=doc.get("domain", "prod"),
         params=body.params or None,
+        job=doc,
+        requested_by=request_user(request),
     )
-    event_bus.publish("job_manual_run", {"job_id": job_id, "domain": doc.get("domain", "prod")})
-    return {"job_id": job_id, "queued": True}
+    event_bus.publish("job_manual_run", {"job_id": job_id, "run_id": run_id, "domain": doc.get("domain", "prod")})
+    return {"job_id": job_id, "queued": True, "run_id": run_id}
 
 
 _MAX_BACKFILL_DAYS = 366
+# Most runs one backfill request may queue (a minutely cron over a year would otherwise be half a million).
+_MAX_BACKFILL_RUNS = 5000
 
 
 class BackfillRequest(BaseModel):
@@ -460,14 +495,14 @@ class BackfillRequest(BaseModel):
 
 @router.post("/jobs/{job_id}/backfill")
 def backfill_job(job_id: str, body: BackfillRequest, request: Request):
-    """Queue a batch of historical runs for a job over a date range.
+    """Queue a batch of historical runs for a job over a date range (inclusive, UTC days).
 
-    For each day between start_date and end_date (inclusive), a run is pushed
-    to the backfill queue with HYDRA_EXECUTION_DATE injected as an environment
-    variable so the worker script knows which logical partition to process.
+    A cron or interval job gets one run per tick of its own schedule in the range, with the tick passed as
+    HYDRA_SCHEDULED_TS and its date as HYDRA_EXECUTION_DATE. Any other job gets one run per day, with that day as
+    HYDRA_EXECUTION_DATE. Every backfill run also carries HYDRA_IS_BACKFILL=true. The runs go through the normal
+    pending queue, so they follow the job's priority, affinity and overlap policy like any other run.
     """
     db = get_db()
-    r = get_redis()
     doc = db.job_definitions.find_one({"_id": job_id})
     if not doc:
         raise HTTPException(status_code=404, detail="job not found")
@@ -493,23 +528,46 @@ def backfill_job(job_id: str, body: BackfillRequest, request: Request):
         )
 
     job_domain = doc.get("domain", "prod")
-    priority = int(doc.get("priority", 5))
-    r.sadd("hydra:domains", job_domain)
+    backfill_params = {"HYDRA_IS_BACKFILL": "true"}
 
-    current = start_dt
-    queued_count = 0
-    while current <= end_dt:
-        item = json.dumps(
-            {
-                "job_id": job_id,
-                "execution_date": current.isoformat(),
-                "priority": priority,
-                "domain": job_domain,
-            }
-        )
-        r.rpush(f"backfill_queue:{job_domain}", item)
-        current += timedelta(days=1)
-        queued_count += 1
+    # A cron or interval job is backfilled on its own ticks over the range (each run gets the tick as
+    # HYDRA_SCHEDULED_TS and its date as HYDRA_EXECUTION_DATE); any other job gets one run per calendar day.
+    range_start = datetime.combine(start_dt, datetime.min.time(), tzinfo=timezone.utc)
+    range_end = datetime.combine(end_dt + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
+    schedule = ScheduleConfig.model_validate(doc.get("schedule") or {})
+    ticks = ticks_between(schedule, range_start, range_end, limit=_MAX_BACKFILL_RUNS + 1)
+    if schedule.mode in ("cron", "interval"):
+        if len(ticks) > _MAX_BACKFILL_RUNS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"backfill range covers more than {_MAX_BACKFILL_RUNS} of this job's ticks; use a shorter range",
+            )
+        for tick in ticks:
+            _enqueue_job(
+                job_id,
+                reason="backfill",
+                domain=job_domain,
+                params=backfill_params,
+                job=doc,
+                tick_ts=tick,
+                requested_by=request_user(request),
+            )
+        queued_count = len(ticks)
+    else:
+        current = start_dt
+        queued_count = 0
+        while current <= end_dt:
+            _enqueue_job(
+                job_id,
+                reason="backfill",
+                domain=job_domain,
+                params=backfill_params,
+                job=doc,
+                execution_date=current.isoformat(),
+                requested_by=request_user(request),
+            )
+            current += timedelta(days=1)
+            queued_count += 1
 
     event_bus.publish(
         "job_backfill",
@@ -568,14 +626,20 @@ def run_adhoc_job(job: JobCreate, request: Request):
         raise HTTPException(status_code=422, detail=validation.errors)
     job_def = _attach_schedule(job_def, force=True)
     _insert_job_definition(db, job_def)
-    _enqueue_job(job_def.id, reason="adhoc_run", priority=job_def.priority, domain=domain)
+    _enqueue_job(
+        job_def.id,
+        reason="adhoc_run",
+        priority=job_def.priority,
+        domain=domain,
+        job=job_def.model_dump(by_alias=True),
+        requested_by=request_user(request),
+    )
     return _sanitize_job_response(job_def)
 
 
 @router.get("/overview/jobs")
 def jobs_overview(request: Request):
     db = get_db()
-    r = get_redis()
     domain = getattr(request.state, "domain", "prod")
     is_admin = getattr(request.state, "is_admin", False)
     force_domain = request.query_params.get("domain")
@@ -592,7 +656,7 @@ def jobs_overview(request: Request):
         total_runs = db.job_runs.count_documents({"job_id": job_id})
         success_runs = db.job_runs.count_documents({"job_id": job_id, "status": "success"})
         failed_runs = db.job_runs.count_documents({"job_id": job_id, "status": "failed"})
-        queued = 1 if r.zscore(f"job_queue:{job.get('domain', 'prod')}:pending", job_id) is not None else 0
+        queued = db.job_runs.count_documents({"job_id": job_id, "status": run_queue.PENDING})
         recent_runs_cursor = db.job_runs.find({"job_id": job_id}).sort("start_ts", -1).limit(12)
         recent_runs = [_normalize_run_doc(run) for run in recent_runs_cursor]
         last_run_doc = recent_runs[0] if recent_runs else None
@@ -694,28 +758,32 @@ def queue_overview(request: Request):
     pending_total: Dict[str, int] = {}
     for pending_domain in pending_domains:
         pending_total[pending_domain] = int(r.zcard(f"job_queue:{pending_domain}:pending") or 0)
-        items = r.zrange(f"job_queue:{pending_domain}:pending", 0, pending_limit - 1, withscores=True) or []
-        for job_id, score in items:
+        items = r.zrange(run_queue.pending_key(pending_domain), 0, pending_limit - 1, withscores=True) or []
+        delayed = r.zrange(run_queue.delayed_key(pending_domain), 0, pending_limit - 1, withscores=True) or []
+        pending_total[pending_domain] += int(r.zcard(run_queue.delayed_key(pending_domain)) or 0)
+        described = run_queue.describe_members(r, db, pending_domain, [m for m, _ in items] + [m for m, _ in delayed])
+        for member, score in list(items) + list(delayed):
+            info = described.get(member) or {}
+            job_id = info.get("job_id") or member
             job = jobs_by_id.get(job_id)
             if not job and not is_admin:
                 continue
-            meta = r.hgetall(f"job_enqueue_meta:{pending_domain}:{job_id}") or {}
-            enqueued_ts = meta.get("enqueued_ts")
             pending.append(
                 {
                     "job_id": job_id,
+                    "run_id": info.get("run_id"),
                     "name": (job or {}).get("name", job_id),
                     "user": (job or {}).get("user", ""),
                     "domain": (job or {}).get("domain", pending_domain),
                     "priority": (job or {}).get("priority"),
                     "schedule_mode": ((job or {}).get("schedule") or {}).get("mode", "immediate"),
                     "next_run_at": _serialize_ts(((job or {}).get("schedule") or {}).get("next_run_at")),
-                    "queue_score": score,
-                    "enqueued_ts": (
-                        _serialize_ts(datetime.fromtimestamp(float(enqueued_ts), tz=timezone.utc)) if enqueued_ts else None
-                    ),
-                    "reason": meta.get("reason"),
-                    "no_worker_count": int(meta.get("no_worker_count", 0)),
+                    "queue_score": score if info.get("not_before") is None else (job or {}).get("priority", 5),
+                    "enqueued_ts": _serialize_ts(info.get("enqueued_ts")),
+                    "scheduled_ts": _serialize_ts(info.get("tick_ts")),
+                    "not_before": _serialize_ts(info.get("not_before")),
+                    "reason": info.get("reason"),
+                    "no_worker_count": info.get("no_worker_count", 0),
                 }
             )
 
@@ -791,14 +859,13 @@ def queue_pressure(request: Request):
         stalled_jobs: List[str] = []
         max_no_worker_count = 0
         if pending_total > 0:
-            all_pending = r.zrange(f"job_queue:{dom}:pending", 0, -1) or []
-            for job_id in all_pending:
-                meta = r.hgetall(f"job_enqueue_meta:{dom}:{job_id}") or {}
-                nwc = int(meta.get("no_worker_count", 0))
+            all_pending = r.zrange(run_queue.pending_key(dom), 0, -1) or []
+            for member, info in run_queue.describe_members(r, get_db(), dom, all_pending).items():
+                nwc = int(info.get("no_worker_count") or 0)
                 if nwc > max_no_worker_count:
                     max_no_worker_count = nwc
-                if nwc >= starvation_threshold:
-                    stalled_jobs.append(job_id)
+                if nwc >= starvation_threshold and (info.get("job_id") or member) not in stalled_jobs:
+                    stalled_jobs.append(info.get("job_id") or member)
 
         # Per-worker queue depths (dispatched-but-not-started).
         # Keys match job_queue:<dom>:<worker_id>; skip the domain pending queue.

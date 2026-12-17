@@ -11,8 +11,8 @@ from pydantic import BaseModel
 from ..models.worker_info import WORKER_STATES, WorkerInfo
 from ..mongo_client import get_db
 from ..redis_client import get_redis
+from ..utils import run_queue
 from ..utils.auth import get_domain_token_hash
-from ..utils.requeue import requeue_meta
 from ..utils.worker_ops import append_worker_op
 
 router = APIRouter()
@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 # workerProtocolVersion. Informational only: a mismatch is surfaced (log +
 # `protocol_mismatch` on GET /workers/), never used to reject a worker, so
 # mixed-version pools keep working during a rolling upgrade.
-EXPECTED_WORKER_PROTOCOL_VERSION = "1.0"
+EXPECTED_WORKER_PROTOCOL_VERSION = "1.1"
 
 _PROTOCOL_WARN_CACHE_MAX = 1024
 _protocol_warned: set = set()
@@ -171,6 +171,8 @@ def _truthy_flag(raw: str | None) -> bool:
 def _requeue_worker_queue(r, domain: str, worker_id: str) -> int:
     """
     Move any queued envelopes from worker-specific queue back to domain pending queue.
+
+    Each envelope's run goes back to pending with its params (see ``run_queue.requeue_envelope``).
     """
     queue_key = f"job_queue:{domain}:{worker_id}"
     items = r.lrange(queue_key, 0, -1) or []
@@ -182,17 +184,10 @@ def _requeue_worker_queue(r, domain: str, worker_id: str) -> int:
             envelope = json.loads(raw)
         except Exception:
             continue
-        job_id = envelope.get("job_id")
-        priority = float((envelope.get("job") or {}).get("priority", 5))
-        if not job_id:
+        if not envelope.get("job_id") and not envelope.get("run_id"):
             continue
-        r.zadd(f"job_queue:{domain}:pending", {job_id: priority})
-        r.hset(
-            f"job_enqueue_meta:{domain}:{job_id}",
-            mapping=requeue_meta(envelope, "worker_detached"),
-        )
-        r.expire(f"job_enqueue_meta:{domain}:{job_id}", 24 * 3600)
-        requeued += 1
+        if run_queue.requeue_envelope(r, get_db(), domain, envelope, "worker_detached"):
+            requeued += 1
     r.delete(queue_key)
     return requeued
 

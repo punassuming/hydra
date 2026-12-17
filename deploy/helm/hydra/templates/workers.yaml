@@ -6,6 +6,9 @@
 {{- $passwordKey := $isDefaultDomain | ternary "SEED_DOMAIN_REDIS_PASSWORD" "REDIS_PASSWORD" }}
 {{- /* Pod stop timeout; the Go worker drains in-flight jobs for 10s less than this, so it can finish publishing run_end before SIGKILL. */}}
 {{- $grace := int ($pool.terminationGracePeriodSeconds | default 60) }}
+{{- $autoscaling := $pool.autoscaling | default dict }}
+{{- $scaleType := $autoscaling.type | default "hpa" }}
+{{- $workerName := include "hydra.worker.fullname" (dict "root" $root "pool" $pool) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,7 +16,11 @@ metadata:
   labels:
     {{- include "hydra.componentLabels" (dict "root" $root "component" (printf "worker-%s" $pool.name)) | nindent 4 }}
 spec:
+  {{- if not $autoscaling.enabled }}
   replicas: {{ $pool.replicas }}
+  {{- else }}
+  # Left to the autoscaler ({{ $scaleType }}), so `helm upgrade` doesn't reset the pod count.
+  {{- end }}
   selector:
     matchLabels:
       {{- include "hydra.componentSelectorLabels" (dict "root" $root "component" (printf "worker-%s" $pool.name)) | nindent 6 }}
@@ -75,13 +82,16 @@ spec:
               value: {{ $pool.workerState | quote }}
             - name: DEPLOYMENT_TYPE
               value: kubernetes
-            {{- if eq $pool.flavor "go" }}
+            # Both flavors drain on SIGTERM: in-flight jobs get this long to
+            # finish before they are cancelled (and then follow max_retries).
             - name: WORKER_SHUTDOWN_GRACE_SECONDS
               value: {{ max 0 (sub $grace 10) | quote }}
-            {{- end }}
             {{- if eq $pool.flavor "python" }}
             - name: WORKER_REQUIRE_REDIS_ACL
               value: {{ $pool.requireRedisAcl | quote }}
+            {{- end }}
+            {{- with $pool.extraEnv }}
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           resources:
             {{- toYaml $pool.resources | nindent 12 }}
@@ -101,7 +111,10 @@ spec:
             initialDelaySeconds: 15
             periodSeconds: 15
             failureThreshold: 3
-{{- if $pool.autoscaling.enabled }}
+{{- if and $autoscaling.enabled (eq $scaleType "hpa") }}
+{{- if lt (int $autoscaling.minReplicas) 1 }}
+{{- fail (printf "workers[%s].autoscaling.minReplicas 0 needs autoscaling.type keda" $pool.name) }}
+{{- end }}
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -123,6 +136,61 @@ spec:
         target:
           type: Utilization
           averageUtilization: {{ $pool.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if and $autoscaling.enabled (eq $scaleType "keda") }}
+{{- if not (or $root.Values.metrics.enabled $root.Values.metrics.public) }}
+{{- fail (printf "workers[%s].autoscaling.type keda needs metrics.enabled (or metrics.public): KEDA reads the queue from GET /metrics/queue" $pool.name) }}
+{{- end }}
+{{- $keda := $autoscaling.keda | default dict }}
+{{- $target := $keda.targetRunsPerPod | default $pool.maxConcurrency | default 1 }}
+---
+{{- /*
+KEDA scales the pool on its domain's demand: runs pending, handed to a worker, or running. With targetRunsPerPod
+equal to maxConcurrency that is one pod per full set of slots. minReplicas 0 lets the pool sleep when idle; the
+first queued run wakes it. Scaling down sends SIGTERM, and a worker drains its running jobs for the grace period.
+*/}}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $workerName }}
+  labels:
+    {{- include "hydra.componentLabels" (dict "root" $root "component" (printf "worker-%s" $pool.name)) | nindent 4 }}
+spec:
+  scaleTargetRef:
+    name: {{ $workerName }}
+  minReplicaCount: {{ $autoscaling.minReplicas }}
+  maxReplicaCount: {{ $autoscaling.maxReplicas }}
+  pollingInterval: {{ $keda.pollingInterval | default 15 }}
+  cooldownPeriod: {{ $keda.cooldownPeriod | default 300 }}
+  triggers:
+    - type: metrics-api
+      metadata:
+        url: {{ printf "http://%s:%v/metrics/queue?domain=%s" (include "hydra.scheduler.fullname" $root) $root.Values.scheduler.service.port $pool.domain | quote }}
+        format: json
+        valueLocation: demand
+        targetValue: {{ $target | quote }}
+        activationTargetValue: "0"
+        {{- if $root.Values.metrics.enabled }}
+        authMode: bearer
+        {{- end }}
+      {{- if $root.Values.metrics.enabled }}
+      authenticationRef:
+        name: {{ $workerName }}
+      {{- end }}
+{{- if $root.Values.metrics.enabled }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ $workerName }}
+  labels:
+    {{- include "hydra.componentLabels" (dict "root" $root "component" (printf "worker-%s" $pool.name)) | nindent 4 }}
+spec:
+  secretTargetRef:
+    - parameter: token
+      name: {{ include "hydra.secretName" $root }}
+      key: HYDRA_METRICS_TOKEN
+{{- end }}
 {{- end }}
 ---
 {{- end }}

@@ -1,0 +1,36 @@
+# A pipeline that fans out to two shards, waits for both, then always sends a report.
+# Apply the jobs in examples/pipeline-nightly-jobs.yaml first, then:
+#
+#   hydra-ctl validate -f examples/pipeline-nightly.yaml
+#   hydra-ctl apply -f examples/pipeline-nightly.yaml
+#   hydra-ctl pipeline run demo-nightly-orders --wait
+#
+# See docs/pipelines.md.
+pipeline: demo-nightly-orders
+description: Extract orders, clean two shards in parallel, load when both are done, always report.
+schedule:
+  mode: cron
+  cron: "0 2 * * *"
+  timezone: UTC
+  enabled: false        # set true to run it every night at 02:00
+max_active_runs: 1
+params:
+  REGION: eu
+tasks:
+  - name: extract
+    job: demo-extract-orders
+  - name: clean-eu
+    job: demo-clean-orders
+    depends_on: [extract]
+    params: {SHARD: eu}
+  - name: clean-us
+    job: demo-clean-orders
+    depends_on: [extract]
+    params: {SHARD: us}
+  - name: load
+    job: demo-load-warehouse
+    depends_on: [clean-eu, clean-us]
+  - name: report
+    job: demo-send-report
+    depends_on: [load]
+    trigger_rule: all_done

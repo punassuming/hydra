@@ -121,17 +121,44 @@ Service (and Deployment) name for the UI.
 {{- end -}}
 
 {{/*
-In-cluster Redis connection URL.
+Redis connection URL: the in-cluster StatefulSet, or externalRedis.url when
+redis.enabled is false. Never carries a password (that is REDIS_PASSWORD).
 */}}
 {{- define "hydra.redis.url" -}}
+{{- if .Values.redis.enabled -}}
 redis://{{ include "hydra.redis.fullname" . }}:6379/0
+{{- else -}}
+{{- required "externalRedis.url is required when redis.enabled is false" .Values.externalRedis.url -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
-In-cluster MongoDB connection URL.
+MongoDB connection URL without credentials (in-cluster StatefulSet).
 */}}
 {{- define "hydra.mongodb.url" -}}
 mongodb://{{ include "hydra.mongodb.fullname" . }}:27017
+{{- end -}}
+
+{{/*
+env entries the scheduler and orchestrator need for external datastores whose
+credentials live in a Secret the user manages. They override the same names
+from the chart Secret's envFrom. Renders nothing for the in-cluster defaults.
+*/}}
+{{- define "hydra.datastoreEnv" -}}
+{{- if and (not .Values.redis.enabled) .Values.externalRedis.existingSecret }}
+- name: REDIS_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.externalRedis.existingSecret }}
+      key: {{ .Values.externalRedis.existingSecretPasswordKey }}
+{{- end }}
+{{- if and (not .Values.mongodb.enabled) .Values.externalMongodb.existingSecret }}
+- name: MONGO_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.externalMongodb.existingSecret }}
+      key: {{ .Values.externalMongodb.existingSecretUrlKey }}
+{{- end }}
 {{- end -}}
 
 {{/*
@@ -139,4 +166,73 @@ Deployment/Service name for a worker pool: pass (dict "root" $ "pool" $poolEntry
 */}}
 {{- define "hydra.worker.fullname" -}}
 {{ include "hydra.fullname" .root }}-worker-{{ .pool.name }}
+{{- end -}}
+
+{{/*
+oauth2-proxy Deployment/Service name (authProxy.enabled).
+*/}}
+{{- define "hydra.authProxy.fullname" -}}
+{{ include "hydra.fullname" . }}-auth-proxy
+{{- end -}}
+
+{{/*
+Header the login proxy sends with the signed-in user's email; the scheduler logs it as the user on changes.
+*/}}
+{{- define "hydra.authProxy.userHeader" -}}
+X-Forwarded-Email
+{{- end -}}
+
+{{/*
+Where the browser reaches the API: ui.apiBaseUrl, or "/api" on the UI host when the login proxy is on.
+*/}}
+{{- define "hydra.ui.apiBaseUrl" -}}
+{{- if .Values.ui.apiBaseUrl -}}
+{{- .Values.ui.apiBaseUrl -}}
+{{- else if .Values.authProxy.enabled -}}
+/api
+{{- end -}}
+{{- end -}}
+
+{{/*
+oauth2-proxy alpha config (authProxy.enabled); see templates/auth-proxy.yaml.
+*/}}
+{{- define "hydra.authProxy.alphaConfig" -}}
+server:
+  BindAddress: 0.0.0.0:4180
+upstreamConfig:
+  upstreams:
+    # /api/<path> -> the scheduler's /<path>
+    - id: api
+      path: ^/api/(.*)$
+      rewriteTarget: /$1
+      uri: http://{{ include "hydra.scheduler.fullname" . }}:{{ .Values.scheduler.service.port }}
+      flushInterval: 1s
+    - id: ui
+      path: /
+      uri: http://{{ include "hydra.ui.fullname" . }}:{{ .Values.ui.service.port }}
+injectRequestHeaders:
+  # Always the signed-in user: a value the browser sends is dropped (preserveRequestValue defaults to false).
+  - name: {{ include "hydra.authProxy.userHeader" . }}
+    values:
+      - claim: email
+  - name: X-Forwarded-User
+    values:
+      - claim: user
+providers:
+  - id: oidc
+    provider: oidc
+    clientID: {{ .Values.authProxy.clientId | quote }}
+    clientSecretFile: /etc/oauth2-proxy/client-secret
+    scope: {{ .Values.authProxy.scopes | quote }}
+    {{- with .Values.authProxy.allowedGroups }}
+    allowedGroups:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    oidcConfig:
+      issuerURL: {{ .Values.authProxy.issuerUrl | quote }}
+      emailClaim: email
+      userIDClaim: email
+      groupsClaim: groups
+      audienceClaims: ["aud"]
+      insecureSkipNonce: true
 {{- end -}}

@@ -14,6 +14,8 @@ from .api.history import router as history_router
 from .api.investigations import router as investigations_router
 from .api.jobs import router as jobs_router
 from .api.logs import router as logs_router
+from .api.metrics import router as metrics_router
+from .api.pipelines import router as pipelines_router
 from .api.workers import router as workers_router
 from .orchestrator import OrchestratorManager, create_standard_orchestrator
 from .startup import ensure_admin_token, ensure_domains_seeded, ensure_indexes, warn_credential_encryption_key
@@ -84,6 +86,8 @@ app.add_middleware(
     expose_headers=["*"],
 )
 app.include_router(jobs_router)
+app.include_router(pipelines_router)
+app.include_router(metrics_router)
 app.include_router(workers_router)
 app.include_router(health_router)
 app.include_router(events_router)

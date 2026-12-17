@@ -36,6 +36,8 @@ def test_purge_old_runs_deletes_by_start_ts_cutoff():
     (query,), _kwargs = db.job_runs.delete_many.call_args
     assert set(query.keys()) == {"start_ts"}
     assert set(query["start_ts"].keys()) == {"$lt"}
+    # Full output stored outside the run documents goes with them.
+    db.run_logs.delete_many.assert_called_once_with({"created_at": {"$lt": query["start_ts"]["$lt"]}})
 
 
 def test_loop_purges_once_per_wait_interval_then_stops():

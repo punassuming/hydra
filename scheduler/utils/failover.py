@@ -1,14 +1,13 @@
 import json
 import os
 import time
-from datetime import datetime, timezone
 from typing import List, Tuple
 
 from ..event_bus import event_bus
 from ..mongo_client import get_db
 from ..redis_client import get_redis
+from . import run_queue
 from .logging import setup_logging
-from .requeue import requeue_meta
 from .worker_ops import append_worker_op
 
 log = setup_logging("scheduler.failover")
@@ -32,16 +31,100 @@ def find_offline_workers(ttl_seconds: int) -> List[Tuple[str, float]]:
 DEFAULT_JOB_PRIORITY = 5
 
 
-def _job_priority(db, job_id: str) -> float:
-    """The job's configured priority, so a failed-over job keeps its place in
-    the pending queue instead of being reset to the default. Falls back to the
-    default if the definition is gone or Mongo is unreachable -- failover must
-    still requeue the job."""
+WORKER_OFFLINE_REASON = "worker offline (heartbeat expired)"
+
+
+def _as_float(value, default=None):
     try:
-        doc = db.job_definitions.find_one({"_id": job_id}, {"priority": 1}) or {}
-        return float(doc.get("priority", DEFAULT_JOB_PRIORITY))
-    except Exception:
-        return float(DEFAULT_JOB_PRIORITY)
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+# Workers keep at most this many recent output chunks in a run's history list
+# (worker/worker.py and go-worker trim it with LTRIM -400 -1).
+LOG_HISTORY_CHUNKS = 400
+
+
+def recover_streamed_output(r, domain: str, run_id: str) -> dict:
+    """Rebuild what a lost worker had streamed for ``run_id`` from its log history.
+
+    Returns ``{"stdout": ..., "stderr": ...}``. The history only holds the most
+    recent chunks, so when it is full a note says that earlier output was lost.
+    """
+    output = {"stdout": "", "stderr": ""}
+    if not run_id:
+        return output
+    try:
+        raw = r.lrange(f"log_stream:{domain}:{run_id}:history", 0, -1) or []
+    except Exception as exc:
+        log.warning("Could not read the log history of run %s: %s", run_id, exc)
+        return output
+    parts: dict = {"stdout": [], "stderr": []}
+    for item in raw:
+        try:
+            chunk = json.loads(item)
+        except (TypeError, ValueError):
+            continue
+        stream = chunk.get("stream") if isinstance(chunk, dict) else None
+        if stream in parts:
+            parts[stream].append(str(chunk.get("text") or ""))
+    output = {stream: "".join(texts) for stream, texts in parts.items()}
+    if len(raw) >= LOG_HISTORY_CHUNKS:
+        note = (
+            f"[hydra] the worker was lost before this run finished; only its last {len(raw)} "
+            "output chunks were kept, so earlier output is missing.\n"
+        )
+        output["stderr"] = note + output["stderr"]
+    return output
+
+
+def worker_offline_run_end(domain: str, worker_id: str, job_id: str, running_info: dict, output: dict | None = None) -> dict:
+    """A failed ``run_end`` event for a run whose worker died before reporting.
+
+    Pushed onto ``run_events:<domain>`` so the normal run-event path records
+    the failure and applies the job's retry policy. ``output`` is whatever the
+    worker had streamed before it died (see ``recover_streamed_output``).
+    """
+    try:
+        retry_attempt = int(running_info.get("retry_attempt") or 0)
+    except (TypeError, ValueError):
+        retry_attempt = 0
+    output = output or {}
+    return {
+        "type": "run_end",
+        "run_id": running_info.get("run_id"),
+        "job_id": job_id,
+        "user": running_info.get("user", ""),
+        "domain": domain,
+        "worker_id": worker_id,
+        "status": "failed",
+        "returncode": None,
+        "stdout": output.get("stdout", ""),
+        "stderr": output.get("stderr", ""),
+        "completion_reason": WORKER_OFFLINE_REASON,
+        "end_ts": time.time(),
+        "start_ts": _as_float(running_info.get("started_ts")),
+        "retry_attempt": retry_attempt,
+        "failover": True,
+    }
+
+
+def _requeue_unstarted(r, db, domain: str, worker_id: str, job_id: str) -> None:
+    """Return the dispatched runs of ``job_id`` on a lost worker to pending (or queue a new run, for a worker
+    that took its envelope from an older scheduler and so has no run record)."""
+    returned = 0
+    for doc in db.job_runs.find(
+        {"job_id": job_id, "worker_id": worker_id, "status": run_queue.DISPATCHED},
+        {"_id": 1},
+    ):
+        if run_queue.return_to_pending(r, db, doc["_id"], "failover_requeue"):
+            returned += 1
+    if returned:
+        return
+    job = db.job_definitions.find_one({"_id": job_id})
+    if job:
+        run_queue.enqueue_run(r, db, job, reason="failover_requeue", domain=domain)
 
 
 def requeue_jobs_for_worker(domain_and_worker: str):
@@ -50,14 +133,19 @@ def requeue_jobs_for_worker(domain_and_worker: str):
     Two categories of jobs need recovery:
 
     1. **Running jobs** – recorded in ``worker_running_set:<domain>:<worker_id>``.
-       These had their ``run_start`` event emitted; we mark them failed in MongoDB
-       and return them to the pending queue so they can be retried.
+       A job that had started (its ``job_running`` marker carries a ``run_id``)
+       is finished with a synthetic failed ``run_end`` event, so the run-event
+       loop records it and applies the job's own retry policy (``max_retries``)
+       exactly as for any other failure: it runs again only if retries remain,
+       and a final failure fires the job's alerts. A job with no ``run_id`` never
+       started and goes straight back to the pending queue.
 
     2. **Dispatched-but-not-started jobs** – sitting in the per-worker queue
        ``job_queue:<domain>:<worker_id>`` after the scheduler pushed them but before
        the worker's BLPOP consumed them.  Without this drain, those envelopes are
-       silently lost when the worker dies.  We move them back to the domain pending
-       queue preserving their original priority and enqueue metadata.
+       silently lost when the worker dies.  Their runs go back to pending with their
+       params; so does any other run still dispatched to the worker (one it took
+       while at capacity and held in memory).
     """
     r = get_redis()
     db = get_db()
@@ -65,36 +153,29 @@ def requeue_jobs_for_worker(domain_and_worker: str):
     set_key = f"worker_running_set:{domain}:{worker_id}"
     job_ids = r.smembers(set_key) or []
     if job_ids:
-        log.warning("Requeuing %d running job(s) from offline worker %s", len(job_ids), worker_id)
+        log.warning("Recovering %d running job(s) from offline worker %s", len(job_ids), worker_id)
         append_worker_op(
             domain=domain,
             worker_id=worker_id,
             op_type="failover",
-            message=f"Worker heartbeat expired; requeuing {len(job_ids)} running job(s)",
+            message=f"Worker heartbeat expired; recovering {len(job_ids)} running job(s)",
             details={"requeued_jobs": list(job_ids)},
         )
     for job_id in job_ids:
-        # Clean running markers and requeue
         running_info = r.hgetall(f"job_running:{domain}:{job_id}") or {}
         run_id = running_info.get("run_id")
-        if run_id:
-            db.job_runs.update_one(
-                {"_id": run_id, "status": "running"},
-                {
-                    "$set": {
-                        "status": "failed",
-                        "completion_reason": "worker offline; job requeued",
-                        "end_ts": datetime.now(timezone.utc),
-                    }
-                },
-            )
         r.delete(f"job_running:{domain}:{job_id}")
-        r.zadd(f"job_queue:{domain}:pending", {job_id: _job_priority(db, job_id)})
-        r.hset(
-            f"job_enqueue_meta:{domain}:{job_id}",
-            mapping={"enqueued_ts": time.time(), "reason": "failover_requeue"},
-        )
-        r.expire(f"job_enqueue_meta:{domain}:{job_id}", 24 * 3600)
+        if run_id:
+            # The job had started: fail the run and let its retry policy decide.
+            output = recover_streamed_output(r, domain, run_id)
+            event = worker_offline_run_end(domain, worker_id, job_id, running_info, output)
+            r.rpush(f"run_events:{domain}", json.dumps(event))
+            r.expire(f"run_events:{domain}", 24 * 3600)
+            r.srem(set_key, job_id)
+            event_bus.publish("job_run_lost", {"job_id": job_id, "run_id": run_id, "worker_id": worker_id, "domain": domain})
+            continue
+        # Never started: its run goes back to the pending queue.
+        _requeue_unstarted(r, db, domain, worker_id, job_id)
         r.srem(set_key, job_id)
         event_bus.publish("job_requeued", {"job_id": job_id, "worker_id": worker_id, "domain": domain})
 
@@ -113,20 +194,19 @@ def requeue_jobs_for_worker(domain_and_worker: str):
             r.expire(dead_letter_key, 7 * 24 * 3600)
             continue
         job_id = envelope.get("job_id")
-        if not job_id:
+        if not job_id and not envelope.get("run_id"):
             log.error("Envelope without job_id moved to %s during failover: %r", dead_letter_key, raw)
             r.rpush(dead_letter_key, raw)
             r.expire(dead_letter_key, 7 * 24 * 3600)
             continue
-        priority = float((envelope.get("job") or {}).get("priority", 5))
-        r.zadd(f"job_queue:{domain}:pending", {job_id: priority})
-        r.hset(
-            f"job_enqueue_meta:{domain}:{job_id}",
-            mapping=requeue_meta(envelope, "failover_requeue"),
-        )
-        r.expire(f"job_enqueue_meta:{domain}:{job_id}", 24 * 3600)
+        run_queue.requeue_envelope(r, db, domain, envelope, "failover_requeue")
         drained_count += 1
         event_bus.publish("job_requeued", {"job_id": job_id, "worker_id": worker_id, "domain": domain})
+    # A worker can take an envelope while at capacity and hold it in memory until a slot frees; those runs are
+    # in neither place above. Anything still dispatched to the lost worker goes back to pending.
+    for doc in db.job_runs.find({"worker_id": worker_id, "domain": domain, "status": run_queue.DISPATCHED}, {"_id": 1}):
+        if run_queue.return_to_pending(r, db, doc["_id"], "failover_requeue"):
+            drained_count += 1
     if drained_count:
         log.warning(
             "Drained %d dispatched-but-not-started envelope(s) from offline worker %s queue",

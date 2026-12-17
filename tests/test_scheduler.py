@@ -244,25 +244,29 @@ def test_job_definition_triggers_on_artifacts_field():
 
 
 def test_handle_artifact_emitted_upserts_and_triggers(monkeypatch):
-    """_handle_artifact_emitted upserts the artifact doc and enqueues triggered jobs."""
-    import time
-    from unittest.mock import MagicMock, patch
+    """_handle_artifact_emitted upserts the artifact doc and queues a run of each triggered job."""
+    import json
+    from unittest.mock import patch
+
+    from runqueue_fakes import FakeMongo, FakeRedis
 
     from scheduler.run_events import _handle_artifact_emitted
 
-    mock_db = MagicMock()
-    mock_r = MagicMock()
+    db = FakeMongo(
+        jobs=[
+            {
+                "_id": "job-downstream",
+                "domain": "prod",
+                "priority": 7,
+                "schedule": {"enabled": True},
+                "triggers_on_artifacts": ["daily_export"],
+            }
+        ]
+    )
+    r = FakeRedis()
 
-    # A downstream job that listens to "daily_export"
-    triggered_job = {
-        "_id": "job-downstream",
-        "priority": 7,
-        "schedule": {"enabled": True},
-    }
-    mock_db.job_definitions.find.return_value = [triggered_job]
-
-    with patch("scheduler.run_events.get_db", return_value=mock_db), \
-         patch("scheduler.run_events.get_redis", return_value=mock_r):
+    with patch("scheduler.run_events.get_db", return_value=db), \
+         patch("scheduler.run_events.get_redis", return_value=r):
         _handle_artifact_emitted({
             "type": "artifact_emitted",
             "domain": "prod",
@@ -273,27 +277,42 @@ def test_handle_artifact_emitted_upserts_and_triggers(monkeypatch):
         })
 
     # Artifact was upserted
-    mock_db.artifacts.update_one.assert_called_once()
-    call_args = mock_db.artifacts.update_one.call_args
-    assert call_args[0][0] == {"domain": "prod", "name": "daily_export"}
-    upsert_doc = call_args[0][1]["$set"]
-    assert upsert_doc["metadata"] == {"rows": 500}
-    assert upsert_doc["last_run_id"] == "run-abc"
-    assert upsert_doc["last_job_id"] == "job-upstream"
+    artifact = db.artifacts.find_one({"domain": "prod", "name": "daily_export"})
+    assert artifact["metadata"] == {"rows": 500}
+    assert artifact["last_run_id"] == "run-abc"
+    assert artifact["last_job_id"] == "job-upstream"
 
-    # Downstream job was enqueued in the pending queue
-    mock_r.zadd.assert_called_once_with("job_queue:prod:pending", {"job-downstream": 7.0})
+    # The downstream job got a pending run, queued by its run id at the job's priority
+    [run] = db.job_runs.find({"job_id": "job-downstream"})
+    assert r.zscore("job_queue:prod:pending", run["_id"]) == 7.0
+    assert run["enqueue_reason"] == "artifact_trigger:daily_export"
+    assert run["upstream_run_id"] == "run-abc"
+    # Metadata travels as a param for env injection
+    assert json.loads(run["params"]["HYDRA_UPSTREAM_ARTIFACT_METADATA"]) == {"rows": 500}
 
-    # Metadata was stored as params for env injection
-    hset_call = mock_r.hset.call_args
-    mapping = hset_call[1]["mapping"]
-    assert mapping["reason"] == "artifact_trigger:daily_export"
-    assert "params" in mapping
-    import json
-    params = json.loads(mapping["params"])
-    assert "HYDRA_UPSTREAM_ARTIFACT_METADATA" in params
-    inner = json.loads(params["HYDRA_UPSTREAM_ARTIFACT_METADATA"])
-    assert inner == {"rows": 500}
+
+def _backfill(job_doc, start, end):
+    from unittest.mock import MagicMock, patch
+
+    from fastapi import Request
+    from runqueue_fakes import FakeMongo, FakeRedis
+
+    from scheduler.api.jobs import BackfillRequest, backfill_job
+
+    db = FakeMongo(jobs=[job_doc])
+    r = FakeRedis()
+    mock_request = MagicMock(spec=Request)
+    mock_request.state.domain = "prod"
+    mock_request.state.is_admin = False
+    with patch("scheduler.api.jobs.get_db", return_value=db), \
+         patch("scheduler.api.jobs.get_redis", return_value=r), \
+         patch("scheduler.api.jobs.event_bus"):
+        result = backfill_job(job_doc["_id"], BackfillRequest(start_date=start, end_date=end), mock_request)
+    runs = sorted(
+        db.job_runs.find({"job_id": job_doc["_id"]}),
+        key=lambda d: (d.get("tick_ts") or 0, d.get("execution_date") or ""),
+    )
+    return result, runs, r
 
 
 def test_handle_artifact_emitted_no_triggered_jobs(monkeypatch):
@@ -458,75 +477,19 @@ def test_jobrun_sla_miss_alerted_default():
 
 
 def test_backfill_queues_one_item_per_day():
-    """backfill_job pushes exactly one item per day between start and end."""
-    from unittest.mock import MagicMock, patch
-
-    from fastapi import Request
-
-    from scheduler.api.jobs import BackfillRequest, backfill_job
-
-    mock_db = MagicMock()
-    mock_r = MagicMock()
-    mock_event_bus = MagicMock()
-
-    mock_db.job_definitions.find_one.return_value = {
-        "_id": "job-1",
-        "domain": "prod",
-        "priority": 5,
-    }
-
-    mock_request = MagicMock(spec=Request)
-    mock_request.state.domain = "prod"
-    mock_request.state.is_admin = False
-
-    with patch("scheduler.api.jobs.get_db", return_value=mock_db), \
-         patch("scheduler.api.jobs.get_redis", return_value=mock_r), \
-         patch("scheduler.api.jobs.event_bus", mock_event_bus):
-        result = backfill_job(
-            "job-1",
-            BackfillRequest(start_date="2024-01-01", end_date="2024-01-05"),
-            mock_request,
-        )
+    """A job with no cron or interval schedule gets exactly one run per day between start and end."""
+    result, runs, r = _backfill({"_id": "job-1", "domain": "prod", "priority": 5}, "2024-01-01", "2024-01-05")
 
     assert result["queued_count"] == 5
     assert result["start_date"] == "2024-01-01"
     assert result["end_date"] == "2024-01-05"
-    assert mock_r.rpush.call_count == 5
+    assert len(runs) == 5 and r.zcard("job_queue:prod:pending") == 5
 
 
 def test_backfill_single_day():
     """A single-day backfill queues exactly one run."""
-    from unittest.mock import MagicMock, patch
-
-    from fastapi import Request
-
-    from scheduler.api.jobs import BackfillRequest, backfill_job
-
-    mock_db = MagicMock()
-    mock_r = MagicMock()
-    mock_event_bus = MagicMock()
-
-    mock_db.job_definitions.find_one.return_value = {
-        "_id": "job-2",
-        "domain": "prod",
-        "priority": 3,
-    }
-
-    mock_request = MagicMock(spec=Request)
-    mock_request.state.domain = "prod"
-    mock_request.state.is_admin = False
-
-    with patch("scheduler.api.jobs.get_db", return_value=mock_db), \
-         patch("scheduler.api.jobs.get_redis", return_value=mock_r), \
-         patch("scheduler.api.jobs.event_bus", mock_event_bus):
-        result = backfill_job(
-            "job-2",
-            BackfillRequest(start_date="2024-03-15", end_date="2024-03-15"),
-            mock_request,
-        )
-
-    assert result["queued_count"] == 1
-    mock_r.rpush.assert_called_once()
+    result, runs, _r = _backfill({"_id": "job-2", "domain": "prod", "priority": 3}, "2024-03-15", "2024-03-15")
+    assert result["queued_count"] == 1 and len(runs) == 1
 
 
 def test_backfill_rejects_end_before_start():
@@ -620,42 +583,13 @@ def test_backfill_rejects_missing_job():
 
 
 def test_backfill_items_contain_execution_date():
-    """Each backfill item pushed to Redis contains the correct execution_date."""
-    import json
-    from unittest.mock import MagicMock, call, patch
+    """Each backfill run carries its date and the backfill flag."""
+    from scheduler.utils.run_queue import run_params
 
-    from fastapi import Request
-
-    from scheduler.api.jobs import BackfillRequest, backfill_job
-
-    mock_db = MagicMock()
-    mock_r = MagicMock()
-    mock_event_bus = MagicMock()
-
-    mock_db.job_definitions.find_one.return_value = {
-        "_id": "job-5",
-        "domain": "prod",
-        "priority": 7,
-    }
-
-    mock_request = MagicMock(spec=Request)
-    mock_request.state.domain = "prod"
-    mock_request.state.is_admin = False
-
-    with patch("scheduler.api.jobs.get_db", return_value=mock_db), \
-         patch("scheduler.api.jobs.get_redis", return_value=mock_r), \
-         patch("scheduler.api.jobs.event_bus", mock_event_bus):
-        backfill_job(
-            "job-5",
-            BackfillRequest(start_date="2024-02-01", end_date="2024-02-03"),
-            mock_request,
-        )
-
-    pushed_items = [json.loads(c.args[1]) for c in mock_r.rpush.call_args_list]
-    dates = [item["execution_date"] for item in pushed_items]
-    assert dates == ["2024-02-01", "2024-02-02", "2024-02-03"]
-    assert all(item["job_id"] == "job-5" for item in pushed_items)
-    assert all(item["domain"] == "prod" for item in pushed_items)
+    _result, runs, _r = _backfill({"_id": "job-5", "domain": "prod", "priority": 7}, "2024-02-01", "2024-02-03")
+    assert [d["execution_date"] for d in runs] == ["2024-02-01", "2024-02-02", "2024-02-03"]
+    assert all(d["enqueue_reason"] == "backfill" for d in runs)
+    assert run_params(None, runs[0]) == {"HYDRA_EXECUTION_DATE": "2024-02-01", "HYDRA_IS_BACKFILL": "true"}
 
 
 # ---------------------------------------------------------------------------
@@ -778,87 +712,40 @@ def test_failover_drains_worker_queue():
     """requeue_jobs_for_worker recovers both running jobs AND dispatched-but-not-started
     envelopes from the per-worker dispatch queue."""
     import json
-    import time
-    from unittest.mock import MagicMock, call, patch
 
-    from scheduler.utils.failover import requeue_jobs_for_worker
-
-    mock_r = MagicMock()
-    mock_db = MagicMock()
-
-    # Running jobs in worker_running_set
-    running_job_id = "job-running-1"
-    mock_r.smembers.return_value = {running_job_id}
-    mock_r.hgetall.side_effect = lambda key: (
-        {"run_id": "run-abc"} if "job_running:" in key else {"current_running": "1"}
+    runs = [
+        {
+            "_id": "run-q",
+            "job_id": "job-queued-1",
+            "domain": "prod",
+            "status": "dispatched",
+            "worker_id": "worker-a",
+            "priority": 7,
+        }
+    ]
+    r, db = _failover_env(
+        running={"job-running-1": {"run_id": "run-abc"}},
+        queued=[{"run_id": "run-q", "job_id": "job-queued-1", "job": {"priority": 7}}],
+        runs=runs,
     )
 
-    # Dispatched-but-not-started envelope in per-worker queue
-    queued_job_id = "job-queued-1"
-    queued_envelope = json.dumps({
-        "job_id": queued_job_id,
-        "enqueued_ts": time.time(),
-        "retry_attempt": 0,
-        "job": {"priority": 7},
-    })
-    mock_r.lrange.return_value = [queued_envelope]
-
-    with patch("scheduler.utils.failover.get_redis", return_value=mock_r), \
-         patch("scheduler.utils.failover.get_db", return_value=mock_db), \
-         patch("scheduler.utils.failover.append_worker_op"), \
-         patch("scheduler.utils.failover.event_bus"):
-        requeue_jobs_for_worker("prod:worker-a")
-
-    # Running job should be requeued with score 5
-    zadd_calls = mock_r.zadd.call_args_list
-    requeued_ids = {}
-    for c in zadd_calls:
-        requeued_ids.update(c.args[1] if c.args else c.kwargs.get("mapping", {}))
-    assert running_job_id in requeued_ids
-    assert queued_job_id in requeued_ids
-
-    # Per-worker queue should be deleted after drain
-    mock_r.delete.assert_any_call("job_queue:prod:worker-a")
+    # The started run is failed through a run_end event (its retry policy
+    # decides whether it runs again); the unstarted run goes back to pending.
+    run_end_events = [json.loads(x) for x in r.lrange("run_events:prod", 0, -1)]
+    assert [e["run_id"] for e in run_end_events] == ["run-abc"]
+    assert db.job_runs.find_one({"_id": "run-q"})["status"] == "pending"
+    assert r.zscore("job_queue:prod:pending", "run-q") == 7.0
+    assert r.llen("job_queue:prod:worker-a") == 0
 
 
 def test_failover_drains_queue_empty_running_set():
     """requeue_jobs_for_worker still drains the per-worker queue even when
     worker_running_set is empty (no already-started jobs)."""
-    import json
-    import time
-    from unittest.mock import MagicMock, patch
-
-    from scheduler.utils.failover import requeue_jobs_for_worker
-
-    mock_r = MagicMock()
-    mock_db = MagicMock()
-
-    # No running jobs
-    mock_r.smembers.return_value = set()
-
-    # One envelope dispatched but not yet consumed
-    queued_job_id = "job-q-only"
-    queued_envelope = json.dumps({
-        "job_id": queued_job_id,
-        "enqueued_ts": time.time(),
-        "retry_attempt": 1,
-        "job": {"priority": 3},
-    })
-    mock_r.lrange.return_value = [queued_envelope]
-    mock_r.hgetall.return_value = {"current_running": "0"}
-
-    with patch("scheduler.utils.failover.get_redis", return_value=mock_r), \
-         patch("scheduler.utils.failover.get_db", return_value=mock_db), \
-         patch("scheduler.utils.failover.append_worker_op"), \
-         patch("scheduler.utils.failover.event_bus"):
-        requeue_jobs_for_worker("prod:worker-b")
-
-    zadd_calls = mock_r.zadd.call_args_list
-    requeued_ids = {}
-    for c in zadd_calls:
-        requeued_ids.update(c.args[1] if c.args else {})
-    assert queued_job_id in requeued_ids
-    mock_r.delete.assert_any_call("job_queue:prod:worker-b")
+    jobs = [{"_id": "job-q-only", "domain": "prod", "priority": 3}]
+    r, db = _failover_env(queued=[{"job_id": "job-q-only", "retry_attempt": 1, "job": {"priority": 3}}], jobs=jobs)
+    [run] = db.job_runs.find({"job_id": "job-q-only"})  # an envelope from an older scheduler becomes a run
+    assert run["retry_attempt"] == 1 and r.zscore("job_queue:prod:pending", run["_id"]) == 3.0
+    assert r.llen("job_queue:prod:worker-a") == 0
 
 
 def test_failover_preserves_malformed_envelopes_in_dead_letter_queue():
@@ -885,67 +772,42 @@ def test_failover_preserves_malformed_envelopes_in_dead_letter_queue():
 
 
 def test_no_worker_count_increments_on_miss():
-    """scheduling_loop increments no_worker_count each time no eligible worker is found."""
-    import json
+    """scheduling_loop increments the run's no_worker_count each time no eligible worker is found."""
     import threading
-    import time
-    from unittest.mock import MagicMock, patch
+    from unittest.mock import patch
+
+    from runqueue_fakes import FakeMongo, FakeRedis
 
     from scheduler.scheduler import scheduling_loop
+    from scheduler.utils import run_queue
 
-    mock_r = MagicMock()
-    mock_db = MagicMock()
-
-    job_id = "job-stalled"
-    job_doc = {"_id": job_id, "domain": "prod", "priority": 5, "bypass_concurrency": False}
-    mock_db.job_definitions.find_one.return_value = job_doc
-
-    # First pop: job_id with existing no_worker_count=2
-    mock_r.smembers.return_value = ["prod"]
-    mock_r.bzpopmax.side_effect = [
-        ("job_queue:prod:pending", job_id, 5.0),
-        None,  # stop after second iteration
-    ]
-    mock_r.hgetall.return_value = {
-        "enqueued_ts": str(time.time()),
-        "reason": "no_worker",
-        "no_worker_count": "2",
-    }
-    # No eligible workers
-    mock_r.scan_iter.return_value = []
+    job_doc = {"_id": "job-stalled", "domain": "prod", "priority": 5, "bypass_concurrency": False}
+    db = FakeMongo(jobs=[job_doc])
+    r = FakeRedis()
+    run_id = run_queue.enqueue_run(r, db, job_doc, reason="manual_run")
+    db.job_runs.update_one({"_id": run_id}, {"$set": {"no_worker_count": 2}})
 
     stop = threading.Event()
-
-    # Run two iterations then stop
-    call_count = [0]
+    real = r.bzpopmax
+    calls = [0]
 
     def controlled_bzpopmax(keys, timeout):
-        call_count[0] += 1
-        if call_count[0] == 1:
-            return ("job_queue:prod:pending", job_id, 5.0)
+        calls[0] += 1
+        if calls[0] == 1:
+            return real(keys, timeout)
         stop.set()
         return None
 
-    mock_r.bzpopmax.side_effect = controlled_bzpopmax
-
-    with patch("scheduler.scheduler.get_redis", return_value=mock_r), \
-         patch("scheduler.scheduler.get_db", return_value=mock_db), \
+    r.bzpopmax = controlled_bzpopmax
+    with patch("scheduler.scheduler.get_redis", return_value=r), \
+         patch("scheduler.scheduler.get_db", return_value=db), \
+         patch("scheduler.scheduler.time.sleep"), \
          patch("scheduler.scheduler.list_online_workers", return_value=[]), \
          patch("scheduler.scheduler.event_bus"):
         scheduling_loop(stop)
 
-    # Verify no_worker_count was incremented (from 2 to 3)
-    hset_calls = mock_r.hset.call_args_list
-    assert hset_calls, "expected at least one hset call for meta"
-    # Find the meta hset call
-    meta_hset = None
-    for c in hset_calls:
-        mapping = c.kwargs.get("mapping") or (c.args[1] if len(c.args) > 1 else {})
-        if "no_worker_count" in (mapping or {}):
-            meta_hset = mapping
-            break
-    assert meta_hset is not None, "no_worker_count should be persisted in meta"
-    assert int(meta_hset["no_worker_count"]) == 3
+    assert db.job_runs.find_one({"_id": run_id})["no_worker_count"] == 3
+    assert r.zscore("job_queue:prod:pending", run_id) is not None
 
 
 def test_no_worker_count_in_queue_overview():
@@ -985,7 +847,7 @@ def test_no_worker_count_in_queue_overview():
 
 
 def test_queue_overview_includes_pending_total():
-    """queue_overview includes pending_total per domain in the response."""
+    """queue_overview includes pending_total per domain in the response (due and delayed runs)."""
     from unittest.mock import MagicMock, patch
 
     from fastapi import Request
@@ -997,7 +859,7 @@ def test_queue_overview_includes_pending_total():
 
     mock_db.job_definitions.find.return_value = []
     mock_r.smembers.return_value = set()
-    mock_r.zcard.return_value = 42
+    mock_r.zcard.side_effect = lambda key: {"job_queue:prod:pending": 40, "run_delayed:prod": 2}.get(key, 0)
     mock_r.zrange.return_value = []
 
     mock_request = MagicMock(spec=Request)
@@ -1214,47 +1076,21 @@ def test_normalize_affinity_sql_sensor_end_to_end_with_passes_affinity():
 
 
 def test_failover_requeues_running_job_with_its_own_priority():
-    """A failed-over running job keeps its configured priority instead of being
-    reset to the default of 5."""
-    from unittest.mock import MagicMock, patch
-
-    from scheduler.utils.failover import requeue_jobs_for_worker
-
-    mock_r = MagicMock()
-    mock_r.smembers.return_value = {"job-hi"}
-    mock_r.hgetall.return_value = {"run_id": "run-1"}
-    mock_r.lrange.return_value = []
-    mock_db = MagicMock()
-    mock_db.job_definitions.find_one.return_value = {"priority": 9}
-
-    with patch("scheduler.utils.failover.get_redis", return_value=mock_r), \
-         patch("scheduler.utils.failover.get_db", return_value=mock_db), \
-         patch("scheduler.utils.failover.append_worker_op"), \
-         patch("scheduler.utils.failover.event_bus"):
-        requeue_jobs_for_worker("prod:worker-a")
-
-    mock_r.zadd.assert_any_call("job_queue:prod:pending", {"job-hi": 9.0})
+    """A failed-over job that never started goes back to pending at its configured priority."""
+    runs = [
+        {"_id": "run-hi", "job_id": "job-hi", "domain": "prod", "status": "dispatched", "worker_id": "worker-a", "priority": 9}
+    ]
+    r, db = _failover_env(running={"job-hi": {}}, runs=runs)  # dispatched and claimed, but never started
+    assert r.zscore("job_queue:prod:pending", "run-hi") == 9.0
+    assert db.job_runs.find_one({"_id": "run-hi"})["status"] == "pending"
 
 
 def test_failover_falls_back_to_default_priority_when_lookup_fails():
-    from unittest.mock import MagicMock, patch
-
-    from scheduler.utils.failover import requeue_jobs_for_worker
-
-    mock_r = MagicMock()
-    mock_r.smembers.return_value = {"job-x"}
-    mock_r.hgetall.return_value = {"run_id": "run-1"}
-    mock_r.lrange.return_value = []
-    mock_db = MagicMock()
-    mock_db.job_definitions.find_one.side_effect = RuntimeError("mongo down")
-
-    with patch("scheduler.utils.failover.get_redis", return_value=mock_r), \
-         patch("scheduler.utils.failover.get_db", return_value=mock_db), \
-         patch("scheduler.utils.failover.append_worker_op"), \
-         patch("scheduler.utils.failover.event_bus"):
-        requeue_jobs_for_worker("prod:worker-a")
-
-    mock_r.zadd.assert_any_call("job_queue:prod:pending", {"job-x": 5.0})
+    """An unstarted job with no run record (taken from an older scheduler) is queued as a new run."""
+    jobs = [{"_id": "job-x", "domain": "prod"}]  # no priority configured
+    r, db = _failover_env(running={"job-x": {}}, jobs=jobs)
+    [run] = db.job_runs.find({"job_id": "job-x"})
+    assert r.zscore("job_queue:prod:pending", run["_id"]) == 5.0 and run["enqueue_reason"] == "failover_requeue"
 
 
 def _failover_with_queued_envelope(envelope):
@@ -1275,23 +1111,185 @@ def _failover_with_queued_envelope(envelope):
 
 
 def test_failover_requeue_preserves_run_params():
-    """A dispatched-but-unstarted envelope that goes back to the pending queue
-    keeps its params, in the same JSON form the scheduling loop reads back."""
-    import json
-
+    """A dispatched-but-unstarted envelope that goes back to the pending queue keeps its params."""
     envelope = {"job_id": "job-p", "enqueued_ts": 1.0, "retry_attempt": 2,
                 "job": {"priority": 4}, "params": {"DATE": "2026-01-01", "HYDRA_IS_BACKFILL": "true"}}
-    mock_r = _failover_with_queued_envelope(envelope)
-
-    meta_calls = [c for c in mock_r.hset.call_args_list if c.args and c.args[0] == "job_enqueue_meta:prod:job-p"]
-    assert meta_calls, "enqueue meta was not written"
-    mapping = meta_calls[0].kwargs["mapping"]
-    assert json.loads(mapping["params"]) == envelope["params"]
-    assert mapping["reason"] == "failover_requeue"
-    assert mapping["retry_attempt"] == 2
+    _r, db = _failover_env(queued=[envelope], jobs=[{"_id": "job-p", "domain": "prod", "priority": 4}])
+    [run] = db.job_runs.find({"job_id": "job-p"})
+    assert run["params"] == envelope["params"]
+    assert run["enqueue_reason"] == "failover_requeue"
+    assert run["retry_attempt"] == 2
 
 
 def test_failover_requeue_without_params_writes_no_params_field():
-    mock_r = _failover_with_queued_envelope({"job_id": "job-q", "job": {"priority": 5}})
-    meta_calls = [c for c in mock_r.hset.call_args_list if c.args and c.args[0] == "job_enqueue_meta:prod:job-q"]
-    assert "params" not in meta_calls[0].kwargs["mapping"]
+    _r, db = _failover_env(queued=[{"job_id": "job-q", "job": {"priority": 5}}], jobs=[{"_id": "job-q", "domain": "prod"}])
+    [run] = db.job_runs.find({"job_id": "job-q"})
+    assert run["params"] == {}
+
+
+def test_failover_fails_a_started_run_so_its_retry_policy_decides():
+    """A run that had started on a worker that died is not blindly requeued:
+    failover emits a failed run_end carrying the run's retry attempt, and the
+    run-event loop applies the job's max_retries to it."""
+    import json
+    from unittest.mock import MagicMock, patch
+
+    from scheduler.utils.failover import WORKER_OFFLINE_REASON, requeue_jobs_for_worker
+
+    mock_r = MagicMock()
+    mock_r.smembers.return_value = {"job-started"}
+    mock_r.hgetall.return_value = {"run_id": "run-9", "started_ts": "100.5", "retry_attempt": "1", "user": "ann"}
+    history = [
+        json.dumps({"stream": "stdout", "text": "step 1\n"}),
+        json.dumps({"stream": "stderr", "text": "warn\n"}),
+        json.dumps({"stream": "stdout", "text": "step 2\n"}),
+    ]
+    mock_r.lrange.side_effect = lambda key, *a: history if key == "log_stream:prod:run-9:history" else []
+
+    with patch("scheduler.utils.failover.get_redis", return_value=mock_r), \
+         patch("scheduler.utils.failover.get_db", return_value=MagicMock()), \
+         patch("scheduler.utils.failover.append_worker_op"), \
+         patch("scheduler.utils.failover.event_bus"):
+        requeue_jobs_for_worker("prod:worker-a")
+
+    assert not [c for c in mock_r.zadd.call_args_list if c.args and c.args[0] == "job_queue:prod:pending"]
+    pushed = [json.loads(c.args[1]) for c in mock_r.rpush.call_args_list if c.args and c.args[0] == "run_events:prod"]
+    assert len(pushed) == 1
+    event = pushed[0]
+    assert event["type"] == "run_end"
+    assert event["run_id"] == "run-9"
+    assert event["job_id"] == "job-started"
+    assert event["status"] == "failed"
+    assert event["completion_reason"] == WORKER_OFFLINE_REASON
+    assert event["retry_attempt"] == 1
+    assert event["start_ts"] == 100.5
+    assert event["worker_id"] == "worker-a"
+    # What the worker streamed before it died is kept on the failed run.
+    assert event["stdout"] == "step 1\nstep 2\n"
+    assert event["stderr"] == "warn\n"
+    mock_r.srem.assert_any_call("worker_running_set:prod:worker-a", "job-started")
+    mock_r.delete.assert_any_call("job_running:prod:job-started")
+
+
+def test_failover_notes_when_the_log_history_was_full():
+    import json
+    from unittest.mock import MagicMock
+
+    from scheduler.utils.failover import LOG_HISTORY_CHUNKS, recover_streamed_output
+
+    mock_r = MagicMock()
+    mock_r.lrange.return_value = [json.dumps({"stream": "stdout", "text": "x"})] * LOG_HISTORY_CHUNKS
+
+    output = recover_streamed_output(mock_r, "prod", "run-1")
+
+    assert output["stdout"] == "x" * LOG_HISTORY_CHUNKS
+    assert "earlier output is missing" in output["stderr"]
+
+
+def test_failover_run_end_goes_through_the_retry_policy():
+    """The synthetic run_end is handled like any failed run: retried while
+    max_retries allows, with the next attempt number."""
+    from unittest.mock import MagicMock, patch
+
+    from scheduler import run_events
+    from scheduler.utils.failover import worker_offline_run_end
+
+    event = worker_offline_run_end("prod", "worker-a", "job-r", {"run_id": "run-r", "retry_attempt": "0"})
+    db = MagicMock()
+    db.job_runs.find_one.return_value = {"status": "running", "start_ts": None}
+    db.job_runs.update_one.return_value = MagicMock(matched_count=1)
+    db.job_definitions.find_one.return_value = {"max_retries": 2, "retry_delay_seconds": 0, "priority": 6}
+
+    with patch.object(run_events, "get_db", return_value=db), \
+         patch.object(run_events, "append_worker_op"), \
+         patch.object(run_events, "_enqueue_job_for_retry") as retry:
+        run_events._handle_run_end(event)
+
+    retry.assert_called_once()
+    assert retry.call_args.kwargs["job_id"] == "job-r"
+    assert retry.call_args.kwargs["retry_attempt"] == 1
+
+
+def test_backfill_walks_a_cron_jobs_own_ticks():
+    """A cron job is backfilled on its own ticks, each run knowing its tick and date."""
+    from datetime import datetime, timezone
+
+    from scheduler.utils.run_queue import run_params
+
+    job_doc = {
+        "_id": "job-cron",
+        "domain": "prod",
+        "priority": 5,
+        "schedule": {"mode": "cron", "cron": "0 6,18 * * *", "enabled": True},
+    }
+    result, runs, _r = _backfill(job_doc, "2024-02-01", "2024-02-02")
+    assert result["queued_count"] == 4
+    assert [d["tick_ts"] for d in runs] == [
+        datetime(2024, 2, 1, 6, tzinfo=timezone.utc),
+        datetime(2024, 2, 1, 18, tzinfo=timezone.utc),
+        datetime(2024, 2, 2, 6, tzinfo=timezone.utc),
+        datetime(2024, 2, 2, 18, tzinfo=timezone.utc),
+    ]
+    assert run_params(None, runs[1]) == {
+        "HYDRA_SCHEDULED_TS": "2024-02-01T18:00:00+00:00",
+        "HYDRA_EXECUTION_DATE": "2024-02-01",
+        "HYDRA_IS_BACKFILL": "true",
+    }
+
+
+def test_backfill_walks_an_interval_jobs_grid():
+    from datetime import datetime, timezone
+
+    job_doc = {
+        "_id": "job-int",
+        "domain": "prod",
+        "priority": 5,
+        "schedule": {
+            "mode": "interval",
+            "interval_seconds": 8 * 3600,
+            "start_at": datetime(2024, 1, 1, 2, tzinfo=timezone.utc),
+            "enabled": True,
+        },
+    }
+    result, runs, _r = _backfill(job_doc, "2024-02-01", "2024-02-01")
+    assert result["queued_count"] == 3
+    assert [d["tick_ts"].hour for d in runs] == [2, 10, 18]  # on the job's own grid, not midnight
+
+
+def test_backfill_refuses_more_ticks_than_the_cap():
+    import pytest
+    from fastapi import HTTPException
+
+    job_doc = {
+        "_id": "job-m",
+        "domain": "prod",
+        "priority": 5,
+        "schedule": {"mode": "cron", "cron": "* * * * *", "enabled": True},
+    }
+    with pytest.raises(HTTPException) as exc_info:
+        _backfill(job_doc, "2024-01-01", "2024-01-31")
+    assert exc_info.value.status_code == 422
+
+
+def _failover_env(running=None, queued=None, runs=None, jobs=None):
+    import json
+    from unittest.mock import patch
+
+    from runqueue_fakes import FakeMongo, FakeRedis
+
+    from scheduler.utils.failover import requeue_jobs_for_worker
+
+    r = FakeRedis()
+    db = FakeMongo(jobs=jobs or [], runs=runs or [])
+    for job_id, info in (running or {}).items():
+        r.sadd("worker_running_set:prod:worker-a", job_id)
+        if info:
+            r.hset(f"job_running:prod:{job_id}", mapping=info)
+    for envelope in queued or []:
+        r.rpush("job_queue:prod:worker-a", json.dumps(envelope))
+    with patch("scheduler.utils.failover.get_redis", return_value=r), \
+         patch("scheduler.utils.failover.get_db", return_value=db), \
+         patch("scheduler.utils.failover.append_worker_op"), \
+         patch("scheduler.utils.failover.event_bus"):
+        requeue_jobs_for_worker("prod:worker-a")
+    return r, db

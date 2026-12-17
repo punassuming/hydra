@@ -255,7 +255,7 @@ sequenceDiagram
 
         Note over FOL,MongoDB: Recover running jobs
         FOL->>Redis: SMEMBERS worker_running_set:<domain>:<worker_id>
-        FOL->>MongoDB: Mark open run docs as failed (worker offline)
+        FOL->>Redis: RPUSH run_events:<domain> failed run_end per started run (retry policy applies)
         FOL->>Redis: DEL job_running:<domain>:<job_id> (for each)
 
         Note over FOL,Redis: Recover dispatched-but-not-started envelopes
@@ -274,13 +274,26 @@ sequenceDiagram
 
 ## Orchestration Health
 
-The `OrchestratorManager` (owned by either the combined API process or the standalone orchestrator) writes a heartbeat key to Redis every 10 seconds:
+### One leader, hot standbys
+
+Any number of orchestrators may run (two replicas of the separated orchestrator, or several combined API pods). They elect one leader through a Redis lease, `hydra:orchestrator:lease` (`SET NX PX`, holder id `<hostname>:<pid>:<suffix>`). Only the leader runs the control-plane loops; the others are hot standbys. The `mongo_health_check` loop is per process and runs everywhere.
+
+- The lease lasts `HYDRA_ORCHESTRATOR_LEASE_TTL_SECONDS` (default 15). The leader renews it every third of that.
+- When the leader cannot renew for two thirds of the TTL (Redis unreachable), it stops its loops, so they have stopped before the lease can expire and pass to a standby.
+- A leader that stops cleanly (SIGTERM) gives the lease up once its loops have returned, so a standby takes over within a few seconds. A leader that dies hands over within one TTL.
+- `HYDRA_ORCHESTRATOR_LEASE=false` turns the election off and every orchestrator runs every loop (the behaviour before 0.4; only safe with a single orchestrator).
+
+Dispatch and run-event ingestion are leader-only too: two processes consuming the same `run_events:<domain>` list could record a run's end before its start.
+
+### Heartbeat
+
+The leading `OrchestratorManager` (owned by either the combined API process or the standalone orchestrator) writes a heartbeat key to Redis every 10 seconds:
 
 ```
-hydra:orchestrator:heartbeat  →  {"ts": <unix timestamp>, "loops": ["scheduling", "failover", ...]}
+hydra:orchestrator:heartbeat  →  {"ts": <unix timestamp>, "loops": ["scheduling", "failover", ...], "holder": "<holder id>"}
 ```
 
-The key has a 30-second TTL; if the process dies the key expires automatically.
+The key has a 30-second TTL; if the process dies the key expires automatically. Each standby writes `hydra:orchestrator:standby:<holder id>` instead.
 
 To check orchestration health:
 
@@ -291,7 +304,7 @@ GET /health/orchestration
 Example responses:
 
 ```json
-{"status": "ok", "age_seconds": 3.2, "loops": ["scheduling", "failover", "schedule_trigger", "run_event", "timeout", "sla", "backfill"]}
+{"status": "ok", "age_seconds": 3.2, "loops": ["scheduling", "failover", "schedule_trigger", "run_event", "timeout", "sla", "reconcile", ...], "leader": "hydra-orchestrator-5d9c:1:3fa2b1c0", "standbys": ["hydra-orchestrator-7f41:1:a81d22e9"]}
 {"status": "stale", "age_seconds": 45.1, "loops": [...]}
 {"status": "unknown", "message": "No orchestrator heartbeat found. ..."}
 ```
@@ -311,6 +324,7 @@ This lets operators and monitoring systems independently verify:
 ### Run Lifecycle Events
 5. Worker emits `run_start` and `run_end` events to `run_events:<domain>` in **Redis**.
 6. **Run Event Loop** (in scheduler) atomically stages each event via `RPOPLPUSH`, processes it, then removes it from the staging queue.  Run documents are persisted to the `job_runs` collection in **MongoDB**.  See [Run Lifecycle](#run-lifecycle) for full state-transition and idempotency semantics.
+7. **Run output**: each `run_end` carries at most `HYDRA_MAX_LOG_BYTES` (default 64 MiB) per stream. The run document keeps at most `HYDRA_RUN_DOC_OUTPUT_BYTES` (default 1 MiB) of each stream, head and tail with an omitted-bytes marker, and sets `output_truncated`; the full text then goes to the `run_logs` collection in 1 MiB chunks. `GET /runs/{run_id}/logs?out_offset&err_offset` pages through whichever copy is complete (same response shape as the lite edition), and `hydra-ctl logs <run_id>` uses it.
 
 ### Worker Coordination (Redis-only)
 - Workers write registration metadata and heartbeats to `workers:<domain>:<worker_id>` in **Redis**.
@@ -363,20 +377,25 @@ stateDiagram-v2
 
 | State | Redis keys present | MongoDB run status | How it ends |
 |---|---|---|---|
-| **pending** | `job_queue:<domain>:pending` entry | — (no run doc yet) | Worker found → dispatched; or removed |
-| **dispatched** | `job_queue:<domain>:<worker_id>` envelope | — (no run doc yet) | Worker BLPOP → running; or failover → pending |
+| **pending** | run id in `job_queue:<domain>:pending` (or `run_delayed:<domain>` until `not_before`) | `pending` | Worker found → dispatched; or removed |
+| **dispatched** | `job_queue:<domain>:<worker_id>` envelope carrying `run_id` | `dispatched` (with `worker_id`, `dispatched_ts`) | Worker BLPOP → running; or failover/reconcile → pending |
 | **running** | `job_running:<domain>:<job_id>`, `worker_running_set` entry | `running` | Job completes/fails → success/failed/timed_out |
 | **timed_out** | none (cleared on timeout kill) | `failed` (timeout) | Timeout enforcement sends kill signal |
-| **orphaned / failover-eligible** | Running keys present, heartbeat expired | `running` → updated to `failed` on requeue | `failover_loop` detects heartbeat expiry → requeue |
-| **requeued** | Back in `job_queue:<domain>:pending` | Prior run marked `failed` | Next dispatch cycle picks it up |
+| **orphaned / failover-eligible** | Running keys present, heartbeat expired | `running` → `failed` via a synthetic `run_end` | `failover_loop` detects heartbeat expiry → retry policy decides |
+| **requeued** | Back in `job_queue:<domain>:pending` | Same run doc back to `pending` (`requeue_reason` set) | Next dispatch cycle picks it up |
 
-### Requeue metadata
+### Run records at enqueue
 
-Every job in the pending queue has an associated `job_enqueue_meta:<domain>:<job_id>` hash with:
-- `enqueued_ts` — Unix timestamp when this queue entry was created.
-- `reason` — Why this job entered (or re-entered) the queue: `immediate`, `schedule`, `retry`, `failover_requeue`, `no_worker`, `worker_detached`, etc.
-- `retry_attempt` — Retry counter (incremented by the worker on retry).
-- `no_worker_count` — How many times the dispatch loop has found no eligible worker for this job. Used for starvation detection and surfaced in queue/pressure APIs.
+Every trigger writes a `job_runs` document with status `pending` **before** anything goes to Redis, so a queued run survives a Redis restart or a lost queue entry. The doc carries:
+- `enqueued_ts` — when the run was queued.
+- `enqueue_reason` — why: `immediate`, `schedule`, `retry`, `dependency`, `artifact`, `backfill`, etc. A run that went back to the queue also has `requeue_reason` (`failover_requeue`, `worker_detached`, `reconcile_*`).
+- `retry_attempt`, `retry_of` — retry counter and the failed run this retry follows.
+- `not_before` — for a delayed run (a retry with backoff), the earliest dispatch time. Such a run waits in `run_delayed:<domain>` (sorted set, score = due epoch) until `run_reconcile_loop` promotes it.
+- `tick_ts` / `scheduled_ts` / `execution_date` — the schedule tick the run is for; passed to the run as `HYDRA_SCHEDULED_TS` and `HYDRA_EXECUTION_DATE`.
+- `params` — per-run parameters.
+- `no_worker_count` — how many times the dispatch loop found no eligible worker for this run. Used for starvation detection and surfaced in queue/pressure APIs.
+
+Redis holds only the run id. `run_reconcile_loop` re-queues a `pending` run with no Redis entry after `HYDRA_RECONCILE_PENDING_SECONDS` (default 60) and returns a `dispatched` run that its worker does not hold to `pending` after `HYDRA_RECONCILE_DISPATCHED_SECONDS` (default 600). Entries left by an older scheduler (job ids with a `job_enqueue_meta:<domain>:<job_id>` hash, and `backfill_queue` items) are adopted into run docs.
 
 ### No-worker starvation detection
 
@@ -391,6 +410,27 @@ Operators can observe starvation via:
 - `GET /overview/pressure` — per-domain `stalled_count` and `max_no_worker_count`.
 - Scheduler logs (warning level).
 
+## Pipeline Runs
+
+A pipeline (see [pipelines.md](pipelines.md)) groups ordinary runs. Each trigger creates a `pipeline_runs` document
+holding a frozen copy of the tasks and, per task, its state, current run id and outputs. Task runs are normal
+`job_runs` documents with `pipeline_id`, `pipeline_run_id` and `pipeline_task`, queued and dispatched like any run.
+
+```mermaid
+flowchart LR
+    T[trigger loop / API / backfill] -->|create| PR[(pipeline_runs)]
+    PR -->|ready tasks| Q[run queue]
+    Q --> W[worker]
+    W -->|run_start / artifact_emitted / run_end| E[run_events]
+    E -->|on_task_run_changed| PR
+    RL[reconcile loop] -->|re-evaluate, requeue lost task runs| PR
+```
+
+Every change to a pipeline run is a compare-and-set on its `version`, so two scheduler replicas (or an event and
+the reconcile loop) never both start a task. When a task run ends, the run end handler decides retries as usual;
+a retry keeps the task `queued` and carries `retry_of`. A task run does not trigger its job's `depends_on`
+dependents. Lite runs the same engine (`scheduler/utils/pipeline_engine.py`) under its store lock.
+
 ## Failover Semantics
 
 ### Trigger conditions
@@ -399,7 +439,7 @@ The `failover_loop` fires every 2 seconds. It calls `failover_once()` which scan
 ### Failover actions
 When a worker is detected offline:
 
-1. **Running jobs** — jobs in `worker_running_set:<domain>:<worker_id>` had their `run_start` event emitted. Failover marks any open MongoDB run document as `failed` with `completion_reason: "worker offline; job requeued"`, clears the `job_running` key, and returns the job to the domain pending queue.
+1. **Running jobs** — jobs in `worker_running_set:<domain>:<worker_id>`. A job that had started (its `job_running:<domain>:<job_id>` marker carries a `run_id`) is finished with a synthetic `run_end` event (`status: failed`, `completion_reason: "worker offline (heartbeat expired)"`, the run's `retry_attempt`) pushed onto `run_events:<domain>`. The run-event loop records it like any other failure, so the job's `max_retries` decides whether it runs again and a final failure fires its alerts: a job with no retries is **not** rerun. A job with no `run_id` never started and goes straight back to the domain pending queue. The failed run keeps whatever output the worker had streamed, rebuilt from `log_stream:<domain>:<run_id>:history` (the last 400 chunks; a note marks the run when earlier output was lost).
 
 2. **Dispatched-but-not-started jobs** — envelopes in `job_queue:<domain>:<worker_id>` were pushed by the scheduler but not yet consumed by the worker. Failover drains the entire per-worker queue and returns these envelopes to the domain pending queue, preserving their original priority and retry state. Without this step, these jobs would be silently lost.
 
@@ -458,9 +498,10 @@ Jobs with `bypass_concurrency: true` skip the normal capacity check during worke
 
 | Key Pattern | Owner | Purpose |
 |---|---|---|
-| `job_queue:<domain>:pending` | Scheduler (write) / Scheduler (read) | Pending jobs waiting for dispatch (sorted set, score = priority) |
+| `job_queue:<domain>:pending` | Scheduler (write) / Scheduler (read) | Run ids waiting for dispatch (sorted set, score = priority); the run itself is a `pending` doc in `job_runs` |
+| `run_delayed:<domain>` | Scheduler | Run ids not due yet (retry backoff; sorted set, score = due epoch) |
 | `job_queue:<domain>:<worker_id>` | Scheduler (write) / Worker (read) | Per-worker dispatch queue (list of job envelopes) |
-| `job_enqueue_meta:<domain>:<job_id>` | Scheduler | Metadata for each pending job: `enqueued_ts`, `reason`, `retry_attempt`, `no_worker_count` |
+| `job_enqueue_meta:<domain>:<job_id>` | Scheduler (legacy) | Left by schedulers before v0.4; adopted into a run doc when its entry is popped |
 | `workers:<domain>:<worker_id>` | Worker | Registration metadata + heartbeat |
 | `worker_heartbeats:<domain>` | Worker | Heartbeat timestamps (sorted set) |
 | `worker_running_set:<domain>:<worker_id>` | Worker | Set of currently running job IDs |
@@ -470,6 +511,7 @@ Jobs with `bypass_concurrency: true` skip the normal capacity check during worke
 | `run_events:<domain>` | Worker (write) / Scheduler (read) | Run lifecycle event stream |
 | `worker_ops:<domain>:<worker_id>` | Worker | Operational event log |
 | `log_stream:<domain>:<run_id>*` | Worker | Real-time log chunks |
+| `hydra:metrics:v1` | Scheduler | Prometheus counters and histograms (hash: series name to value), served by `GET /metrics` |
 
 ## Security Boundaries
 
@@ -538,7 +580,7 @@ Workers maintain a persistent cache directory for source workspaces. Cache entri
 
 | State | Meaning |
 |---|---|
-| `pending` | Job has been enqueued in `job_queue:<domain>:pending` but not yet dispatched to a worker. |
+| `pending` | A run doc exists and its id is queued in `job_queue:<domain>:pending` (or `run_delayed:<domain>`), not yet dispatched to a worker. |
 | `dispatched` | Scheduler has pushed the job envelope to `job_queue:<domain>:<worker_id>`; the worker has not yet acknowledged execution start. |
 | `running` | Worker emitted `run_start`; execution is in progress. |
 | `success` | Worker emitted `run_end` with `status: success`. **Terminal.** |
@@ -554,7 +596,7 @@ pending → dispatched → running → success
                                → failed
                                → timed_out
 
-failed / timed_out → (re-enqueued as a new run with a fresh run_id)
+failed / timed_out → (retry: a new pending run with a fresh run_id, `retry_of` = the failed run, delayed by the backoff)
 ```
 
 Retries and failover always create a **new** run document with a new `run_id`.  The original run document is preserved in its terminal state so the full history of attempts is available in MongoDB.

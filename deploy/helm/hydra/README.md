@@ -8,8 +8,8 @@ placed), and the React UI.
 This chart does **not** assume you push images to a registry — the default
 workflow is build locally, load the images directly onto your cluster's
 nodes, then `helm install`. See [Building and loading images](#building-and-loading-images)
-below. The default values reference bare `hydra-*` image names tagged
-`0.1.0` — the same version release-please tracks for the whole project
+below. The default values reference bare `hydra-*` image names tagged with
+the project version (e.g. `0.3.0`) — the same version release-please tracks for the whole project
 (`pyproject.toml`, `ui/package.json`, this chart's `Chart.yaml`, and these
 image tags all move together on release).
 
@@ -17,12 +17,14 @@ image tags all move together on release).
 
 | Component | Kind | Notes |
 |---|---|---|
-| Redis | StatefulSet + headless Service | single instance, PVC-backed, no Sentinel/cluster; optional PodDisruptionBudget |
-| MongoDB | StatefulSet + headless Service | single instance, PVC-backed, no `--replSet`; optional PodDisruptionBudget |
+| Redis | StatefulSet + headless Service | single instance, PVC-backed, password and append-only file on by default, no Sentinel/cluster; optional PodDisruptionBudget; can be swapped for an external Redis |
+| MongoDB | StatefulSet + headless Service | single instance, PVC-backed, root user on by default, no `--replSet`; optional PodDisruptionBudget; can be swapped for an external MongoDB |
 | Scheduler | Deployment + Service | `scheduler.mode: separated` splits API and orchestrator into two Deployments; optional PodDisruptionBudget |
 | UI | Deployment + Service | nginx serving the built React app, runtime-configurable API URL |
-| Worker pool(s) | one Deployment (+ optional HPA) per `workers[]` entry | mix Python and Go workers freely |
-| Domain seed Secret | Secret | ADMIN_TOKEN, CREDENTIAL_ENCRYPTION_KEY, default-domain token/password — generated once, preserved across upgrades |
+| Worker pool(s) | one Deployment (+ optional HPA, or KEDA ScaledObject) per `workers[]` entry | mix Python and Go workers freely; KEDA scales a pool on its domain's queue, down to zero |
+| Metrics | `HYDRA_METRICS_TOKEN` in the Secret, optional ServiceMonitor | `GET /metrics` on the scheduler; see [docs/metrics.md](../../../docs/metrics.md) |
+| Login proxy | Deployment + Service + ConfigMap (only if `authProxy.enabled`) | oauth2-proxy in front of the UI and API; see [docs/login-proxy.md](../../../docs/login-proxy.md) |
+| Domain seed Secret | Secret | ADMIN_TOKEN, CREDENTIAL_ENCRYPTION_KEY, default-domain token/password, Redis and MongoDB passwords, MONGO_URL and HYDRA_METRICS_TOKEN — generated once, preserved across upgrades |
 | Domain seed Job | Job + RBAC (only if `domainSeed.extraDomains` set) | provisions additional domains beyond the default one |
 | Ingress | Ingress ×2 (only if `ingress.enabled`) | one for the UI, one for the scheduler API |
 
@@ -41,7 +43,7 @@ Hydra's own stack).
 ## Building and loading images
 
 Build all four images from the repo root — tagged to match the version
-release-please tracks, so the chart's default `tag: "0.1.0"` values need no
+release-please tracks, so the chart's default image `tag` values need no
 override:
 
 ```bash
@@ -115,6 +117,7 @@ explicitly to whatever URL **your browser** can reach:
 - Port-forwarding both services: `http://localhost:8000`
 - NodePort: `http://<any-node-ip>:<scheduler-nodeport>`
 - Ingress enabled: `http://<ingress.scheduler.host value>`
+- Login proxy on (`authProxy.enabled`): leave it empty; it defaults to `/api` on the UI host
 
 Leaving it empty means the UI falls back to its build-time default
 (`http://localhost:8000`), which only works if you're port-forwarding the
@@ -131,6 +134,56 @@ token/Redis password are generated once on install and **preserved** across
 upgrades (the chart reads back the existing Secret rather than regenerating
 it) — an upgrade never invalidates your worker credentials or encrypted
 stored credentials.
+
+### Datastore passwords and persistence
+
+By default the in-cluster Redis requires a password and MongoDB creates a
+root user, both generated once and kept in the chart Secret (`REDIS_PASSWORD`,
+`MONGO_ROOT_PASSWORD`, and a `MONGO_URL` that carries the MongoDB login).
+Workers never see either: they sign in to Redis as their domain's ACL user
+and never connect to MongoDB. Redis also runs with an append-only file
+(`redis.appendOnly`), so queued jobs, running markers and run events survive a
+Redis restart.
+
+MongoDB only creates its root user on an **empty** data volume. Turning
+`mongodb.auth.enabled` on for a release whose volume already holds data needs
+that user created by hand first (or a fresh volume). Turn either off with
+`redis.auth.enabled: false` / `mongodb.auth.enabled: false`.
+
+### External Redis or MongoDB
+
+Set `redis.enabled: false` or `mongodb.enabled: false` to use a datastore you
+run yourself:
+
+```yaml
+redis:
+  enabled: false
+externalRedis:
+  url: redis://redis.example:6379/0     # no password in the URL
+  existingSecret: hydra-redis           # Secret with the password
+  existingSecretPasswordKey: redis-password
+mongodb:
+  enabled: false
+externalMongodb:
+  existingSecret: hydra-mongo           # Secret with the full MONGO_URL
+  existingSecretUrlKey: mongo-url
+```
+
+`externalRedis.password` and `externalMongodb.url` also work, but put the
+credentials in the chart Secret instead of one you manage. The scheduler's
+Redis user must be allowed to manage ACL users (`ACL SETUSER`), because it
+creates one per domain for the workers, and worker pods must be able to reach
+the Redis URL too.
+
+### Worker shutdown
+
+On a pod stop (rollout, scale-down, node drain) both worker flavors stop
+taking jobs, give running jobs `terminationGracePeriodSeconds - 10` seconds to
+finish, then cancel what is left. A cancelled run ends `failed`, and so does
+a run whose worker died outright, so the job's `max_retries` decides whether
+it runs again. Raise a pool's `terminationGracePeriodSeconds` if its jobs need
+longer to finish. `extraEnv` on a pool adds env entries to its workers (for
+example `HYDRA_MAX_LOG_BYTES`).
 
 ### Worker pools
 
@@ -161,6 +214,27 @@ workers:
   auto-seeded credentials automatically — no extra setup.
 - A pool targeting a domain **other than** `defaultDomain` needs that domain
   listed in `domainSeed.extraDomains` so the seed Job provisions it (see below).
+- `autoscaling.type: keda` (KEDA must be installed) scales the pool on its
+  domain's queued and running runs instead of CPU, and `minReplicas: 0` lets it
+  sleep when idle. See [docs/metrics.md](../../../docs/metrics.md#worker-pools-that-scale-on-the-queue-keda).
+  With autoscaling on, the chart leaves the pod count to the autoscaler.
+
+### Metrics
+
+`metrics.enabled` (on by default) generates a scrape token; Prometheus reads
+`GET /metrics` on the scheduler Service with it. Set
+`metrics.serviceMonitor.enabled` if you run the Prometheus Operator, or
+`metrics.public: true` to drop the token and use `prometheus.io/scrape`
+annotations (only where nothing untrusted reaches the scheduler). Metric names,
+alerts and a sample Grafana dashboard: [docs/metrics.md](../../../docs/metrics.md).
+
+### Login proxy (stopgap)
+
+`authProxy.enabled` puts oauth2-proxy in front of the UI host: people sign in
+with your OpenID Connect provider, the UI and API are served from that one
+host (API at `/api`), and Hydra records the signed-in user on job edits and
+manual runs. Tokens are still needed inside the UI. Setup and limits:
+[docs/login-proxy.md](../../../docs/login-proxy.md).
 
 ### Multiple domains
 
@@ -201,6 +275,14 @@ loops). Useful if you want to restart or scale the API independently of the
 control plane. Default is `combined` (one Deployment does both) — simplest,
 and what most home-lab setups want.
 
+The orchestrators (and, in `combined` mode, the scheduler pods) elect one
+leader through a Redis lease; only the leader runs the control-plane loops
+and the rest are hot standbys. `orchestrator.replicas` defaults to `2` so a
+standby takes over within seconds when the leader is restarted or its node
+drains (within `HYDRA_ORCHESTRATOR_LEASE_TTL_SECONDS`, default 15, when it
+dies outright). `GET /health/orchestration` names the leader and the
+standbys.
+
 ### Demo mode
 
 Off by default. Set `demoMode.enabled: true` to unlock demo/test UI
@@ -233,6 +315,9 @@ ingress:
   scheduler:
     host: hydra-api.home.lab
 ```
+
+With the login proxy on, set `ingress.scheduler.enabled: false` unless
+clients outside the cluster (such as `hydra-ctl`) need the API host directly.
 
 ### High availability (PodDisruptionBudgets)
 

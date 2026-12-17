@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -31,7 +32,7 @@ import (
 // protocol both worker flavors (Python and Go) speak, so a human can see
 // version skew at a glance on the workers list — not a dispatch-time gate.
 // Keep in sync with worker/worker.py's WORKER_PROTOCOL_VERSION.
-const workerProtocolVersion = "1.0"
+const workerProtocolVersion = "1.1"
 
 // execJob is executor.Execute by default; overridable in tests so a panic
 // deep in job execution can be simulated deterministically without needing
@@ -72,9 +73,18 @@ func Start(ctx context.Context, cfg *config.Config, rdb *redis.Client) error {
 
 	log.Printf("[worker] %s starting with max_concurrency=%d", cfg.WorkerID, cfg.MaxConcurrency)
 	err := w.pollLoop(ctx, queueKey)
+	// Tell the scheduler to dispatch nothing more here while in-flight jobs
+	// drain. Envelopes already queued for this worker go back to the pending
+	// queue through the scheduler's failover once the heartbeat stops.
+	w.rdb.HSet(workCtx, fmt.Sprintf("workers:%s:%s", cfg.Domain, cfg.WorkerID), "state", "draining")
 	w.drain(shutdownGrace())
 	return err
 }
+
+// shutdownCompletionReason is the run_end completion_reason for a job killed
+// because the grace period ran out; it is a plain failure, so the job's
+// retry policy decides whether it runs again. Matches worker/worker.py.
+const shutdownCompletionReason = "worker shutdown: grace period expired"
 
 const (
 	defaultShutdownGrace = 25 * time.Second
@@ -97,6 +107,42 @@ func shutdownGrace() time.Duration {
 		}
 	}
 	return defaultShutdownGrace
+}
+
+const defaultMaxLogBytes = 64 * 1024 * 1024
+
+// maxLogBytes is the most bytes of each output stream a run_end carries
+// (HYDRA_MAX_LOG_BYTES, default 64 MiB); the scheduler stores the rest of a
+// long log outside the run document.
+func maxLogBytes() int {
+	if v := strings.TrimSpace(os.Getenv("HYDRA_MAX_LOG_BYTES")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultMaxLogBytes
+}
+
+// clipOutput keeps the first and last limit/2 bytes of text with a marker
+// for what was left out. The cut points are moved back to rune boundaries.
+func clipOutput(text string, limit int) (string, bool) {
+	if len(text) <= limit {
+		return text, false
+	}
+	half := limit / 2
+	if half < 1 {
+		half = 1
+	}
+	headEnd := half
+	for headEnd > 0 && !utf8.RuneStart(text[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(text) - half
+	for tailStart < len(text) && !utf8.RuneStart(text[tailStart]) {
+		tailStart++
+	}
+	omitted := tailStart - headEnd
+	return fmt.Sprintf("%s\n[hydra] ... %d bytes omitted by the worker (HYDRA_MAX_LOG_BYTES) ...\n%s", text[:headEnd], omitted, text[tailStart:]), true
 }
 
 // supervise runs fn in a goroutine and restarts it if it panics or returns
@@ -149,6 +195,7 @@ func (w *workerState) drain(grace time.Duration) {
 	case <-time.After(grace):
 	}
 	log.Printf("[worker] grace period expired; cancelling in-flight jobs")
+	w.shutdownKilled.Store(true)
 	w.cancelAllJobs()
 	select {
 	case <-done:
@@ -188,6 +235,8 @@ type workerState struct {
 
 	workCtx context.Context // not cancelled by SIGTERM; see Start
 	jobs    sync.WaitGroup  // in-flight runJob goroutines
+
+	shutdownKilled atomic.Bool // set when drain cancels jobs after the grace period
 }
 
 // ---------------------------------------------------------------------------
@@ -505,6 +554,16 @@ func (w *workerState) pollLoop(ctx context.Context, queueKey string) error {
 // Job execution
 // ---------------------------------------------------------------------------
 
+// runIDFor is the id a run is reported under. The scheduler records every
+// run before dispatching it and sends its id (worker protocol 1.1); an
+// envelope from an older scheduler has none, so one is made up.
+func runIDFor(env *executor.JobEnvelope) string {
+	if env.RunID != "" {
+		return env.RunID
+	}
+	return uuid.New().String()
+}
+
 func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 	jobID := env.JobID
 	if jobID == "" {
@@ -523,7 +582,7 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 	w.rdb.SAdd(ctx, fmt.Sprintf("worker_running_set:%s:%s", w.cfg.Domain, w.cfg.WorkerID), jobID)
 	w.rdb.HIncrBy(ctx, fmt.Sprintf("workers:%s:%s", w.cfg.Domain, w.cfg.WorkerID), "current_running", 1)
 
-	runID := uuid.New().String()
+	runID := runIDFor(env)
 	retriesRemaining := env.Job.Retries
 	retryAttempt := env.RetryAttempt
 	startedTS := float64(time.Now().UnixMilli()) / 1000.0
@@ -608,6 +667,9 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		"user":       env.Job.User,
 		"domain":     w.cfg.Domain,
 		"run_id":     runID,
+		// Lets the scheduler's failover apply the job's retry policy (with
+		// the right attempt count) if this worker dies mid-run.
+		"retry_attempt": retryAttempt,
 	})
 
 	scheduleMode := "immediate"
@@ -749,6 +811,9 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 			status = "failed"
 		}
 	}
+	if !success && w.shutdownKilled.Load() && jobCtx.Err() != nil {
+		lastReason = shutdownCompletionReason
+	}
 	if lastReason == "" {
 		lastReason = "criteria not met"
 	}
@@ -766,6 +831,10 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		envPrepMs = round2(result.EnvPrepMs)
 	}
 
+	limit := maxLogBytes()
+	stdoutSent, stdoutClipped := clipOutput(result.Stdout, limit)
+	stderrSent, stderrClipped := clipOutput(result.Stderr, limit)
+
 	// Publish run_end event.
 	w.publishRunEvent(ctx, map[string]interface{}{
 		"type":               "run_end",
@@ -776,8 +845,9 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		"worker_id":          w.cfg.WorkerID,
 		"status":             status,
 		"returncode":         result.ReturnCode,
-		"stdout":             result.Stdout,
-		"stderr":             result.Stderr,
+		"stdout":             stdoutSent,
+		"stderr":             stderrSent,
+		"output_truncated":   stdoutClipped || stderrClipped,
 		"attempt":            attemptsUsed,
 		"completion_reason":  lastReason,
 		"end_ts":             endTS,

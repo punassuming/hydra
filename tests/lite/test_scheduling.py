@@ -31,6 +31,15 @@ def test_interval_due_job_is_queued_once_and_advanced(store):
     assert len(runs) == 2 and all(r["trigger"] == "schedule" for r in runs)
 
 
+def test_a_scheduled_run_carries_its_tick_as_run_date_params(store):
+    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    job = store.create_job(_job("dated", {"mode": "interval", "interval_seconds": 60}, now))
+    assert tick(store, now=now) == 1
+    [run] = store.list_runs(job_id=job["_id"])
+    assert run["params"]["HYDRA_EXECUTION_DATE"] == "2026-01-01"
+    assert datetime.fromisoformat(run["params"]["HYDRA_SCHEDULED_TS"]) == datetime.fromisoformat(run["scheduled_ts"])
+
+
 def test_missed_ticks_collapse_to_one_run(store):
     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
     job = store.create_job(_job("lag", {"mode": "interval", "interval_seconds": 60}, now))

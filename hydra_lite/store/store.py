@@ -29,6 +29,13 @@ TERMINAL_STATUSES = tuple(sorted(TERMINAL_STATES))
 OPEN_STATUSES = ("pending", "dispatched", "running")
 
 
+def run_date_params(scheduled_ts: datetime) -> dict:
+    """The params a scheduled run carries so the job knows which tick it is for (same names as the full edition)."""
+    tick = scheduled_ts if scheduled_ts.tzinfo else scheduled_ts.replace(tzinfo=timezone.utc)
+    tick = tick.astimezone(timezone.utc)
+    return {"HYDRA_SCHEDULED_TS": tick.isoformat(), "HYDRA_EXECUTION_DATE": tick.date().isoformat()}
+
+
 def _migrations() -> list[tuple[int, str, str]]:
     """(version, name, sql) for every ``migrations/NNNN_name.sql``, contiguous from 0002."""
     folder = resources.files("hydra_lite.store").joinpath("migrations")
@@ -354,15 +361,22 @@ class Store:
         not_before: Optional[datetime] = None,
         retry_attempt: int = 0,
         exclusive: bool = False,
+        run_id: Optional[str] = None,
+        pipeline_id: Optional[str] = None,
+        pipeline_run_id: Optional[str] = None,
+        pipeline_task: Optional[str] = None,
+        retry_of: Optional[str] = None,
     ) -> dict:
-        run_id = uuid.uuid4().hex
+        """Record a pending run. A pipeline task run names its pipeline run and task; a retry names the run it retries."""
+        run_id = run_id or uuid.uuid4().hex
         ts = iso(now_utc())
         with self._tx() as c:
             if not c.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone():
                 raise NotFound(job_id)
             c.execute(
                 "INSERT INTO runs (id, job_id, status, trigger, params, priority, scheduled_ts, queued_at, not_before,"
-                " retry_attempt, exclusive) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " retry_attempt, exclusive, pipeline_id, pipeline_run_id, pipeline_task, retry_of)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     job_id,
@@ -375,10 +389,26 @@ class Store:
                     iso(not_before) if not_before else None,
                     retry_attempt,
                     1 if exclusive else 0,
+                    pipeline_id,
+                    pipeline_run_id,
+                    pipeline_task,
+                    retry_of,
                 ),
             )
             self._event(c, run_id, "queued", {"trigger": trigger, "retry_attempt": retry_attempt})
         return self.get_run(run_id)
+
+    def retry_of(self, run_id: str) -> Optional[dict]:
+        """The run queued as the retry of ``run_id``, if any."""
+        with self._reader() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE retry_of=? LIMIT 1", (run_id,)).fetchone()
+        return self._run_row(row) if row else None
+
+    def find_run(self, run_id: str) -> Optional[dict]:
+        try:
+            return self.get_run(run_id)
+        except NotFound:
+            return None
 
     def claim_run(
         self,
@@ -590,7 +620,7 @@ class Store:
                         job_id,
                         "pending",
                         "schedule",
-                        "{}",
+                        _dumps(run_date_params(tick["scheduled_ts"])),
                         tick["priority"],
                         iso(tick["scheduled_ts"]),
                         ts,
@@ -629,7 +659,10 @@ class Store:
     def seconds_until_next_due(self, now: Optional[datetime] = None) -> Optional[float]:
         """Seconds until the earliest enabled schedule fires (<= 0 if overdue); None if nothing is scheduled."""
         with self._reader() as conn:
-            row = conn.execute("SELECT MIN(next_run_at) AS t FROM jobs WHERE enabled=1 AND next_run_at IS NOT NULL").fetchone()
+            row = conn.execute(
+                "SELECT MIN(t) AS t FROM (SELECT MIN(next_run_at) AS t FROM jobs WHERE enabled=1 AND next_run_at IS NOT NULL"
+                " UNION ALL SELECT MIN(next_run_at) FROM pipelines WHERE next_run_at IS NOT NULL)"
+            ).fetchone()
         if not row or not row["t"]:
             return None
         return (datetime.fromisoformat(row["t"]) - (now or now_utc())).total_seconds()
@@ -723,7 +756,171 @@ class Store:
                 c.execute("DELETE FROM run_events WHERE run_id=?", (run_id,))
                 c.execute("DELETE FROM runs WHERE id=?", (run_id,))
             c.execute("DELETE FROM schedule_events WHERE ts<?", (iso(cutoff),))
+            c.execute(
+                "DELETE FROM pipeline_runs WHERE finished_ts IS NOT NULL AND finished_ts<?"
+                " AND status IN ('success','failed','cancelled')",
+                (iso(cutoff),),
+            )
         return ids
+
+    # -------------------------------------------------------------- pipelines
+    @staticmethod
+    def _pipeline_row(row: sqlite3.Row) -> dict:
+        doc = json.loads(row["definition"])
+        doc.update(
+            {
+                "_id": row["id"],
+                "name": row["name"],
+                "domain": "prod",
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+        )
+        return doc
+
+    def save_pipeline(self, doc: dict, pipeline_id: Optional[str] = None) -> tuple[dict, bool]:
+        """Create the pipeline, or replace the definition of ``pipeline_id``. Returns ``(pipeline, created)``."""
+        ts = iso(now_utc())
+        body = {k: v for k, v in doc.items() if k not in ("_id", "id", "created_at", "updated_at", "domain")}
+        name = body.get("name")
+        next_run = norm_ts((body.get("schedule") or {}).get("next_run_at"))
+        try:
+            with self._tx() as c:
+                if pipeline_id is None:
+                    pipeline_id = uuid.uuid4().hex
+                    c.execute(
+                        "INSERT INTO pipelines (id, name, definition, next_run_at, created_at, updated_at)"
+                        " VALUES (?,?,?,?,?,?)",
+                        (pipeline_id, name, _dumps(body), next_run, ts, ts),
+                    )
+                    created = True
+                else:
+                    n = c.execute(
+                        "UPDATE pipelines SET name=?, definition=?, next_run_at=?, updated_at=? WHERE id=?",
+                        (name, _dumps(body), next_run, ts, pipeline_id),
+                    ).rowcount
+                    if not n:
+                        raise NotFound(pipeline_id)
+                    created = False
+        except sqlite3.IntegrityError as exc:
+            if "pipelines.name" in str(exc):
+                raise DuplicateJobName(name) from exc
+            raise
+        return self.get_pipeline(pipeline_id), created
+
+    def get_pipeline(self, ref: str) -> dict:
+        """A pipeline by id or by name."""
+        with self._reader() as conn:
+            row = conn.execute(
+                "SELECT * FROM pipelines WHERE id=? OR name=? ORDER BY id=? DESC LIMIT 1", (ref, ref, ref)
+            ).fetchone()
+        if not row:
+            raise NotFound(ref)
+        return self._pipeline_row(row)
+
+    def list_pipelines(self) -> list[dict]:
+        with self._reader() as conn:
+            rows = conn.execute("SELECT * FROM pipelines ORDER BY name").fetchall()
+        return [self._pipeline_row(r) for r in rows]
+
+    def delete_pipeline(self, pipeline_id: str) -> None:
+        with self._tx() as c:
+            if c.execute("DELETE FROM pipelines WHERE id=?", (pipeline_id,)).rowcount == 0:
+                raise NotFound(pipeline_id)
+
+    def pipelines_using_job(self, job_id: str) -> list[str]:
+        """Names of the pipelines with a task that runs ``job_id``."""
+        with self._reader() as conn:
+            rows = conn.execute(
+                "SELECT p.name FROM pipelines p WHERE EXISTS ("
+                " SELECT 1 FROM json_each(p.definition, '$.tasks') t WHERE json_extract(t.value, '$.job_id')=?)"
+                " ORDER BY p.name",
+                (job_id,),
+            ).fetchall()
+        return [r["name"] for r in rows]
+
+    def due_pipelines(self, now: datetime) -> list[dict]:
+        with self._reader() as conn:
+            rows = conn.execute(
+                "SELECT * FROM pipelines WHERE next_run_at IS NOT NULL AND next_run_at<=? ORDER BY next_run_at", (iso(now),)
+            ).fetchall()
+        return [self._pipeline_row(r) for r in rows]
+
+    def advance_pipeline_schedule(self, pipeline_id: str, expected_next_run_at: Optional[str], next_schedule: dict) -> bool:
+        """Compare-and-set a pipeline's schedule after its due ticks were planned (as ``trigger_schedule`` does for jobs)."""
+        with self._tx() as c:
+            return bool(
+                c.execute(
+                    "UPDATE pipelines SET definition=json_set(definition, '$.schedule', json(?)), next_run_at=?"
+                    " WHERE id=? AND next_run_at IS ?",
+                    (_dumps(next_schedule), norm_ts(next_schedule.get("next_run_at")), pipeline_id, expected_next_run_at),
+                ).rowcount
+            )
+
+    _PIPELINE_RUN_JSON = ("params", "spec", "tasks")
+
+    @classmethod
+    def _pipeline_run_row(cls, row: sqlite3.Row) -> dict:
+        doc = dict(row)
+        for key in cls._PIPELINE_RUN_JSON:
+            doc[key] = json.loads(doc[key] or "{}")
+        doc["_id"] = doc["id"]
+        doc["domain"] = "prod"
+        return doc
+
+    def insert_pipeline_run(self, doc: dict) -> None:
+        cols = [
+            "id", "pipeline_id", "pipeline_name", "status", "trigger", "params", "tick_ts", "execution_date",
+            "created_ts", "started_ts", "finished_ts", "rerun_count", "spec", "tasks",
+        ]  # fmt: skip
+        values = [_dumps(doc[k]) if k in self._PIPELINE_RUN_JSON else doc.get(k) for k in cols]
+        with self._tx() as c:
+            c.execute(f"INSERT INTO pipeline_runs ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", values)
+
+    def update_pipeline_run(self, pipeline_run_id: str, fields: dict) -> None:
+        """Set columns of a pipeline run. Callers serialise updates through ``self.lock``."""
+        names = list(fields)
+        values = [_dumps(fields[k]) if k in self._PIPELINE_RUN_JSON else fields[k] for k in names]
+        with self._tx() as c:
+            c.execute(
+                f"UPDATE pipeline_runs SET {', '.join(f'{n}=?' for n in names)} WHERE id=?", (*values, pipeline_run_id)
+            )
+
+    def get_pipeline_run(self, pipeline_run_id: str) -> dict:
+        with self._reader() as conn:
+            row = conn.execute("SELECT * FROM pipeline_runs WHERE id=?", (pipeline_run_id,)).fetchone()
+        if not row:
+            raise NotFound(pipeline_run_id)
+        return self._pipeline_run_row(row)
+
+    def list_pipeline_runs(
+        self, pipeline_id: Optional[str] = None, status: Optional[str] = None, limit: int = 50, oldest_first: bool = False
+    ) -> list[dict]:
+        clauses, args = [], []
+        if pipeline_id:
+            clauses.append("pipeline_id=?")
+            args.append(pipeline_id)
+        if status:
+            clauses.append("status=?")
+            args.append(status)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        order = "ASC" if oldest_first else "DESC"
+        with self._reader() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM pipeline_runs{where} ORDER BY created_ts {order}, rowid {order} LIMIT ?", (*args, limit)
+            ).fetchall()
+        return [self._pipeline_run_row(r) for r in rows]
+
+    def count_pipeline_runs(self, pipeline_id: str, status: str) -> int:
+        with self._reader() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM pipeline_runs WHERE pipeline_id=? AND status=?", (pipeline_id, status)
+            ).fetchone()[0]
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Held around a read-modify-write of a pipeline run so the daemon's threads never interleave one."""
+        return self._lock
 
     def recover_orphans(self, reason: str = "lost: daemon restarted while the run was active") -> list[dict]:
         """Fail runs left dispatched/running with no live owner; returns the runs that were changed."""

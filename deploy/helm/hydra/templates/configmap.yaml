@@ -6,6 +6,16 @@ metadata:
     {{- include "hydra.labels" . | nindent 4 }}
 data:
   REDIS_URL: {{ include "hydra.redis.url" . | quote }}
-  MONGO_URL: {{ include "hydra.mongodb.url" . | quote }}
+  # MONGO_URL lives in the chart Secret: it carries the MongoDB credentials.
   MONGO_DB: {{ .Values.mongodb.database | quote }}
   SCHEDULER_HEARTBEAT_TTL: {{ .Values.scheduler.heartbeatTtl | quote }}
+  {{- if and (not .Values.redis.enabled) .Values.externalRedis.username }}
+  REDIS_USERNAME: {{ .Values.externalRedis.username | quote }}
+  {{- end }}
+  {{- if .Values.metrics.public }}
+  HYDRA_METRICS_PUBLIC: "true"
+  {{- end }}
+  {{- if .Values.authProxy.enabled }}
+  # Set by the login proxy (never taken from the browser); logged as the user on changes and stored on manual runs.
+  HYDRA_TRUSTED_USER_HEADER: {{ include "hydra.authProxy.userHeader" . | quote }}
+  {{- end }}

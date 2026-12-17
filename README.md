@@ -18,6 +18,7 @@
 |---|---|
 | **Executors** | `shell`, `python`, `batch`, `powershell`, `sql` (Postgres/MySQL/MSSQL/Oracle/MongoDB), `http` (REST/webhooks), `external`, `sensor` (poll HTTP/SQL until a condition is met) |
 | **Scheduling** | Immediate, cron (with timezone), interval — with optional `start_at`/`end_at` windows |
+| **Pipelines** | Multi-task pipelines with fan-in, trigger rules, a shared run date, values passed between tasks, reruns and backfills |
 | **Source Provisioning** | Git clone (PAT auth, sparse checkout), local `copy`, SSH `rsync` |
 | **AI Assistance** | Natural-language job generation, run failure analysis, run-diff root-cause diagnosis, and duration prediction via Google Gemini or OpenAI — plus a canned, LLM-free "Investigate" sweep for common ops questions |
 | **Multi-Domain** | Full tenant isolation with per-domain tokens and Redis ACL scoping |
@@ -25,7 +26,7 @@
 | **Reliability** | Retries with delay, timeout enforcement, failover requeue, dependency graph (`depends_on`) |
 | **Alerting** | On-failure webhooks and SMTP email alerts (domain-scoped credentials) |
 | **Security** | Domain-scoped tokens, encrypted credential store, per-domain Redis ACL, Linux user impersonation, Kerberos pre-auth |
-| **Observability** | Real-time SSE log streaming, Gantt/concurrency timeline, worker metrics trends, operational event history |
+| **Observability** | Real-time SSE log streaming, Gantt/concurrency timeline, worker metrics trends, operational event history, Prometheus metrics with a sample Grafana dashboard ([docs/metrics.md](docs/metrics.md)) |
 | **Deployment** | Docker Compose (single/multi worker pool), Kubernetes Helm chart, Windows Task Scheduler/Service, Redis Sentinel HA |
 
 ---
@@ -393,8 +394,9 @@ Target specific workers using the `affinity` block:
 - **Retries** with configurable delay: `max_retries`, `retry_delay_seconds`
 - **Timeout** enforcement per job
 - **Concurrency control**: `MAX_CONCURRENCY` per worker; `bypass_concurrency` for priority jobs
-- **Failover**: scheduler requeues jobs from offline workers automatically
+- **Failover**: when a worker goes offline, jobs it had not started are requeued and started runs end `failed`, so each job's `max_retries` decides whether it runs again
 - **Dependency graph**: `depends_on` list; `GET /jobs/{job_id}/graph` returns full upstream/downstream graph
+- **Pipelines**: a separate YAML file of tasks and edges; each trigger makes one pipeline run that starts a task once its upstream tasks finished (trigger rules such as `all_success` and `all_done`), shares one run date and params, passes small values downstream, and reruns just the failed part. See [docs/pipelines.md](docs/pipelines.md)
 - **Completion criteria**: match on exit codes, stdout/stderr contains/not-contains
 
 ---
@@ -454,6 +456,11 @@ registry.
 helm install hydra deploy/helm/hydra -n hydra --create-namespace \
   --set ui.apiBaseUrl=http://localhost:8000
 ```
+
+The chart can also scale worker pools on the queue with KEDA, down to zero
+([docs/metrics.md](docs/metrics.md)), and put an oauth2-proxy sign-in in front of
+the UI and API that records who changed or ran what
+([docs/login-proxy.md](docs/login-proxy.md)).
 
 ---
 
@@ -576,6 +583,7 @@ worker_metrics:<domain>:<worker_id>:history
 run_events:<domain>
 worker_ops:<domain>:<worker_id>
 log_stream:<domain>:<run_id>*
+hydra:metrics:v1
 ```
 
 ---

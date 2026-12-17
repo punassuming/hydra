@@ -59,7 +59,7 @@ spec:
             # Must be reachable from the BROWSER, not just from in-cluster —
             # see the comment on ui.apiBaseUrl in values.yaml.
             - name: HYDRA_API_BASE_URL
-              value: {{ .Values.ui.apiBaseUrl | quote }}
+              value: {{ include "hydra.ui.apiBaseUrl" . | quote }}
           resources:
             {{- toYaml .Values.ui.resources | nindent 12 }}
           readinessProbe:

@@ -5,6 +5,12 @@ metadata:
   name: {{ include "hydra.scheduler.fullname" . }}
   labels:
     {{- include "hydra.componentLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+  {{- if .Values.metrics.public }}
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/path: /metrics
+    prometheus.io/port: "8000"
+  {{- end }}
 spec:
   type: {{ .Values.scheduler.service.type }}
   selector:
@@ -59,8 +65,12 @@ spec:
                 name: {{ include "hydra.configMapName" . }}
             - secretRef:
                 name: {{ include "hydra.secretName" . }}
-          {{- if or (eq .Values.scheduler.mode "separated") .Values.demoMode.enabled .Values.scheduler.extraEnv }}
+          {{- $datastoreEnv := include "hydra.datastoreEnv" . }}
+          {{- if or (eq .Values.scheduler.mode "separated") .Values.demoMode.enabled .Values.scheduler.extraEnv $datastoreEnv }}
           env:
+            {{- with $datastoreEnv }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
             {{- if eq .Values.scheduler.mode "separated" }}
             # API-only: background loops run in the separate orchestrator
             # Deployment below. GET /health/orchestration reports whether
@@ -146,6 +156,9 @@ spec:
           env:
             - name: HYDRA_MODE
               value: "orchestrator"
+            {{- with include "hydra.datastoreEnv" . }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
           resources:
             {{- toYaml .Values.orchestrator.resources | nindent 12 }}
           # No HTTP server in this process; liveness is checked via the
