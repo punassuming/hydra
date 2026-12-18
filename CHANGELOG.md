@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.1](https://github.com/punassuming/hydra/compare/v0.4.0...v0.4.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **go-worker:** keep all output when log streaming is slow ([acdfd99](https://github.com/punassuming/hydra/commit/acdfd99943b942a66f9faa75ac29e77b3a0e5fdd))
+* **go-worker:** keep all output when log streaming is slow ([6f07fc9](https://github.com/punassuming/hydra/commit/6f07fc9303c8ce786dc79aa34a9dfd20ead486da))
+* **go-worker:** keep long output lines and stop promptly on timeout or kill ([3da1e60](https://github.com/punassuming/hydra/commit/3da1e60d55eb74f649626e8aa515d030872b0971))
+* **go-worker:** long output lines, prompt timeout and kill, no retry after kill ([b0ea281](https://github.com/punassuming/hydra/commit/b0ea281cc82b500d2b10ccdf51864ec75a0999df))
+* **go-worker:** stop retrying killed runs and dead-letter unreadable envelopes ([4bae356](https://github.com/punassuming/hydra/commit/4bae356207a86d18d358c96b46a70918b108895d))
+
 ## [0.4.0](https://github.com/punassuming/hydra/compare/v0.3.0...v0.4.0) (2026-12-17)
 
 
