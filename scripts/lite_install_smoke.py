@@ -4,6 +4,9 @@
 Proves the lean dependency set is enough (and that Redis/MongoDB/AI SDKs are not dragged in):
 
     uv run python scripts/lite_install_smoke.py            # builds a temp venv with `uv`
+
+Set HYDRA_SMOKE_WHEEL to a directory holding a built wheel (``uv build`` puts it in dist/) to install that wheel
+instead of the source tree, as a user would.
 """
 
 from __future__ import annotations
@@ -36,7 +39,9 @@ def main() -> int:
     run([uv, "venv", str(venv)])
     py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     had_build = (ROOT / "build").exists()
-    run([uv, "pip", "install", "--python", str(py), str(ROOT)])
+    wheel_dir = os.environ.get("HYDRA_SMOKE_WHEEL")
+    target = str(sorted(Path(wheel_dir).glob("*.whl"))[-1]) if wheel_dir else str(ROOT)
+    run([uv, "pip", "install", "--python", str(py), target])
     if not had_build:  # setuptools leaves build/ in the source tree
         shutil.rmtree(ROOT / "build", ignore_errors=True)
     present = json.loads(

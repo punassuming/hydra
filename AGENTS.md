@@ -351,6 +351,7 @@ The worker will clone the repo to a temporary directory, switch to `path` (if pr
 *   **Location:** `scheduler/` and `worker/`
 *   **Style:** Adheres to standard Python 3.13 practices. Type hints are encouraged. All datetime values use timezone-aware UTC (`datetime.now(timezone.utc)`).
 *   **Linting:** Run `uv run ruff check .`; match existing 4-space indentation and type-hint style.
+*   **Windows:** most of this code is written on Linux, and Windows CI (`.github/workflows/windows.yml`) is where that shows. Always pass `encoding=` to `open`, `read_text`/`write_text`, text-mode temp files and `subprocess` calls with `text=True` (Windows otherwise uses the ANSI code page); write script files as bytes with the line endings their interpreter expects; keep POSIX-only calls (`signal.SIGKILL`, `os.killpg`, `start_new_session`, `fcntl`, `/tmp`...) inside a platform branch with a Windows path next to it and mark the line `# portable-ok: <reason>` (`scripts/check_portability.py` runs in the lint job; CI also runs tests with `PYTHONWARNDEFAULTENCODING=1`, which `pytest.ini` turns into errors for our packages). A test that skips on Windows must be listed with a reason in `tests/windows_skips.txt`, or Windows CI fails. Lite tests scale every wait by `TIME_SCALE` (3x on Windows) in `tests/lite/conftest.py`; use `wait_for`, `scaled`, `hard_kill` and `pid_alive` there rather than fixed sleeps or `os.kill(pid, 0)` (which kills the process on Windows).
 
 ### Frontend (React)
 

@@ -1,0 +1,123 @@
+name: Windows
+
+# Everything Hydra promises on Windows, in one place: the lite edition, hydra-ctl, the Python worker and the Windows
+# Task Scheduler integration. Most of the code is written on Linux, so this workflow is where Linux assumptions show
+# up: the full Python suite with text-encoding mistakes turned into errors, a check that no new test quietly skips
+# on Windows, a clean install of the wheel, and a real lite daemon with bash, cmd and PowerShell jobs.
+# A weekly run repeats the timing-sensitive lite tests to find flaky ones before they fail a pull request.
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC: flake hunt
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    # Same job names as the Windows legs that used to live in python-ci.yml, so existing required checks still match.
+    name: Python ${{ matrix.python-version }} on windows-latest
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install uv==0.5.13
+          uv sync --frozen --dev --all-extras
+
+      - name: Host facts (code pages, shells)
+        shell: pwsh
+        run: |
+          python -c "import locale, sys; print('python', sys.version); print('preferred encoding', locale.getpreferredencoding(False)); print('stdout', sys.stdout.encoding)"
+          chcp
+          Get-Command bash, pwsh, powershell, cmd -ErrorAction SilentlyContinue | Format-Table Name, Source -AutoSize
+          Measure-Command { bash -c true } | ForEach-Object { "bash -c true:  {0:N2}s" -f $_.TotalSeconds }
+          Measure-Command { bash -l -c true } | ForEach-Object { "bash -l -c true: {0:N2}s" -f $_.TotalSeconds }
+
+      - name: Run tests
+        env:
+          # Text I/O without an explicit encoding in Hydra's own code fails the run (pytest.ini turns the
+          # EncodingWarning into an error): on Windows it would silently use the ANSI code page.
+          PYTHONWARNDEFAULTENCODING: "1"
+        run: >
+          uv run --frozen pytest tests/ --ignore=tests/test_end_to_end.py -v -rfE
+          --basetemp="${{ runner.temp }}/pytest" --junitxml="${{ runner.temp }}/junit.xml"
+
+      - name: Summarise failures and check Windows skips
+        if: always()
+        run: >
+          uv run --frozen python scripts/ci_test_report.py "${{ runner.temp }}/junit.xml"
+          --skip-allowlist tests/windows_skips.txt --title "Python ${{ matrix.python-version }} on Windows"
+
+  smoke:
+    name: Wheel install and lite daemon on Windows
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        run: python -m pip install uv==0.5.13
+
+      - name: Build the wheel
+        run: uv build
+
+      - name: Lean install of the wheel runs a job through lite
+        env:
+          HYDRA_SMOKE_WHEEL: dist
+        run: python scripts/lite_install_smoke.py
+
+      - name: Real daemon, real workers, bash/cmd/PowerShell/Python jobs, stop and Task Scheduler
+        run: python scripts/windows_smoke.py
+
+  flake-hunt:
+    name: Repeat timing-sensitive lite tests on Windows
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install uv==0.5.13
+          uv sync --frozen --dev --all-extras
+      - name: Run the lite tests five times
+        shell: bash
+        run: |
+          status=0
+          for i in 1 2 3 4 5; do
+            uv run --frozen pytest tests/lite -q -p no:cacheprovider \
+              --basetemp="$RUNNER_TEMP/pytest-$i" --junitxml="$RUNNER_TEMP/junit-$i.xml" || status=1
+            uv run --frozen python scripts/ci_test_report.py "$RUNNER_TEMP/junit-$i.xml" --title "Lite tests, pass $i" || true
+          done
+          exit $status
