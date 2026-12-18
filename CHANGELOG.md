@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.0](https://github.com/punassuming/hydra/compare/v0.4.1...v0.5.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **go-worker:** Go workers no longer run python or sql jobs or SQL sensors. Pools that relied on a Go worker for these need a Python worker; until one is online, such jobs stay pending.
+
+### Features
+
+* **go-worker:** leave python and SQL jobs to Python workers ([ea56eff](https://github.com/punassuming/hydra/commit/ea56eff0e68982d089834efab4133356a9d56951))
+
+
+### Bug Fixes
+
+* **scheduler:** always require a job's own executor type when matching workers ([8000b25](https://github.com/punassuming/hydra/commit/8000b25a1c496ff2be7faf867f07dc12a233b16f))
+
 ## [0.4.1](https://github.com/punassuming/hydra/compare/v0.4.0...v0.4.1) (2026-12-18)
 
 
