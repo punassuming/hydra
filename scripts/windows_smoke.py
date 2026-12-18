@@ -195,8 +195,27 @@ def check_service(venv: Path, base: Path) -> None:
     }
     sh([str(ctl), "lite", "service", "install", "--data-dir", str(data), "--port", str(port)], env=env)
     try:
-        if not wait(lambda: api.healthy(), 120, "the Task Scheduler daemon to answer"):
-            return
+        try:
+            wait(lambda: api.healthy(), 120, "the Task Scheduler daemon to answer")
+        except SystemExit:
+            status = subprocess.run(
+                [str(ctl), "lite", "service", "status", "-o", "json"],
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            log(f"service status: {status.stdout.strip()} {status.stderr.strip()}")
+            info = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "Get-ScheduledTask -TaskPath '\\Hydra\\' | Format-List *; "
+                 "Get-ScheduledTaskInfo -TaskPath '\\Hydra\\' -TaskName Daemon | Format-List *; whoami; query user"],
+                capture_output=True, encoding="utf-8", errors="replace",
+            )  # fmt: skip
+            log(info.stdout + info.stderr)
+            daemon_log = data / "daemon.log"
+            if daemon_log.exists():
+                log(daemon_log.read_text(encoding="utf-8", errors="replace")[-3000:])
+            raise
         log(f"ok   service: daemon answers on port {port} with data dir {data}")
         run = api.run_job("svc-python", {"type": "python", "code": f"print('svc {TEXT}')"})
         if run["status"] != "success" or f"svc {TEXT}" not in (run.get("stdout") or ""):
