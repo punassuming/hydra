@@ -3,6 +3,8 @@ package executor
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -517,14 +519,28 @@ func TestDetectCapabilities_SQLIncludedWhenImportSucceeds(t *testing.T) {
 // it), and for an "-c ..." probe it exits 0 if importSucceeds is true, 1
 // otherwise — deterministic stand-in for sqlalchemyImportable()'s subprocess
 // check without needing a real Python/sqlalchemy install in the test env.
+//
+// On Windows a shebang script can't be started directly, so the stand-in is a
+// .bat file with the same behaviour (Windows starts .bat files through cmd).
 func writeFakePythonScript(t *testing.T, importSucceeds bool) string {
 	t.Helper()
 	dir := t.TempDir()
-	path := dir + "/fake-python3"
 	exitCode := "1"
 	if importSucceeds {
 		exitCode = "0"
 	}
+	if runtime.GOOS == "windows" {
+		path := filepath.Join(dir, "fake-python3.bat")
+		script := "@echo off\r\n" +
+			"if \"%~1\"==\"--version\" exit /b 0\r\n" +
+			"if \"%~1\"==\"-c\" exit /b " + exitCode + "\r\n" +
+			"exit /b 0\r\n"
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatalf("failed to write fake python script: %v", err)
+		}
+		return path
+	}
+	path := dir + "/fake-python3"
 	script := "#!/bin/sh\n" +
 		"case \"$1\" in\n" +
 		"  --version) exit 0;;\n" +
