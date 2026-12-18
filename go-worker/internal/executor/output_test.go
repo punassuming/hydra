@@ -15,13 +15,13 @@ import (
 func TestLineWriter_SplitsAcrossWrites(t *testing.T) {
 	var buf strings.Builder
 	var seen []string
-	lw := &lineWriter{buf: &buf, cb: func(line string) { seen = append(seen, line) }}
+	lw := newLineWriter(&buf, func(line string) { seen = append(seen, line) })
 	for _, chunk := range []string{"he", "llo\nwor", "ld\n\nlast"} {
 		if n, err := lw.Write([]byte(chunk)); err != nil || n != len(chunk) {
 			t.Fatalf("Write(%q) = %d, %v", chunk, n, err)
 		}
 	}
-	lw.flush()
+	lw.finish()
 	want := []string{"hello", "world", "", "last"}
 	if strings.Join(seen, "|") != strings.Join(want, "|") {
 		t.Errorf("lines = %q, want %q", seen, want)
@@ -34,9 +34,9 @@ func TestLineWriter_SplitsAcrossWrites(t *testing.T) {
 func TestLineWriter_DropsCarriageReturn(t *testing.T) {
 	var buf strings.Builder
 	var seen []string
-	lw := &lineWriter{buf: &buf, cb: func(line string) { seen = append(seen, line) }}
+	lw := newLineWriter(&buf, func(line string) { seen = append(seen, line) })
 	_, _ = lw.Write([]byte("one\r\ntwo\r\n"))
-	lw.flush()
+	lw.finish()
 	if strings.Join(seen, "|") != "one|two" || buf.String() != "one\ntwo\n" {
 		t.Errorf("lines = %q, buffer = %q", seen, buf.String())
 	}
@@ -46,7 +46,7 @@ func TestLineWriter_NoLineLengthLimit(t *testing.T) {
 	long := strings.Repeat("x", 5*1024*1024)
 	var buf strings.Builder
 	var seen []string
-	lw := &lineWriter{buf: &buf, cb: func(line string) { seen = append(seen, line) }}
+	lw := newLineWriter(&buf, func(line string) { seen = append(seen, line) })
 	// Write in pieces, as a pipe would deliver it.
 	data := "ok\n" + long + "\nafter\n"
 	for len(data) > 0 {
@@ -57,7 +57,7 @@ func TestLineWriter_NoLineLengthLimit(t *testing.T) {
 		_, _ = lw.Write([]byte(data[:n]))
 		data = data[n:]
 	}
-	lw.flush()
+	lw.finish()
 	if len(seen) != 3 || seen[0] != "ok" || len(seen[1]) != len(long) || seen[2] != "after" {
 		t.Fatalf("got %d lines (middle %d bytes), want ok, a %d byte line, after", len(seen), len(seen[1]), len(long))
 	}
@@ -69,13 +69,14 @@ func TestLineWriter_NoLineLengthLimit(t *testing.T) {
 func TestLineWriter_ContainsCallbackPanic(t *testing.T) {
 	var buf strings.Builder
 	var seen []string
-	lw := &lineWriter{buf: &buf, cb: func(line string) {
+	lw := newLineWriter(&buf, func(line string) {
 		seen = append(seen, line)
 		if line == "a" {
 			panic("callback blew up")
 		}
-	}}
+	})
 	_, _ = lw.Write([]byte("a\nb\nc\n"))
+	lw.finish()
 	if got := buf.String(); got != "a\nb\nc\n" {
 		t.Errorf("buffer = %q, want all lines captured despite the panic", got)
 	}
@@ -167,5 +168,34 @@ func TestExecShell_BackgroundChildDoesNotHoldTheResult(t *testing.T) {
 	}
 	if elapsed > stopBound {
 		t.Errorf("run ended after %s; it waited for the background process", elapsed)
+	}
+}
+
+func TestRunCommand_SlowCallbackKeepsAllOutput(t *testing.T) {
+	// The worker's line callbacks make Redis calls, so they can be slow. A
+	// slow callback must not hold up reading the pipe: otherwise the 1 s
+	// pipe wait runs out while the job's own output is still buffered, and
+	// a successful run loses its last lines.
+	script := "head -c 60000 /dev/zero | tr '\\0' x | fold -w 100\n"
+	var lines int
+	first := true
+	result := Execute(context.Background(), shellEnvelope("slow-callback", script, 0), func(string) {
+		if first {
+			first = false
+			time.Sleep(2 * time.Second)
+		}
+		lines++
+	}, nil)
+	if result.ReturnCode != 0 {
+		t.Fatalf("rc = %d, stderr = %s", result.ReturnCode, result.Stderr)
+	}
+	if got := strings.Count(result.Stdout, "x"); got != 60000 {
+		t.Errorf("stdout holds %d of 60000 bytes", got)
+	}
+	if lines != 600 {
+		t.Errorf("callback saw %d of 600 lines", lines)
+	}
+	if strings.Contains(result.Stderr, "stopped reading output") {
+		t.Errorf("stderr blames a background process that doesn't exist: %q", result.Stderr)
 	}
 }
