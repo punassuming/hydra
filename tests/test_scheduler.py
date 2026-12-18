@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from scheduler.api.jobs import _build_dependency_graph, _validate_job_definition
 from scheduler.models.executor import PythonExecutor, ShellExecutor
 from scheduler.models.job_definition import Affinity, JobDefinition, ScheduleConfig
@@ -1073,6 +1075,45 @@ def test_normalize_affinity_sql_sensor_end_to_end_with_passes_affinity():
     normalized = normalize_affinity(job)
     assert passes_affinity(normalized, worker_with_sql)
     assert not passes_affinity(normalized, worker_sensor_only)
+
+
+def test_normalize_affinity_adds_the_jobs_own_type_to_an_explicit_list():
+    """An explicit executor_types list that leaves out the job's own type gets it added, so a python job pinned to
+    ["shell"] can't be sent to a worker that has no python executor (the Go worker)."""
+    job = {"executor": {"type": "python", "code": "print(1)"}, "affinity": {"executor_types": ["shell"]}}
+    normalized = normalize_affinity(job)
+    assert normalized["affinity"]["executor_types"] == ["shell", "python"]
+    assert job["affinity"]["executor_types"] == ["shell"]  # not mutated
+
+
+def test_normalize_affinity_adds_sql_to_an_explicit_sql_sensor_list():
+    job = {"executor": {"type": "sensor", "sensor_type": "sql"}, "affinity": {"executor_types": ["sensor"]}}
+    assert normalize_affinity(job)["affinity"]["executor_types"] == ["sensor", "sql"]
+
+
+def test_normalize_affinity_leaves_a_complete_list_alone():
+    """Nothing to add (case-insensitive): the job comes back as it is."""
+    job = {"executor": {"type": "python"}, "affinity": {"executor_types": ["Python", "sql"]}}
+    assert normalize_affinity(job) is job
+
+
+@pytest.mark.parametrize(
+    "executor",
+    [
+        {"type": "python", "code": "print(1)"},
+        {"type": "sql", "query": "SELECT 1"},
+        {"type": "sensor", "sensor_type": "sql", "target": "SELECT 1"},
+    ],
+)
+def test_python_and_sql_jobs_never_match_a_go_worker(executor):
+    """The Go worker advertises neither python nor sql, so these jobs only ever match Python workers."""
+    base = {"os": "linux", "tags": [], "allowed_users": [], "hostname": "", "subnet": "", "deployment_type": ""}
+    go = {**base, "capabilities": ["shell", "external", "http", "sensor"]}
+    py = {**base, "capabilities": ["shell", "external", "python", "sql", "http", "sensor"]}
+    for affinity in ({}, {"executor_types": ["shell"]}):
+        job = normalize_affinity({"user": "alice", "executor": executor, "affinity": affinity})
+        assert not passes_affinity(job, go)
+        assert passes_affinity(job, py)
 
 
 def test_failover_requeues_running_job_with_its_own_priority():

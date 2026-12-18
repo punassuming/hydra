@@ -144,6 +144,69 @@ def test_no_eligible_worker_puts_the_run_back_and_counts_the_miss(env):
     assert db.job_runs.find_one({"_id": run_id})["no_worker_count"] == 1
 
 
+GO_CAPS = ["shell", "external", "http", "sensor"]  # what the Go worker advertises: never python or sql
+PY_CAPS = ["shell", "external", "python", "sql", "http", "sensor"]
+
+
+def go_worker(wid="go1"):
+    return {**worker(wid), "capabilities": list(GO_CAPS)}
+
+
+def py_worker(wid="py1"):
+    return {**worker(wid), "capabilities": list(PY_CAPS)}
+
+
+@pytest.mark.parametrize(
+    "executor,affinity",
+    [
+        ({"type": "python", "code": "print(1)"}, {}),
+        ({"type": "sql", "query": "SELECT 1"}, {}),
+        ({"type": "sensor", "sensor_type": "sql", "target": "SELECT 1"}, {}),
+        # A hand-written executor_types list that leaves out the job's own type must not let it through.
+        ({"type": "python", "code": "print(1)"}, {"executor_types": ["shell"]}),
+        ({"type": "sql", "query": "SELECT 1"}, {"executor_types": ["shell"]}),
+    ],
+)
+def test_python_and_sql_runs_stay_pending_with_only_go_workers(env, executor, affinity):
+    r, db = env
+    job = make_job(executor=executor, affinity=affinity)
+    db.job_definitions = FakeMongo(jobs=[job]).job_definitions
+    run_id = run_queue.enqueue_run(r, db, job, reason="manual_run")
+    dispatch_once(r, db, [go_worker()])
+    assert envelopes(r, "go1") == []
+    assert r.zscore("job_queue:prod:pending", run_id) is not None
+    doc = db.job_runs.find_one({"_id": run_id})
+    assert doc["status"] == "pending" and doc["no_worker_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "executor",
+    [{"type": "python", "code": "print(1)"}, {"type": "sql", "query": "SELECT 1"}, {"type": "sensor", "sensor_type": "sql"}],
+)
+def test_python_and_sql_runs_go_to_the_python_worker_in_a_mixed_pool(env, executor):
+    r, db = env
+    job = make_job(executor=executor)
+    db.job_definitions = FakeMongo(jobs=[job]).job_definitions
+    run_id = run_queue.enqueue_run(r, db, job, reason="manual_run")
+    dispatch_once(r, db, [go_worker(), py_worker()])
+    assert envelopes(r, "go1") == []
+    [env_] = envelopes(r, "py1")
+    assert env_["run_id"] == run_id
+
+
+@pytest.mark.parametrize(
+    "executor", [{"type": "shell", "script": "echo hi"}, {"type": "sensor", "sensor_type": "http", "target": "http://x"}]
+)
+def test_shell_and_http_sensor_runs_still_go_to_a_go_worker(env, executor):
+    r, db = env
+    job = make_job(executor=executor)
+    db.job_definitions = FakeMongo(jobs=[job]).job_definitions
+    run_id = run_queue.enqueue_run(r, db, job, reason="manual_run")
+    dispatch_once(r, db, [go_worker()])
+    [env_] = envelopes(r, "go1")
+    assert env_["run_id"] == run_id
+
+
 def test_overlap_queue_holds_a_run_while_another_run_of_the_job_is_active(env):
     r, db = env
     db.job_definitions = FakeMongo(jobs=[make_job(schedule={"overlap_policy": "queue"})]).job_definitions
