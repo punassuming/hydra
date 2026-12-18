@@ -219,3 +219,16 @@ def test_register_script_splits_a_quoted_program_from_its_arguments():
     assert windows_tasks.split_command("python.exe") == ("python.exe", "")
     script = windows_tasks.build_register_script("\\Hydra\\T", '"C:\\Program Files\\Py\\pythonw.exe" -m hydra_lite')
     assert "-Execute 'C:\\Program Files\\Py\\pythonw.exe'" in script and "-Argument '-m hydra_lite'" in script
+
+
+def test_windows_install_creates_a_new_data_dir_so_the_task_can_start(monkeypatch, tmp_path):
+    # Task Scheduler fails to start a task whose working directory is missing (0x8007010B), seen on Windows CI.
+    monkeypatch.setattr(windows_tasks, "_IS_WINDOWS", True)
+    monkeypatch.setattr(windows_tasks, "install_task", lambda *a, **k: None)
+    monkeypatch.setattr(windows_tasks, "start_task", lambda *a, **k: None)
+    data_dir = tmp_path / "new data dir"
+    windows.WindowsTaskService().install(ServiceSpec(python="C:\\py\\python.exe", data_dir=str(data_dir)))
+    assert data_dir.is_dir()
+    dry = tmp_path / "dry"
+    windows.WindowsTaskService().install(ServiceSpec(python="C:\\py\\python.exe", data_dir=str(dry)), dry_run=True)
+    assert not dry.exists()  # a dry run changes nothing

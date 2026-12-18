@@ -60,6 +60,9 @@ class WindowsTaskService:
         ]
         if dry_run:
             return actions + ["--- PowerShell ---", script.strip()]
+        # Task Scheduler refuses to start a task whose working directory does not exist (0x8007010B, "the directory
+        # name is invalid"), and a fresh --data-dir only appears once the daemon first runs.
+        Path(working_dir).mkdir(parents=True, exist_ok=True)
         self._call(
             windows_tasks.install_task,
             TASK_NAME,
