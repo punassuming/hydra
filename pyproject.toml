@@ -24,7 +24,7 @@ sql = [
 ]
 # Everything the full (Redis + MongoDB) edition imports: the scheduler API, orchestrator and Python worker.
 full = [
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
     "google-genai>=2.28.0",
     "openai==3.60.0",
     "pymongo==4.20.2",
