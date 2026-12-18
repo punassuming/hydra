@@ -164,6 +164,23 @@ def _ps_escape(value: str) -> str:
     return value.replace("'", "''")
 
 
+def split_command(command: str) -> tuple[str, str]:
+    """Split a command line into the program and the rest, honouring a quoted program path.
+
+    ``"C:\\Program Files\\Python\\python.exe" -m x`` is program ``C:\\Program Files\\Python\\python.exe`` and arguments
+    ``-m x``; a plain split on the first space would register ``"C:\\Program`` as the program.
+    """
+    text = command.strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        if end != -1:
+            return text[1:end], text[end + 1 :].strip()
+    parts = text.split(None, 1)
+    if not parts:
+        return "", ""
+    return parts[0], parts[1] if len(parts) > 1 else ""
+
+
 def build_register_script(
     task_name: str,
     command: str,
@@ -183,10 +200,7 @@ def build_register_script(
     per-user *at log on* trigger, which together with ``run_level="Limited"`` needs no administrator rights;
     ``hidden`` and ``restart_count`` tune the settings for a long-lived background daemon.
     """
-    # Split command into executable + arguments (first token vs the rest).
-    parts = command.split(None, 1)
-    executable = parts[0]
-    arguments = parts[1] if len(parts) > 1 else ""
+    executable, arguments = split_command(command)
 
     if schedule_type == "ONSTART":
         trigger_expr = "New-ScheduledTaskTrigger -AtStartup"

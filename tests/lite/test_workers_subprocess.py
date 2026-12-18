@@ -6,7 +6,7 @@ import sys
 from datetime import timedelta
 
 import pytest
-from conftest import py_job, wait_for
+from conftest import hard_kill, pid_alive, py_job, scaled, wait_for
 
 from hydra_lite.jobs import build_job
 from hydra_lite.loops import reap_workers
@@ -33,7 +33,7 @@ def test_run_executes_in_a_supervised_process(sub_live):
     run_id = _run(api, job, {"P": "7"})
     run = _wait_status(api, run_id, "success", "failed")
     assert run["status"] == "success" and "P=7" in run["stdout"]
-    assert str(os.getpid()) not in run["stdout"].split()[-1]  # ran in a different process than the daemon
+    assert run["stdout"].split()[-1] != str(os.getpid())  # ran in a different process than the daemon
     assert [e["type"] for e in d.store.list_events(run_id)] == ["queued", "dispatched", "started", "success"]
     [w] = api.request("GET", "/workers/")
     assert w["hostname"] and "python" in w["capabilities"] and w["worker_id"].startswith("lite-")
@@ -66,21 +66,20 @@ def test_kill_reaches_a_running_process_via_heartbeat(sub_live):
     assert run["completion_reason"] == "killed by request"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="needs SIGKILL")
 def test_worker_crash_marks_the_run_lost_retries_it_and_the_supervisor_restarts_the_worker(sub_live, tmp_path):
     api, d = sub_live
     marker = tmp_path / "first.txt"
     code = (
         f"import os, time; m = {str(marker)!r}\n"
         "if os.path.exists(m):\n    print('second attempt')\n"
-        "else:\n    open(m, 'w').write('x'); print('first', flush=True); time.sleep(120)\n"
+        "else:\n    open(m, 'w').write('x'); print('first', flush=True); time.sleep(60)\n"
     )
     job = _submit(api, "crashy", code, max_retries=1)
     run_id = _run(api, job)
     _wait_status(api, run_id, "running")
     wait_for(marker.exists)  # the job really started (the marker is how attempt two tells it is a retry)
     [w] = api.request("GET", "/workers/")
-    os.kill(w["pid"], signal.SIGKILL)
+    hard_kill(w["pid"])  # SIGKILL, or TerminateProcess on Windows: either way the worker gets no say
     lost = _wait_status(api, run_id, "failed", timeout=30)
     assert lost["completion_reason"].startswith("lost: worker")
     retry = wait_for(lambda: [r for r in api.request("GET", f"/jobs/{job['_id']}/runs") if r["_id"] != run_id], timeout=15)[0]
@@ -112,7 +111,7 @@ def test_tagged_job_waits_for_a_matching_worker(sub_live):
     run_id = _run(api, job)
     import time
 
-    time.sleep(3)
+    time.sleep(scaled(3))
     assert api.request("GET", f"/runs/{run_id}")["status"] == "pending"
     api.request("POST", "/workers/spawn", body={"count": 1, "tags": ["gpu"]})
     assert "gpu job" in _wait_status(api, run_id, "success", timeout=45)["stdout"]
@@ -206,6 +205,56 @@ def test_sigterm_drains_in_flight_runs_before_the_worker_exits(sub_live):
     os.kill(w["pid"], signal.SIGTERM)
     run = _wait_status(api, run_id, "success", "failed", timeout=30)
     assert run["status"] == "success" and "finished" in run["stdout"]
+
+
+def test_daemon_shutdown_lets_running_jobs_finish_on_every_os(sub_live):
+    """The supervisor asks workers to drain: SIGTERM on POSIX, a stop file on Windows (TerminateProcess has no drain)."""
+    api, d = sub_live
+    job = _submit(api, "drain-all", "import time; print('start', flush=True); time.sleep(4); print('finished')")
+    run_id = _run(api, job)
+    _wait_status(api, run_id, "running")
+    [w] = api.request("GET", "/workers/")
+    d.supervisor.shutdown()  # the HTTP API stays up here, so the worker can still report the run
+    run = _wait_status(api, run_id, "success", "failed", timeout=30)
+    assert run["status"] == "success" and "finished" in run["stdout"]
+    assert not pid_alive(w["pid"])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="POSIX process groups come with worker parity step 3")
+def test_windows_shutdown_past_the_grace_leaves_no_job_process_behind(tmp_path, monkeypatch):
+    """A job that outlives the drain is killed with its whole process tree, not left running on its own."""
+    from conftest import make_config, start_live, stop_live
+
+    from cli._client import HydraClient
+    from hydra_lite.daemon import supervisor as supervisor_module
+    from hydra_lite.daemon.runtime import Daemon
+
+    monkeypatch.setattr(supervisor_module, "STOP_GRACE_SECONDS", 8.0)
+    pid_file = tmp_path / "grandchild.pid"
+    code = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "print('started', flush=True)\n"
+        "time.sleep(300)\n"
+    )
+    d = Daemon(make_config(tmp_path, worker_mode="subprocess", default_workers=1, max_workers=1, heartbeat_ttl=3.0))
+    url, server, thread = start_live(d)
+    try:
+        api = HydraClient(url, token=d.token, timeout=30)
+        wait_for(lambda: any(w["connectivity_status"] == "online" for w in api.request("GET", "/workers/")), timeout=30)
+        run_id = _run(api, _submit(api, "outlives-grace", code))
+        _wait_status(api, run_id, "running")
+        wait_for(pid_file.exists)
+        grandchild = int(pid_file.read_text(encoding="utf-8"))
+        [w] = api.request("GET", "/workers/")
+        d.supervisor.shutdown()
+        assert not pid_alive(w["pid"])
+        wait_for(lambda: not pid_alive(grandchild), timeout=15)
+        run = _wait_status(api, run_id, "success", "failed", timeout=15)
+        assert run["status"] == "failed"
+    finally:
+        stop_live(server, thread)
 
 
 def test_artifact_published_by_a_subprocess_worker_triggers_a_subscriber(sub_live):

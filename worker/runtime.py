@@ -38,6 +38,7 @@ def _resolve_shell(shell: str) -> str:
         configured = _get_shell_path()
         if configured:
             return configured
+        # portable-ok: fallback only when not on Windows
         return shutil.which("bash") or ("bash" if platform.system().lower().startswith("win") else "/bin/bash")
     if normalized in {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}:
         candidates = ("powershell", "pwsh") if normalized.startswith("powershell") else ("pwsh", "powershell")
@@ -93,7 +94,9 @@ def _detect_shells() -> list[str]:
     is_windows = platform.system().lower().startswith("win")
     shell_path = _get_shell_path()
     candidates = {
+        # portable-ok: fallback only when not on Windows
         "bash": [shell_path or ("/bin/bash" if not is_windows else "bash"), "-c", "exit 0"],
+        # portable-ok: the sh probe is skipped on Windows
         "sh": ["/bin/sh", "-c", "exit 0"] if not is_windows else [],
         "cmd": ["cmd", "/c", "exit 0"] if is_windows else [],
         "powershell": ["powershell", "-Command", "exit 0"] if is_windows else [],

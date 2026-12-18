@@ -25,7 +25,6 @@ def test_lock_is_exclusive_and_reusable(tmp_path):
     DaemonLock(path).acquire().release()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="uses SIGKILL")
 def test_lock_dies_with_its_process_so_there_are_no_stale_locks(tmp_path):
     path = tmp_path / "daemon.lock"
     code = (
@@ -105,22 +104,27 @@ def _wait_health(port, proc, timeout=30):
     raise AssertionError("daemon did not come up")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 def test_second_daemon_on_the_same_data_dir_refuses_and_logs_go_to_a_rotating_file(tmp_path):
     port = _free_port()
     first = _daemon(tmp_path, port)
     try:
-        assert _wait_health(port, first)["edition"] == "lite"
+        assert _wait_health(port, first, timeout=90 if sys.platform == "win32" else 30)["edition"] == "lite"
         second = _daemon(tmp_path, _free_port())
-        _, err = second.communicate(timeout=30)
+        _, err = second.communicate(timeout=90)
         assert second.returncode == 3 and "already running" in err
-        log = (tmp_path / "data" / "daemon.log").read_text()
+        log = (tmp_path / "data" / "daemon.log").read_text(encoding="utf-8")
         assert "Uvicorn running" in log or "Application startup complete" in log  # service mode logs to the file
-        first.send_signal(signal.SIGTERM)
-        # uvicorn finishes its graceful shutdown and then re-raises SIGTERM; systemd treats that as a clean stop
-        assert first.wait(timeout=40) in (0, -signal.SIGTERM)
-        assert "Finished server process" in (tmp_path / "data" / "daemon.log").read_text()
-        # after a clean exit the lock is free again
+        if sys.platform == "win32":
+            # No SIGTERM on Windows: a service stop or Task Scheduler "end" is TerminateProcess. The OS lock goes
+            # with the process, so the next start is not blocked by a stale lock.
+            first.terminate()
+            first.wait(timeout=40)
+        else:
+            first.send_signal(signal.SIGTERM)
+            # uvicorn finishes its graceful shutdown and then re-raises SIGTERM; systemd treats that as a clean stop
+            assert first.wait(timeout=40) in (0, -signal.SIGTERM)
+            assert "Finished server process" in (tmp_path / "data" / "daemon.log").read_text(encoding="utf-8")
+        # after the first daemon is gone the lock is free again
         DaemonLock(tmp_path / "data" / "daemon.lock").acquire().release()
     finally:
         if first.poll() is None:
@@ -137,3 +141,32 @@ def test_port_in_use_fails_loudly(tmp_path):
     log = (tmp_path / "data" / "daemon.log").read_text().lower()
     # the OS wording differs (Linux "address already in use", Windows "only one usage of each socket address")
     assert "could not start" in log or "address already in use" in err.lower()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="POSIX: systemd stops the cgroup and workers exit once the daemon is gone")
+def test_windows_workers_and_their_jobs_end_when_the_daemon_is_killed(tmp_path):
+    """A service stop is TerminateProcess on the daemon; its workers and their job processes must not run on alone."""
+    from conftest import pid_alive, wait_for
+
+    port = _free_port()
+    daemon = _daemon(tmp_path, port, {"HYDRA_WORKER_MODE": "subprocess", "HYDRA_DEFAULT_WORKERS": "1"})
+    try:
+        _wait_health(port, daemon, timeout=90)
+        token = (tmp_path / "data" / "token").read_text(encoding="utf-8").strip()
+        api = HydraClient(f"http://127.0.0.1:{port}", token=token, timeout=30)
+        [worker] = wait_for(
+            lambda: [w for w in api.request("GET", "/workers/") if w["connectivity_status"] == "online"], timeout=30
+        )
+        pid_file = tmp_path / "job.pid"
+        code = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(300)"
+        body = {"name": "long", "executor": {"type": "python", "code": code}, "schedule": {"mode": "cron", "cron": "0 0 1 1 *"}}
+        job = api.request("POST", "/jobs/", body=body)
+        api.request("POST", f"/jobs/{job['_id']}/run", body={})
+        wait_for(lambda: pid_file.exists() and pid_file.read_text(encoding="utf-8").strip(), timeout=30)
+        job_pid = int(pid_file.read_text(encoding="utf-8"))
+        daemon.terminate()  # what Stop-ScheduledTask does
+        daemon.wait(timeout=30)
+        wait_for(lambda: not pid_alive(worker["pid"]) and not pid_alive(job_pid), timeout=15)
+    finally:
+        if daemon.poll() is None:
+            daemon.kill()

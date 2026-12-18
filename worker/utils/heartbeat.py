@@ -1,7 +1,7 @@
 import json
 import os
 import platform
-import subprocess
+import tempfile
 import threading
 import time
 from typing import Callable
@@ -13,7 +13,10 @@ from ..redis_client import get_redis
 
 _IS_WINDOWS = platform.system().lower().startswith("win")
 
-HEARTBEAT_FILE = os.getenv("WORKER_HEARTBEAT_FILE", "/tmp/hydra_worker_heartbeat")
+# /tmp does not exist on Windows (it resolves to \\tmp on the current drive), so the file went nowhere there.
+# portable-ok: Windows uses its temp folder
+_DEFAULT_HEARTBEAT_DIR = tempfile.gettempdir() if _IS_WINDOWS else "/tmp"  # noqa: S108 - container liveness probe path
+HEARTBEAT_FILE = os.getenv("WORKER_HEARTBEAT_FILE", os.path.join(_DEFAULT_HEARTBEAT_DIR, "hydra_worker_heartbeat"))
 
 
 def _touch_heartbeat_file() -> None:
@@ -42,6 +45,7 @@ def _collect_process_metrics_linux() -> dict:
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
+        # portable-ok: Linux-only metrics; Windows uses _collect_process_metrics_windows
         status_path = f"/proc/{entry}/status"
         try:
             vm_rss_kb = 0
@@ -60,11 +64,13 @@ def _collect_process_metrics_linux() -> dict:
     load_1m = None
     load_5m = None
     try:
+        # portable-ok: Linux-only metrics; Windows uses _collect_process_metrics_windows
         load_avg = os.getloadavg()
         load_1m = round(float(load_avg[0]), 2)
         load_5m = round(float(load_avg[1]), 2)
     except (AttributeError, OSError):
         try:
+            # portable-ok: Linux-only metrics; Windows uses _collect_process_metrics_windows
             with open("/proc/loadavg", "r", encoding="utf-8") as f:
                 parts = f.read().strip().split()
                 if len(parts) >= 2:
@@ -87,7 +93,7 @@ def _collect_process_metrics_windows() -> dict:
 
     Memory is read via the Win32 GetProcessMemoryInfo API (no subprocess
     overhead).  Process count includes the current process plus any direct
-    child processes (job executors), obtained via a lightweight wmic query.
+    child processes (job executors), counted from a Toolhelp process snapshot.
     Load average is not available on Windows and is reported as None.
     """
     import ctypes
@@ -119,21 +125,8 @@ def _collect_process_metrics_windows() -> dict:
     except Exception:
         pass
 
-    # --- Child process count via wmic ---
-    process_count = 1  # at minimum, ourselves
-    try:
-        pid = os.getpid()
-        result = subprocess.run(
-            ["wmic", "process", "where", f"ParentProcessId={pid}", "get", "ProcessId"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        # Output: header "ProcessId\n" + one line per child PID + trailing blank line
-        child_pids = [line.strip() for line in result.stdout.splitlines() if line.strip().isdigit()]
-        process_count = 1 + len(child_pids)
-    except Exception:
-        pass
+    # --- Child process count via a Toolhelp snapshot (wmic is gone from current Windows releases) ---
+    process_count = 1 + _count_child_processes_windows(os.getpid())
 
     return {
         "process_count": process_count,
@@ -141,6 +134,49 @@ def _collect_process_metrics_windows() -> dict:
         "load_1m": None,
         "load_5m": None,
     }
+
+
+def _count_child_processes_windows(parent_pid: int) -> int:
+    """Number of live processes whose parent is ``parent_pid`` (0 if the snapshot fails)."""
+    import ctypes
+    import ctypes.wintypes
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.wintypes.DWORD),
+            ("cntUsage", ctypes.wintypes.DWORD),
+            ("th32ProcessID", ctypes.wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", ctypes.wintypes.DWORD),
+            ("cntThreads", ctypes.wintypes.DWORD),
+            ("th32ParentProcessID", ctypes.wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.wintypes.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.wintypes.HANDLE
+    invalid = ctypes.wintypes.HANDLE(-1).value
+    try:
+        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snapshot or snapshot == invalid:
+            return 0
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            count = 0
+            ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while ok:
+                if entry.th32ParentProcessID == parent_pid and entry.th32ProcessID != parent_pid:
+                    count += 1
+                ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+            return count
+        finally:
+            kernel32.CloseHandle(snapshot)
+    except Exception:
+        return 0
 
 
 def _collect_process_metrics() -> dict:

@@ -1,0 +1,31 @@
+# Tests that are allowed to skip on Windows CI (checked by scripts/ci_test_report.py in the Windows workflow).
+# Every entry needs a reason. A new Windows skip fails CI until it is added here, so hiding a Windows gap behind a
+# skip is a decision someone writes down. Format: <junit classname>::<test name>; a trailing * matches a prefix.
+
+# Skipped on every OS unless a live deployment / Redis / stress run is configured.
+tests.acceptance.*
+tests.test_redis_integration::*
+tests.lite.test_stress_smoke::*
+
+# Linux by design: systemd user units, /proc/mounts, POSIX file modes.
+tests.lite.test_service::test_systemd_install_status_restart_and_remove
+tests.lite.test_service::test_systemd_dry_run_and_no_start_and_linger
+tests.lite.test_doctor::test_network_filesystems_are_detected_from_the_mount_table
+# Gap: Windows has no file-mode check for the token yet (WINDOWS_AUDIT W6).
+tests.lite.test_doctor::test_world_readable_token_is_a_warning
+
+# No headless browser on the runner.
+tests.lite.test_status_page::test_headless_browser_renders_runs_jobs_workers_and_logs
+
+# SIGTERM drain is POSIX; Windows drains through the stop file, covered by
+# test_daemon_shutdown_lets_running_jobs_finish_on_every_os.
+tests.lite.test_workers_subprocess::test_sigterm_drains_in_flight_runs_before_the_worker_exits
+
+# The local CI runner (developer tool) runs workflow steps through bash.
+tests.test_ci_local::*
+
+# Guards that only mean something off Windows.
+tests.test_worker_bootstrap.TestActionInstall::test_raises_on_non_windows
+tests.test_worker_bootstrap.TestActionRemove::test_raises_on_non_windows
+tests.test_worker_bootstrap.TestRequireWindows::test_raises_on_non_windows
+tests.test_worker_bootstrap.TestRunSchtasksOsGuard::test_run_schtasks_raises_on_non_windows

@@ -1,4 +1,6 @@
+import os
 import socket
+import sys
 import threading
 import time
 
@@ -86,14 +88,60 @@ def proto_client(tmp_path):
         yield c, d
 
 
+# Windows starts a Python process (every job, every lite worker) several times slower than Linux, and virus
+# scanning slows the first run of each new temp file further. Every wait budget in the lite tests is scaled by this
+# factor so the same test is as strict about behaviour and not stricter about speed. HYDRA_TEST_TIME_SCALE overrides.
+TIME_SCALE = float(os.getenv("HYDRA_TEST_TIME_SCALE") or (3.0 if sys.platform == "win32" else 1.0))
+
+
+def scaled(seconds: float) -> float:
+    return seconds * TIME_SCALE
+
+
 def wait_for(predicate, timeout=15.0, interval=0.1):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    """Poll ``predicate`` until it returns something truthy; on timeout say what it last returned."""
+    budget = scaled(timeout)
+    deadline = time.monotonic() + budget
+    value = None
+    while time.monotonic() < deadline:
         value = predicate()
         if value:
             return value
         time.sleep(interval)
-    raise AssertionError("condition not met in time")
+    shown = repr(value)
+    if len(shown) > 1500:
+        shown = shown[:1500] + "..."
+    raise AssertionError(f"condition not met in time ({budget:.0f}s); last value: {shown}")
+
+
+def pid_alive(pid: int) -> bool:
+    """Whether a process is still running, without signalling it (os.kill(pid, 0) kills it on Windows)."""
+    if sys.platform == "win32":
+        import ctypes
+
+        SYNCHRONIZE, QUERY_LIMITED = 0x00100000, 0x1000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(SYNCHRONIZE | QUERY_LIMITED, False, pid)
+        if not handle:
+            return False
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == 0x00000102  # WAIT_TIMEOUT: still running
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def hard_kill(pid: int) -> None:
+    """Kill a process the way a crash would: SIGKILL on POSIX, TerminateProcess on Windows."""
+    import signal
+
+    os.kill(pid, signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL)
 
 
 def py_job(name, code, **extra):

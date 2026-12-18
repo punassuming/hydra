@@ -1,3 +1,5 @@
+import codecs
+import locale
 import os
 import platform
 import subprocess
@@ -7,9 +9,71 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..runtime import _resolve_shell
 
+IS_WINDOWS = platform.system().lower().startswith("win")
 
-def _merged_env(extra: Optional[Dict[str, str]]) -> Dict[str, str]:
+# Job output is read as UTF-8 on every OS. Without an explicit encoding, Python decodes child output with the
+# Windows ANSI code page (cp1252 on English systems), where one byte it can't map killed the reader thread: the
+# rest of the output was lost and the job hung until its timeout.
+DEFAULT_OUTPUT_ENCODING = "utf-8"
+
+
+def resolve_output_encoding(name: Optional[str]) -> str:
+    """Codec used to read a job's output (and to write its script file).
+
+    ``None``/empty means UTF-8. ``"locale"`` is the OS code page (cp1252 and the like on Windows), ``"oem"`` the
+    Windows console code page that cmd.exe and older console tools print in (``"locale"`` elsewhere). Any other
+    value must be a codec name Python knows, such as ``cp1252`` or ``shift_jis``.
+    """
+    value = (name or "").strip().lower()
+    if not value:
+        return DEFAULT_OUTPUT_ENCODING
+    if value == "locale":
+        return locale.getpreferredencoding(False)
+    if value == "oem":
+        return "oem" if IS_WINDOWS else locale.getpreferredencoding(False)
+    return codecs.lookup(value).name
+
+
+def child_env_defaults(encoding: str) -> Dict[str, str]:
+    """Environment that makes common runtimes print in the codec Hydra reads job output with.
+
+    A Python job on Windows otherwise writes to a pipe in the ANSI code page and fails on the first character it
+    can't encode (``print('✓')``). Only set when the host does not already choose.
+    """
+    if codecs.lookup(encoding).name != "utf-8" or "PYTHONIOENCODING" in os.environ:
+        return {}
+    return {"PYTHONIOENCODING": "utf-8"}
+
+
+def kill_process_tree(proc: "subprocess.Popen") -> None:
+    """Kill ``proc`` and, on Windows, the processes it started.
+
+    ``Popen.kill`` is ``TerminateProcess`` on Windows, which leaves a job's own children (the commands a bash or
+    cmd script runs) running and holding the output pipes. ``taskkill /T`` follows the parent chain while the
+    parent is still alive, so it has to come first.
+    """
+    if proc.poll() is not None:
+        return
+    if IS_WINDOWS:
+        try:
+            subprocess.run(  # noqa: S603,S607
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _merged_env(extra: Optional[Dict[str, str]], encoding: str = DEFAULT_OUTPUT_ENCODING) -> Dict[str, str]:
     merged = os.environ.copy()
+    merged.update(child_env_defaults(encoding))
     if extra:
         merged.update({k: str(v) for k, v in extra.items()})
     return merged
@@ -21,17 +85,28 @@ def _run(
     env: Optional[Dict[str, str]],
     workdir: Optional[str],
     timed_out_holder: Optional[Dict[str, bool]] = None,
+    encoding: Optional[str] = None,
 ):
+    codec = resolve_output_encoding(encoding)
+    proc = subprocess.Popen(
+        list(cmd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding=codec,
+        errors="replace",
+        cwd=workdir,
+        env=_merged_env(env, codec),
+    )
     try:
-        proc = subprocess.run(
-            list(cmd),
-            capture_output=True,
-            text=True,
-            timeout=timeout if timeout and timeout > 0 else None,
-            cwd=workdir,
-            env=_merged_env(env),
-        )
+        out, err = proc.communicate(timeout=timeout if timeout and timeout > 0 else None)
     except subprocess.TimeoutExpired as exc:
+        kill_process_tree(proc)
+        try:
+            # On Windows a grandchild that outlived the kill can keep the pipes open: don't wait for it forever.
+            out, err = proc.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            out, err = exc.stdout, exc.stderr
+        exc.stdout, exc.stderr = out, err
         # 124 is a portable, conventional sentinel (matches GNU coreutils'
         # `timeout`), but a normally-exiting command can legitimately return
         # 124 for its own reasons too — so it alone can't reliably tell a
@@ -42,8 +117,16 @@ def _run(
         # callers that only check the return code.
         if timed_out_holder is not None:
             timed_out_holder["timed_out"] = True
-        return 124, exc.stdout or "", exc.stderr or ""
-    return proc.returncode, proc.stdout, proc.stderr
+        return 124, _as_text(exc.stdout, codec), _as_text(exc.stderr, codec)
+    return proc.returncode, out or "", err or ""
+
+
+def _as_text(value, codec: str) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode(codec, errors="replace")
+    return value
 
 
 def _run_with_callbacks(
@@ -55,17 +138,20 @@ def _run_with_callbacks(
     on_stderr: Optional[Callable[[str], None]] = None,
     kill_event: Optional["threading.Event"] = None,
     timed_out_holder: Optional[Dict[str, bool]] = None,
+    encoding: Optional[str] = None,
 ) -> Tuple[int, str, str]:
     """
     Run a command, streaming stdout/stderr via callbacks while still returning full buffers.
     """
+    codec = resolve_output_encoding(encoding)
     proc = subprocess.Popen(
         list(cmd),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding=codec,
+        errors="replace",
         cwd=workdir,
-        env=_merged_env(env),
+        env=_merged_env(env, codec),
     )
     stdout_lines: List[str] = []
     stderr_lines: List[str] = []
@@ -85,6 +171,10 @@ def _run_with_callbacks(
             return
         kill_event.wait()
         try:
+            if IS_WINDOWS:
+                # terminate() is already a hard kill on Windows; take the job's children with it.
+                kill_process_tree(proc)
+                return
             proc.terminate()
             time.sleep(2)
             if proc.poll() is None:
@@ -110,7 +200,7 @@ def _run_with_callbacks(
         proc.wait(timeout=timeout if timeout and timeout > 0 else None)
     except subprocess.TimeoutExpired:
         timed_out = True
-        proc.kill()
+        kill_process_tree(proc)
         proc.wait()
     for t in threads:
         t.join(timeout=1)
@@ -127,6 +217,7 @@ def run_command(
     env: Optional[Dict[str, str]] = None,
     workdir: Optional[str] = None,
     timed_out_holder: Optional[Dict[str, bool]] = None,
+    encoding: Optional[str] = None,
 ) -> Tuple[int, str, str]:
     system = platform.system().lower()
     shell_lc = (shell or "bash").lower()
@@ -148,7 +239,7 @@ def run_command(
     else:
         cmd = [shell_path, "-lc", command]
 
-    return _run(cmd, timeout, env, workdir, timed_out_holder=timed_out_holder)
+    return _run(cmd, timeout, env, workdir, timed_out_holder=timed_out_holder, encoding=encoding)
 
 
 def run_python(
@@ -159,11 +250,12 @@ def run_python(
     env: Optional[Dict[str, str]] = None,
     workdir: Optional[str] = None,
     timed_out_holder: Optional[Dict[str, bool]] = None,
+    encoding: Optional[str] = None,
 ) -> Tuple[int, str, str]:
     cmd = [interpreter, "-c", code]
     if args:
         cmd.extend(args)
-    return _run(cmd, timeout, env, workdir, timed_out_holder=timed_out_holder)
+    return _run(cmd, timeout, env, workdir, timed_out_holder=timed_out_holder, encoding=encoding)
 
 
 def run_external(
@@ -173,8 +265,9 @@ def run_external(
     env: Optional[Dict[str, str]] = None,
     workdir: Optional[str] = None,
     timed_out_holder: Optional[Dict[str, bool]] = None,
+    encoding: Optional[str] = None,
 ) -> Tuple[int, str, str]:
     cmd = [binary]
     if args:
         cmd.extend(args)
-    return _run(cmd, timeout, env, workdir, timed_out_holder=timed_out_holder)
+    return _run(cmd, timeout, env, workdir, timed_out_holder=timed_out_holder, encoding=encoding)

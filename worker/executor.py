@@ -1,6 +1,8 @@
+import codecs
 import json
 import os
 import platform
+import re
 import tempfile
 import time
 from typing import Callable, Dict, Optional, Tuple
@@ -12,10 +14,65 @@ from .runtime import (
 )
 from .utils.copy import fetch_copy_source
 from .utils.git import fetch_git_source
-from .utils.os_exec import _run_with_callbacks, run_external
+from .utils.os_exec import _run_with_callbacks, resolve_output_encoding, run_external
 from .utils.python_env import prepare_python_command
 from .utils.rsync import fetch_rsync_source
 from .utils.workspace_cache import get_workspace_cache
+
+_POWERSHELL_NAMES = {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+
+# PowerShell prints to a pipe in the console's code page unless told otherwise. Hydra reads job output as UTF-8 by
+# default, so a UTF-8 job asks PowerShell to print UTF-8.
+_POWERSHELL_UTF8_PRELUDE = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n"
+)
+
+
+_PS_MUST_COME_FIRST = re.compile(r"^\s*(?:#[^\n]*\n|<#.*?#>|\s)*(?:param\s*\(|\[|using\s)", re.IGNORECASE | re.DOTALL)
+
+
+def _powershell_utf8_prelude(script: str) -> str:
+    """The prelude, or nothing when the script opens with ``param()``/``using``/an attribute, which must come first."""
+    return "" if _PS_MUST_COME_FIRST.match(script) else _POWERSHELL_UTF8_PRELUDE
+
+
+def _is_utf8(codec: str) -> bool:
+    return codec.replace("_", "-").lower() in {"utf-8", "utf8"}
+
+
+def _write_script(text: str, suffix: str, prefix: str, codec: str) -> str:
+    """Write a job's script to a temp file in a way its interpreter reads back exactly.
+
+    Text mode on Windows would turn every newline into CRLF and use the ANSI code page: bash then sees a stray
+    ``\\r`` on every line, Python refuses a non-UTF-8 source file, and characters outside the code page fail to
+    write at all. So scripts are written as bytes we choose:
+
+    - ``.sh`` and ``.py``: UTF-8 (or the job's ``output_encoding``), LF line endings;
+    - ``.ps1``: UTF-8 with a byte order mark (Windows PowerShell 5.1 reads BOM-less scripts in the ANSI code page),
+      CRLF, and a first line that makes PowerShell print UTF-8 (left out when the script must open with
+      ``param()``, ``using`` or an attribute; set ``output_encoding: oem`` for those);
+    - ``.bat``/``.cmd``: CRLF. When a UTF-8 script holds non-ASCII text it starts with ``chcp 65001`` so cmd.exe
+      reads the rest of the file, and prints, as UTF-8.
+    """
+    suffix_lc = suffix.lower()
+    if suffix_lc in {".bat", ".cmd", ".ps1"}:
+        body = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    else:
+        body = text.replace("\r\n", "\n")
+    if suffix_lc == ".ps1":
+        if _is_utf8(codec):
+            body = _powershell_utf8_prelude(body).replace("\n", "\r\n") + body
+            data = codecs.BOM_UTF8 + body.encode("utf-8")
+        else:
+            data = body.encode(codec, errors="replace")
+    elif suffix_lc in {".bat", ".cmd"} and _is_utf8(codec) and not body.isascii():
+        data = ("@chcp 65001 >nul 2>nul\r\n" + body).encode("utf-8")
+    else:
+        data = body.encode(codec, errors="replace")
+    fd, path = tempfile.mkstemp(suffix=suffix, prefix=prefix, dir=_get_temp_dir())
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+    return path
 
 
 def _execute_powershell(
@@ -32,6 +89,8 @@ def _execute_powershell(
 ):
     """Execute a PowerShell script via pwsh or powershell."""
     shell = _resolve_shell(executor.get("shell", "pwsh"))
+    if _is_utf8(resolve_output_encoding(executor.get("output_encoding"))):
+        script = _powershell_utf8_prelude(script) + script
     cmd = _with_impersonation([shell, "-NoProfile", "-Command", script] + args)
     return _run_cmd(cmd)
 
@@ -106,10 +165,8 @@ def _execute_sql(executor: dict, timeout, merged_env, workdir, _run_cmd, log_cal
             )
 
     # Write to temp file and execute
-    fd, tmp_path = tempfile.mkstemp(suffix=".py", prefix="hydra-sql-", dir=_get_temp_dir())
+    tmp_path = _write_script(driver_code, ".py", "hydra-sql-", "utf-8")
     try:
-        with os.fdopen(fd, "w") as tmp:
-            tmp.write(driver_code)
         interp = _sql_python()
         if not interp:
             return 1, "", "No Python interpreter found to run SQL driver script"
@@ -312,6 +369,10 @@ def execute_job(
     if kerberos.get("ccache"):
         effective_env["KRB5CCNAME"] = str(kerberos.get("ccache"))
     merged_env = effective_env or None
+    try:
+        output_codec = resolve_output_encoding(executor.get("output_encoding"))
+    except LookupError:
+        return 1, "", f"unknown output_encoding {executor.get('output_encoding')!r}"
 
     def _with_impersonation(cmd: list[str]) -> list[str]:
         if impersonate_user:
@@ -329,9 +390,16 @@ def execute_job(
                 on_stderr=log_callback_err,
                 kill_event=kill_event,
                 timed_out_holder=timed_out_holder,
+                encoding=output_codec,
             )
         return run_external(
-            binary=cmd[0], args=cmd[1:], timeout=timeout, env=merged_env, workdir=workdir, timed_out_holder=timed_out_holder
+            binary=cmd[0],
+            args=cmd[1:],
+            timeout=timeout,
+            env=merged_env,
+            workdir=workdir,
+            timed_out_holder=timed_out_holder,
+            encoding=output_codec,
         )
 
     _krb_ccache = kerberos.get("ccache") if (kerberos and kerberos.get("principal") and kerberos.get("keytab")) else None
@@ -402,15 +470,14 @@ def execute_job(
                     timings["env_prep_ms"] = round((time.time() - _env_prep_start) * 1000, 2)
             except Exception as prep_err:
                 return 1, "", str(prep_err)
-            tmp_code = tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, prefix="hydra-py-", dir=_get_temp_dir())
+            # Python source is UTF-8 by definition, whatever the job prints in.
+            tmp_code_path = _write_script(code, ".py", "hydra-py-", "utf-8")
             try:
-                with tmp_code:
-                    tmp_code.write(code)
-                cmd_with_code = command + [tmp_code.name] + args
+                cmd_with_code = command + [tmp_code_path] + args
                 return _run_cmd(_with_impersonation(cmd_with_code))
             finally:
                 try:
-                    os.unlink(tmp_code.name)
+                    os.unlink(tmp_code_path)
                 except OSError:
                     pass
                 if cleanup:
@@ -423,17 +490,13 @@ def execute_job(
             script = executor.get("script") or job.get("command", "")
             shell = executor.get("shell", "cmd")
             suffix = ".bat" if shell == "cmd" else ".sh"
-            tmp_script = tempfile.NamedTemporaryFile(
-                mode="w", suffix=suffix, delete=False, prefix="hydra-batch-", dir=_get_temp_dir()
-            )
+            tmp_script_path = _write_script(script, suffix, "hydra-batch-", output_codec)
             try:
-                with tmp_script:
-                    tmp_script.write(script)
-                cmd = _with_impersonation(["cmd", "/c", tmp_script.name] if shell == "cmd" else [shell, tmp_script.name])
+                cmd = _with_impersonation(["cmd", "/c", tmp_script_path] if shell == "cmd" else [shell, tmp_script_path])
                 return _run_cmd(cmd)
             finally:
                 try:
-                    os.unlink(tmp_script.name)
+                    os.unlink(tmp_script_path)
                 except OSError:
                     pass
         if exec_type == "powershell":
@@ -472,28 +535,31 @@ def execute_job(
         script = executor.get("script") or job.get("command", "")
         shell = executor.get("shell", job.get("shell", "bash"))
         shell_name = str(shell).lower()
-        suffix = ".ps1" if shell_name in {"powershell", "powershell.exe", "pwsh", "pwsh.exe"} else ".sh"
-        tmp_script = tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False, prefix="hydra-sh-", dir=_get_temp_dir())
+        if shell_name in _POWERSHELL_NAMES:
+            suffix = ".ps1"
+        elif shell_name in {"cmd", "cmd.exe"}:
+            suffix = ".bat"  # cmd /c runs a file by its extension; a .sh file would open in its associated app
+        else:
+            suffix = ".sh"
+        tmp_script_path = _write_script(script, suffix, "hydra-sh-", output_codec)
         try:
-            with tmp_script:
-                tmp_script.write(script)
             resolved_shell = _resolve_shell(shell)
             if shell_name == "bash":
-                shell_cmd = [resolved_shell, "-l", tmp_script.name, *args]
-            elif shell_name in {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}:
+                shell_cmd = [resolved_shell, "-l", tmp_script_path, *args]
+            elif shell_name in _POWERSHELL_NAMES:
                 shell_args = ["-NoProfile", "-NonInteractive"]
                 if platform.system().lower().startswith("win"):
                     shell_args.extend(("-ExecutionPolicy", "Bypass"))
-                shell_cmd = [resolved_shell, *shell_args, "-File", tmp_script.name, *args]
+                shell_cmd = [resolved_shell, *shell_args, "-File", tmp_script_path, *args]
             elif shell_name in {"cmd", "cmd.exe"}:
-                shell_cmd = [resolved_shell, "/c", tmp_script.name, *args]
+                shell_cmd = [resolved_shell, "/c", tmp_script_path, *args]
             else:
-                shell_cmd = [resolved_shell, tmp_script.name, *args]
+                shell_cmd = [resolved_shell, tmp_script_path, *args]
             cmd = _with_impersonation(shell_cmd)
             return _run_cmd(cmd)
         finally:
             try:
-                os.unlink(tmp_script.name)
+                os.unlink(tmp_script_path)
             except OSError:
                 pass
     finally:

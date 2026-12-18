@@ -42,6 +42,7 @@ class Check:
     hint: str = ""
 
 
+# portable-ok: the mount table is read only where it exists (Linux); elsewhere the read fails and is skipped
 def synced_or_network_reason(path: Path, mounts_file: str = "/proc/mounts") -> Optional[str]:
     """Why ``path`` is unsafe for a SQLite WAL database (network share / cloud-synced folder), or None."""
     text = str(path)
@@ -101,7 +102,7 @@ def _local_checks(cfg: Config) -> list[Check]:
     try:
         data.mkdir(parents=True, exist_ok=True)
         probe = data / f".doctor-{os.getpid()}"
-        probe.write_text("x")
+        probe.write_text("x", encoding="utf-8")
         probe.unlink()
         out.append(Check("data dir writable", PASS, str(data)))
     except OSError as exc:

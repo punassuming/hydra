@@ -217,7 +217,7 @@ Jobs declare an `executor` block to choose how they run:
 { "type": "sensor", "sensor_type": "http", "target": "https://api.example.com/status", "poll_interval_seconds": 30, "expected_status": [200] }
 ```
 
-All executor types support `env`, `args`, `workdir`, `impersonate_user` (Linux/macOS), and Kerberos pre-auth.
+All executor types support `env`, `args`, `workdir`, `impersonate_user` (Linux/macOS), and Kerberos pre-auth. Job output is read as UTF-8 on every OS, and scripts are written as UTF-8 with the line endings their interpreter expects; `output_encoding` reads a job that prints in a legacy code page instead (`oem` for cmd.exe and older Windows console tools, `locale`, or a codec name such as `cp1252`).
 
 ### Workspace Caching
 

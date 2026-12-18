@@ -227,8 +227,16 @@ class HttpWorker:
         self._registered.set()
 
     # ------------------------------------------------------------------- loops
+    def _stop_file_seen(self) -> bool:
+        """The supervisor's drain request on Windows, where there is no SIGTERM to catch."""
+        path = os.getenv("HYDRA_WORKER_STOP_FILE")
+        return bool(path) and os.path.exists(path)
+
     def _heartbeat_loop(self) -> None:
         while not self.halt.wait(HEARTBEAT_SECONDS):  # keeps beating while draining so the reaper leaves in-flight runs alone
+            if not self.stop.is_set() and self._stop_file_seen():
+                log.info("stop file found: draining")
+                self.stop.set()
             with self._lock:
                 running = list(self._active)
             try:

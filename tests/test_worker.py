@@ -1,4 +1,5 @@
 import platform
+import shutil
 import sys
 
 import pytest
@@ -30,52 +31,58 @@ def test_os_exec_timeout_uses_explicit_timeout_return_code():
     assert rc == 124
 
 
-@pytest.mark.skipif(IS_WINDOWS, reason="exit code semantics differ on Windows")
 def test_os_exec_timeout_holder_distinguishes_real_timeout_from_exit_124():
     # rc == 124 alone is ambiguous: a normally-exiting command can return it
     # for its own reasons (matches GNU coreutils' `timeout` convention, but
     # nothing stops an arbitrary script from returning it too). The holder
     # must only be set for an actual timeout.
+    shell = "cmd" if IS_WINDOWS else "bash"
+    slow = "ping -n 4 127.0.0.1 > nul" if IS_WINDOWS else "sleep 3"
+    exit_124 = "exit 124"
     holder: dict = {}
-    rc, _, _ = run_command("sleep 3", shell="bash", timeout=1, timed_out_holder=holder)
+    rc, _, _ = run_command(slow, shell=shell, timeout=1, timed_out_holder=holder)
     assert rc == 124
     assert holder.get("timed_out") is True
 
     holder = {}
-    rc, _, _ = run_command("exit 124", shell="bash", timeout=5, timed_out_holder=holder)
+    rc, _, _ = run_command(exit_124, shell=shell, timeout=30, timed_out_holder=holder)
     assert rc == 124
     assert holder.get("timed_out") is None
 
 
-@pytest.mark.skipif(IS_WINDOWS, reason="exit code semantics differ on Windows")
+def _sleep_then_exit_jobs():
+    """A job that outlives a 1 s timeout and one that exits 124 by itself, runnable on every OS."""
+    def job(code, timeout):
+        return {"executor": {"type": "python", "code": code, "interpreter": PYTHON_INTERPRETER}, "timeout": timeout}
+
+    return job("import time; time.sleep(5)", 1), job("import sys; sys.exit(124)", 60)
+
+
 def test_execute_job_timeout_holder_distinguishes_real_timeout_from_exit_124():
+    slow, exits = _sleep_then_exit_jobs()
     holder: dict = {}
-    job = {"executor": {"type": "shell", "script": "sleep 3", "shell": "bash"}, "timeout": 1}
-    rc, _, _ = execute_job(job, timed_out_holder=holder)
+    rc, _, _ = execute_job(slow, timed_out_holder=holder)
     assert rc == 124
     assert holder.get("timed_out") is True
 
     holder = {}
-    job = {"executor": {"type": "shell", "script": "exit 124", "shell": "bash"}, "timeout": 5}
-    rc, _, _ = execute_job(job, timed_out_holder=holder)
+    rc, _, _ = execute_job(exits, timed_out_holder=holder)
     assert rc == 124
     assert holder.get("timed_out") is None
 
 
-@pytest.mark.skipif(IS_WINDOWS, reason="exit code semantics differ on Windows")
 def test_execute_job_with_log_callback_timeout_holder_distinguishes_exit_124():
     # Providing a log callback routes through the streaming _run_with_callbacks
     # path instead of run_external/_run — a separate implementation with its
     # own timeout handling that needs the same distinction.
+    slow, exits = _sleep_then_exit_jobs()
     holder: dict = {}
-    job = {"executor": {"type": "shell", "script": "sleep 3", "shell": "bash"}, "timeout": 1}
-    rc, _, _ = execute_job(job, log_callback_out=lambda _line: None, timed_out_holder=holder)
+    rc, _, _ = execute_job(slow, log_callback_out=lambda _line: None, timed_out_holder=holder)
     assert rc == 124
     assert holder.get("timed_out") is True
 
     holder = {}
-    job = {"executor": {"type": "shell", "script": "exit 124", "shell": "bash"}, "timeout": 5}
-    rc, _, _ = execute_job(job, log_callback_out=lambda _line: None, timed_out_holder=holder)
+    rc, _, _ = execute_job(exits, log_callback_out=lambda _line: None, timed_out_holder=holder)
     assert rc == 124
     assert holder.get("timed_out") is None
 
@@ -87,7 +94,8 @@ def test_python_executor_runs_inline_code():
 
 
 def test_execute_job_shell_executor():
-    job = {"executor": {"type": "shell", "script": "echo hydra-shell", "shell": "bash"}, "timeout": 5}
+    # A cold Git Bash login shell on a Windows runner can take several seconds to start.
+    job = {"executor": {"type": "shell", "script": "echo hydra-shell", "shell": "bash"}, "timeout": 60}
     rc, out, _ = execute_job(job)
     assert rc == 0
     assert "hydra-shell" in out
@@ -849,12 +857,12 @@ def test_hydra_temp_dir_configured(monkeypatch):
 
 def test_shell_executor_uses_hydra_shell_path(monkeypatch):
     """Shell executor should use HYDRA_SHELL_PATH when set."""
-    if IS_WINDOWS:
-        pytest.skip("HYDRA_SHELL_PATH configures bash-like shells, not Windows PowerShell")
-    # Use the real bash path found on this system
-    bash_path = "/bin/bash"
+    # Use the real bash path found on this system (Git Bash on Windows)
+    bash_path = shutil.which("bash") if IS_WINDOWS else "/bin/bash"
+    if not bash_path:
+        pytest.skip("no bash on this host")
     monkeypatch.setenv("HYDRA_SHELL_PATH", bash_path)
-    job = {"executor": {"type": "shell", "script": "echo hello-custom-shell", "shell": "bash"}, "timeout": 5}
+    job = {"executor": {"type": "shell", "script": "echo hello-custom-shell", "shell": "bash"}, "timeout": 60}
     rc, out, err = execute_job(job)
     assert rc == 0, f"stderr: {err}"
     assert "hello-custom-shell" in out
@@ -878,11 +886,12 @@ def test_git_default_path(monkeypatch):
 
 def test_os_exec_uses_hydra_shell_path(monkeypatch):
     """run_command should honour HYDRA_SHELL_PATH."""
-    if IS_WINDOWS:
-        pytest.skip("HYDRA_SHELL_PATH configures bash-like shells, not Windows PowerShell")
     from worker.utils.os_exec import run_command
 
-    monkeypatch.setenv("HYDRA_SHELL_PATH", "/bin/bash")
+    bash_path = shutil.which("bash") if IS_WINDOWS else "/bin/bash"
+    if not bash_path:
+        pytest.skip("no bash on this host")
+    monkeypatch.setenv("HYDRA_SHELL_PATH", bash_path)
     rc, out, _ = run_command("echo env-shell-ok", shell="bash")
     assert rc == 0
     assert "env-shell-ok" in out
@@ -1242,3 +1251,20 @@ def test_should_retry_stops_after_success_or_kill():
     assert _should_retry(True, live) is False  # succeeded: done
     assert _should_retry(False, killed) is False  # killed: never retry
     assert _should_retry(True, killed) is False
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows process snapshot")
+def test_windows_child_process_count_sees_a_running_child():
+    import os
+    import subprocess
+
+    from worker.utils.heartbeat import HEARTBEAT_FILE, _collect_process_metrics, _count_child_processes_windows
+
+    child = subprocess.Popen([PYTHON_INTERPRETER, "-c", "import time; time.sleep(30)"])
+    try:
+        assert _count_child_processes_windows(os.getpid()) >= 1
+        assert _collect_process_metrics()["process_count"] >= 2
+    finally:
+        child.kill()
+        child.wait()
+    assert not HEARTBEAT_FILE.startswith("/tmp")

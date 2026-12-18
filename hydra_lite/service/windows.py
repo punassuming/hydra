@@ -23,9 +23,10 @@ def windowless_python(python: str) -> str:
 
 
 def build_command(spec: ServiceSpec) -> str:
-    exe = windowless_python(spec.python)
-    quoted = f'"{exe}"' if " " in exe else exe  # install_task splits on the first space, so quote a spaced path
-    return " ".join([quoted, *spec.args()])
+    """The task's command line. Every part is quoted the Windows way, so a data folder such as
+    ``C:\\Users\\Jane Doe\\hydra`` stays one argument (install_task splits the program off at the first unquoted
+    space)."""
+    return subprocess.list2cmdline([windowless_python(spec.python), *spec.args()])
 
 
 class WindowsTaskService:

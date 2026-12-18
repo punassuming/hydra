@@ -57,7 +57,7 @@ class SystemdUserService:
             raise ServiceError(
                 "systemctl was not found: this system does not use systemd, so run `hydra-ctl lite daemon start` instead"
             )
-        result = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)  # noqa: S603,S607
+        result = subprocess.run(["systemctl", "--user", *args], capture_output=True, encoding="utf-8", errors="replace")  # noqa: S603,S607
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()
             hint = (
@@ -91,7 +91,12 @@ class SystemdUserService:
         if start:  # re-installing over a running unit must pick up the new ExecStart
             self._systemctl("restart", UNIT_NAME)
         if self.enable_linger:
-            result = subprocess.run(["loginctl", "enable-linger", getpass.getuser()], capture_output=True, text=True)  # noqa: S603,S607
+            result = subprocess.run(  # noqa: S603
+                ["loginctl", "enable-linger", getpass.getuser()],  # noqa: S607
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+            )
             if result.returncode != 0:
                 raise ServiceError(f"loginctl enable-linger failed: {(result.stderr or result.stdout).strip()}")
         else:
