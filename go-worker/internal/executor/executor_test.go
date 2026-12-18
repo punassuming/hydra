@@ -3,6 +3,8 @@ package executor
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -517,14 +519,28 @@ func TestDetectCapabilities_SQLIncludedWhenImportSucceeds(t *testing.T) {
 // it), and for an "-c ..." probe it exits 0 if importSucceeds is true, 1
 // otherwise — deterministic stand-in for sqlalchemyImportable()'s subprocess
 // check without needing a real Python/sqlalchemy install in the test env.
+//
+// On Windows a shebang script can't be started directly, so the stand-in is a
+// .bat file with the same behaviour (Windows starts .bat files through cmd).
 func writeFakePythonScript(t *testing.T, importSucceeds bool) string {
 	t.Helper()
 	dir := t.TempDir()
-	path := dir + "/fake-python3"
 	exitCode := "1"
 	if importSucceeds {
 		exitCode = "0"
 	}
+	if runtime.GOOS == "windows" {
+		path := filepath.Join(dir, "fake-python3.bat")
+		script := "@echo off\r\n" +
+			"if \"%~1\"==\"--version\" exit /b 0\r\n" +
+			"if \"%~1\"==\"-c\" exit /b " + exitCode + "\r\n" +
+			"exit /b 0\r\n"
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatalf("failed to write fake python script: %v", err)
+		}
+		return path
+	}
+	path := dir + "/fake-python3"
 	script := "#!/bin/sh\n" +
 		"case \"$1\" in\n" +
 		"  --version) exit 0;;\n" +
@@ -535,36 +551,4 @@ func writeFakePythonScript(t *testing.T, importSucceeds bool) string {
 		t.Fatalf("failed to write fake python script: %v", err)
 	}
 	return path
-}
-
-func TestScanLines_ContainsCallbackPanic(t *testing.T) {
-	var buf strings.Builder
-	var seen []string
-	scanLines(strings.NewReader("a\nb\nc\n"), &buf, func(line string) {
-		seen = append(seen, line)
-		if line == "a" {
-			panic("callback blew up")
-		}
-	})
-	if got := buf.String(); got != "a\nb\nc\n" {
-		t.Errorf("buffer = %q, want all lines captured despite the panic", got)
-	}
-	if len(seen) != 3 {
-		t.Errorf("expected callback for every line, got %v", seen)
-	}
-}
-
-func TestScanLines_DrainsAfterOverlongLine(t *testing.T) {
-	// bufio.Scanner stops on a line longer than its 64KB buffer; the reader
-	// must still be fully consumed so a real child can't block on its pipe.
-	long := strings.Repeat("x", 70*1024)
-	r := strings.NewReader("ok\n" + long + "\nafter\n")
-	var buf strings.Builder
-	scanLines(r, &buf, nil)
-	if r.Len() != 0 {
-		t.Errorf("expected the reader to be drained, %d bytes left", r.Len())
-	}
-	if !strings.HasPrefix(buf.String(), "ok\n") {
-		t.Errorf("lines before the overlong one should be kept, got %q", buf.String()[:3])
-	}
 }

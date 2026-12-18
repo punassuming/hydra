@@ -3,7 +3,7 @@
 package executor
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,7 +17,6 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/punassuming/hydra/go-worker/internal/source"
@@ -626,26 +625,74 @@ const (
 	exitCodeCanceled = 130 // SIGINT
 )
 
-// runCommand executes a command with context-based timeout, streaming
-// stdout/stderr lines via callbacks, and returns the aggregated result.
-// scanLines copies r into buf line by line, forwarding each line to cb.
-// These run in goroutines outside runJob's panic recovery, so a panicking
-// callback is contained here, and a read error (e.g. a line longer than the
-// scanner's buffer) drains the rest of the pipe so the child process can't
-// block forever writing to a pipe nobody reads.
-func scanLines(r io.Reader, buf *strings.Builder, cb func(string)) {
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		line := scanner.Text()
-		buf.WriteString(line)
-		buf.WriteByte('\n')
-		safeLineCallback(cb, line)
+// pipeWaitDelay is how long runCommand keeps reading a job's output once the
+// process has exited or been killed. A child the job started (a `sleep`, a
+// script run by bash) inherits the output pipes and can hold them open long
+// after the process the worker started is gone; without this bound a timeout
+// or kill was reported only when that child finished. Matches the Python
+// worker, which stops reading 1 s after the process ends. A variable so tests
+// can shorten it.
+var pipeWaitDelay = time.Second
+
+// lineWriter splits a process's output into lines with no length limit,
+// copying each line (plus "\n") into buf and passing it to cb. It replaces a
+// bufio.Scanner, whose 64 KiB line limit threw away the rest of the output
+// after one long line (an SQL result printed as a single JSON line, say).
+//
+// os/exec copies each stream on a goroutine of its own, so one lineWriter is
+// only ever written by one goroutine, and buf is read only after Cmd.Wait
+// has returned (by then those goroutines are done).
+type lineWriter struct {
+	buf     *strings.Builder
+	cb      func(string)
+	pending []byte
+}
+
+func (lw *lineWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			lw.pending = append(lw.pending, p...)
+			break
+		}
+		var line []byte
+		if len(lw.pending) > 0 {
+			lw.pending = append(lw.pending, p[:i]...)
+			line = lw.pending
+		} else {
+			line = p[:i]
+		}
+		lw.emit(line)
+		lw.pending = lw.pending[:0]
+		p = p[i+1:]
 	}
-	if scanner.Err() != nil {
-		_, _ = io.Copy(io.Discard, r)
+	return n, nil
+}
+
+// flush emits a last line that had no trailing newline.
+func (lw *lineWriter) flush() {
+	if len(lw.pending) > 0 {
+		lw.emit(lw.pending)
+		lw.pending = nil
 	}
 }
 
+func (lw *lineWriter) emit(line []byte) {
+	// Drop a trailing carriage return, as bufio.ScanLines did, so CRLF output
+	// (Windows) reads the same as LF output.
+	if n := len(line); n > 0 && line[n-1] == '\r' {
+		line = line[:n-1]
+	}
+	text := string(line)
+	lw.buf.WriteString(text)
+	lw.buf.WriteByte('\n')
+	safeLineCallback(lw.cb, text)
+}
+
+// safeLineCallback runs an output callback. It is called on os/exec's copy
+// goroutines, outside runJob's panic recovery, so a panicking callback is
+// contained here.
 func safeLineCallback(cb func(string), line string) {
 	if cb == nil {
 		return
@@ -658,6 +705,9 @@ func safeLineCallback(cb func(string), line string) {
 	cb(line)
 }
 
+// runCommand executes a command with context-based timeout and kill,
+// streaming stdout/stderr lines via callbacks, and returns the aggregated
+// result.
 func runCommand(ctx context.Context, cmdArgs []string, env map[string]string, workdir string, onStdout, onStderr func(string)) *ExecResult {
 	if len(cmdArgs) == 0 {
 		return &ExecResult{ReturnCode: 1, Stderr: "empty command"}
@@ -672,35 +722,32 @@ func runCommand(ctx context.Context, cmdArgs []string, env map[string]string, wo
 		c.Dir = workdir
 	}
 
-	stdoutPipe, err := c.StdoutPipe()
-	if err != nil {
-		return &ExecResult{ReturnCode: 1, Stderr: fmt.Sprintf("stdout pipe: %v", err)}
-	}
-	stderrPipe, err := c.StderrPipe()
-	if err != nil {
-		return &ExecResult{ReturnCode: 1, Stderr: fmt.Sprintf("stderr pipe: %v", err)}
-	}
+	var stdoutBuf, stderrBuf strings.Builder
+	stdoutW := &lineWriter{buf: &stdoutBuf, cb: onStdout}
+	stderrW := &lineWriter{buf: &stderrBuf, cb: onStderr}
+	c.Stdout = stdoutW
+	c.Stderr = stderrW
+	// Once the process has exited, or ctx is done and the process has been
+	// killed, Wait reads the pipes for at most this long and then closes
+	// them, so a child still holding them can't delay the result.
+	c.WaitDelay = pipeWaitDelay
 
 	if err := c.Start(); err != nil {
 		return &ExecResult{ReturnCode: 1, Stderr: fmt.Sprintf("start: %v", err)}
 	}
 
-	var stdoutBuf, stderrBuf strings.Builder
-	var wg sync.WaitGroup
-	wg.Add(2)
+	err := c.Wait()
+	stdoutW.flush()
+	stderrW.flush()
 
-	go func() {
-		defer wg.Done()
-		scanLines(stdoutPipe, &stdoutBuf, onStdout)
-	}()
-
-	go func() {
-		defer wg.Done()
-		scanLines(stderrPipe, &stderrBuf, onStderr)
-	}()
-
-	wg.Wait()
-	err = c.Wait()
+	// Wait returns ErrWaitDelay only when the process exited with a success
+	// status but a child it left behind still held the output pipes, so Wait
+	// stopped reading after pipeWaitDelay. The job itself succeeded; say why
+	// its output may be cut short.
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+		stderrBuf.WriteString("[hydra] stopped reading output: a background process still held it open after the job's process exited\n")
+	}
 
 	rc := 0
 	timedOut := false

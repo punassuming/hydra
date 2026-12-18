@@ -519,7 +519,7 @@ func (w *workerState) pollLoop(ctx context.Context, queueKey string) error {
 
 		var env executor.JobEnvelope
 		if err := json.Unmarshal([]byte(result[1]), &env); err != nil {
-			log.Printf("[worker] failed to decode job payload: %v", err)
+			w.deadLetter(ctx, result[1], err)
 			continue
 		}
 
@@ -548,6 +548,87 @@ func (w *workerState) pollLoop(ctx context.Context, queueKey string) error {
 			}()
 		}
 	}
+}
+
+// deadLetterTTL is how long job_queue:{domain}:dead_letter keeps envelopes
+// the worker could not read (same as the Python worker).
+const deadLetterTTL = 7 * 24 * time.Hour
+
+// deadLetter handles an envelope the worker could not decode. It is moved to
+// job_queue:{domain}:dead_letter, like the Python worker does, so it can be
+// looked at. When the run id can still be read, a failed run_end is published
+// as well, so the run ends at once with the reason instead of waiting in
+// "dispatched" until the scheduler's reconcile returns it to pending (where
+// the same envelope would fail the same way again). The job's own retry
+// policy then decides what happens next.
+func (w *workerState) deadLetter(ctx context.Context, raw string, decodeErr error) {
+	bg := context.WithoutCancel(ctx)
+	key := fmt.Sprintf("job_queue:%s:dead_letter", w.cfg.Domain)
+	w.rdb.RPush(bg, key, raw)
+	w.rdb.Expire(bg, key, deadLetterTTL)
+	log.Printf("[worker] could not read a job envelope (%v); moved it to %s", decodeErr, key)
+
+	event, ok := unreadableEnvelopeRunEnd(raw, decodeErr, w.cfg.Domain, w.cfg.WorkerID, time.Now())
+	if !ok {
+		return
+	}
+	w.publishRunEvent(bg, event)
+	appendWorkerOp(bg, w.rdb, w.cfg.Domain, w.cfg.WorkerID, "run_result",
+		fmt.Sprintf("Run %s failed: the worker could not read its envelope", event["run_id"]),
+		map[string]interface{}{
+			"run_id":            event["run_id"],
+			"job_id":            event["job_id"],
+			"status":            "failed",
+			"completion_reason": event["completion_reason"],
+		})
+}
+
+// unreadableEnvelopeRunEnd builds the failed run_end for an envelope that did
+// not decode into executor.JobEnvelope, reading only the ids loosely. It
+// returns false when no run id can be read (not JSON, or no run_id field),
+// since the scheduler can't match a run_end without one.
+func unreadableEnvelopeRunEnd(raw string, decodeErr error, domain, workerID string, now time.Time) (map[string]interface{}, bool) {
+	var loose map[string]interface{}
+	if json.Unmarshal([]byte(raw), &loose) != nil {
+		return nil, false
+	}
+	runID, _ := loose["run_id"].(string)
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return nil, false
+	}
+	jobID, _ := loose["job_id"].(string)
+	user := ""
+	if job, ok := loose["job"].(map[string]interface{}); ok {
+		if jobID == "" {
+			jobID, _ = job["_id"].(string)
+		}
+		user, _ = job["user"].(string)
+	}
+	retryAttempt := 0
+	if v, ok := loose["retry_attempt"].(float64); ok {
+		retryAttempt = int(v)
+	}
+	reason := fmt.Sprintf("worker could not read the job envelope: %v", decodeErr)
+	ts := float64(now.UnixMilli()) / 1000.0
+	return map[string]interface{}{
+		"type":              "run_end",
+		"run_id":            runID,
+		"job_id":            jobID,
+		"user":              user,
+		"domain":            domain,
+		"worker_id":         workerID,
+		"status":            "failed",
+		"returncode":        1,
+		"stdout":            "",
+		"stderr":            "[hydra] " + reason + "\n",
+		"output_truncated":  false,
+		"attempt":           0,
+		"completion_reason": reason,
+		"start_ts":          ts,
+		"end_ts":            ts,
+		"retry_attempt":     retryAttempt,
+	}, true
 }
 
 // ---------------------------------------------------------------------------
@@ -787,6 +868,14 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		attemptsUsed++
 		success, lastReason = evaluateCompletion(env.Job.Completion, result)
 		if !success {
+			// A killed run (kill request or shutdown) is not retried here:
+			// jobCtx stays cancelled, so every further attempt would fail at
+			// once and its output would replace the real run's in run_end.
+			// Matches the Python worker's _should_retry. A timeout is per
+			// attempt (inside Execute) and does not cancel jobCtx.
+			if jobCtx.Err() != nil {
+				break
+			}
 			continue
 		}
 		if fileOK, fileReason := evaluateFileCriteria(env.Job.Completion, runStartTime); !fileOK {
