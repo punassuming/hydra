@@ -657,3 +657,120 @@ func TestRunIDForUsesTheSchedulersRunID(t *testing.T) {
 		t.Errorf("expected a fresh run id for an envelope without one, got %q and %q", a, b)
 	}
 }
+
+func TestRunJob_KilledRunIsNotRetried(t *testing.T) {
+	// A kill cancels the run for good: the in-worker retry loop must stop
+	// rather than start attempts that fail at once and overwrite the real
+	// run's output (the Python worker's _should_retry does the same).
+	rdb := redis.NewClient(&redis.Options{
+		Addr:        "127.0.0.1:1",
+		DialTimeout: 100 * time.Millisecond,
+		MaxRetries:  -1,
+	})
+	defer rdb.Close()
+	w := &workerState{
+		cfg:       &config.Config{WorkerID: "w1", Domain: "prod", MaxConcurrency: 2},
+		rdb:       rdb,
+		activeIDs: make(map[string]struct{}),
+		killChans: make(map[string]context.CancelFunc),
+	}
+
+	var calls int32
+	original := execJob
+	defer func() { execJob = original }()
+	execJob = func(ctx context.Context, _ *executor.JobEnvelope, _ func(string), _ func(string)) *executor.ExecResult {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			// What the kill listener does on a kill request for this run.
+			w.killMu.Lock()
+			cancel := w.killChans["run-1"]
+			w.killMu.Unlock()
+			cancel()
+		}
+		if ctx.Err() != nil {
+			return &executor.ExecResult{ReturnCode: 130, Stderr: "process killed: canceled\n"}
+		}
+		return &executor.ExecResult{ReturnCode: 0}
+	}
+
+	env := &executor.JobEnvelope{
+		JobID: "job-1",
+		RunID: "run-1",
+		Job:   executor.JobDef{ID: "job-1", User: "tester", Retries: 3},
+	}
+	w.runJob(context.Background(), env)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("executor ran %d times; a killed run must not be retried", got)
+	}
+}
+
+func TestRunJob_FailedRunIsStillRetried(t *testing.T) {
+	rdb := redis.NewClient(&redis.Options{
+		Addr:        "127.0.0.1:1",
+		DialTimeout: 100 * time.Millisecond,
+		MaxRetries:  -1,
+	})
+	defer rdb.Close()
+	w := &workerState{
+		cfg:       &config.Config{WorkerID: "w1", Domain: "prod", MaxConcurrency: 2},
+		rdb:       rdb,
+		activeIDs: make(map[string]struct{}),
+		killChans: make(map[string]context.CancelFunc),
+	}
+	var calls int32
+	original := execJob
+	defer func() { execJob = original }()
+	execJob = func(context.Context, *executor.JobEnvelope, func(string), func(string)) *executor.ExecResult {
+		atomic.AddInt32(&calls, 1)
+		return &executor.ExecResult{ReturnCode: 1}
+	}
+	env := &executor.JobEnvelope{
+		JobID: "job-2",
+		RunID: "run-2",
+		Job:   executor.JobDef{ID: "job-2", User: "tester", Retries: 2},
+	}
+	w.runJob(context.Background(), env)
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Errorf("executor ran %d times, want 3 (1 + 2 retries)", got)
+	}
+}
+
+func TestUnreadableEnvelopeRunEnd(t *testing.T) {
+	// A field of the wrong type makes the strict decode fail, but the ids
+	// are still readable, so the run can be ended with the reason.
+	raw := `{"run_id":"run-9","job":{"_id":"job-9","user":"ann","timeout":"soon"},"retry_attempt":2}`
+	var env executor.JobEnvelope
+	decodeErr := json.Unmarshal([]byte(raw), &env)
+	if decodeErr == nil {
+		t.Fatal("test envelope should not decode")
+	}
+	now := time.Unix(1700000000, 0)
+	event, ok := unreadableEnvelopeRunEnd(raw, decodeErr, "prod", "w1", now)
+	if !ok {
+		t.Fatal("expected a run_end for an envelope with a run id")
+	}
+	checks := map[string]interface{}{
+		"type": "run_end", "run_id": "run-9", "job_id": "job-9", "user": "ann",
+		"domain": "prod", "worker_id": "w1", "status": "failed", "returncode": 1,
+		"retry_attempt": 2, "end_ts": float64(1700000000),
+	}
+	for k, want := range checks {
+		if event[k] != want {
+			t.Errorf("%s = %v, want %v", k, event[k], want)
+		}
+	}
+	reason, _ := event["completion_reason"].(string)
+	if !strings.HasPrefix(reason, "worker could not read the job envelope: ") {
+		t.Errorf("completion_reason = %q", reason)
+	}
+	if _, err := json.Marshal(event); err != nil {
+		t.Errorf("run_end does not encode: %v", err)
+	}
+}
+
+func TestUnreadableEnvelopeRunEnd_NeedsARunID(t *testing.T) {
+	for _, raw := range []string{`not json`, `{"job_id":"job-1","job":{"timeout":"soon"}}`, `{"run_id":"  "}`, `[1,2]`} {
+		if _, ok := unreadableEnvelopeRunEnd(raw, fmt.Errorf("bad"), "prod", "w1", time.Now()); ok {
+			t.Errorf("%s: expected no run_end without a readable run id", raw)
+		}
+	}
+}
