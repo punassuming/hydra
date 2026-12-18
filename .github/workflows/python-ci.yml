@@ -404,9 +404,6 @@ jobs:
       matrix:
         # The Go worker runs on Windows hosts as well as in Kubernetes.
         os: [ubuntu-latest, windows-latest]
-    env:
-      # Windows runners have no /bin/bash; shell jobs use Git for Windows' bash.
-      HYDRA_SHELL_PATH: ${{ matrix.os == 'windows-latest' && 'C:\Program Files\Git\bin\bash.exe' || '' }}
 
     steps:
       - uses: actions/checkout@v7
@@ -417,12 +414,16 @@ jobs:
           go-version-file: go-worker/go.mod
           cache-dependency-path: go-worker/go.sum
 
-      # Linux only: the Windows checkout turns line endings into CRLF, which
-      # gofmt would report on every file.
       - name: Check formatting
-        if: runner.os == 'Linux'
         working-directory: go-worker
+        shell: bash
         run: |
+          # Linux only: the Windows checkout turns line endings into CRLF,
+          # which gofmt would report on every file.
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            echo "gofmt check runs on Linux only"
+            exit 0
+          fi
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
             echo "gofmt needed on:" >&2
@@ -439,7 +440,13 @@ jobs:
       - name: Run Go worker tests
         working-directory: go-worker
         shell: bash
-        run: go test -race ./...
+        run: |
+          # Windows runners have no /bin/bash; shell jobs use Git for
+          # Windows' bash there.
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            export HYDRA_SHELL_PATH="C:/Program Files/Git/bin/bash.exe"
+          fi
+          go test -race ./...
 
   # Advisory dependency/vulnerability scan. Deliberately non-blocking
   # (continue-on-error) until the existing findings have been triaged -- flip
