@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/punassuming/hydra/go-worker/internal/source"
@@ -635,17 +636,39 @@ const (
 var pipeWaitDelay = time.Second
 
 // lineWriter splits a process's output into lines with no length limit,
-// copying each line (plus "\n") into buf and passing it to cb. It replaces a
+// copying each line (plus "\n") into buf and handing it to cb. It replaces a
 // bufio.Scanner, whose 64 KiB line limit threw away the rest of the output
 // after one long line (an SQL result printed as a single JSON line, say).
 //
+// Write only splits and buffers, so the pipe is read at full speed. cb runs
+// on a goroutine of its own, fed through an unbounded queue, because the
+// worker's callbacks make Redis calls per line: run inline they could slow
+// reading enough that the pipe wait (pipeWaitDelay) ran out while the job's
+// own output was still buffered, and a successful run lost its last lines.
+//
 // os/exec copies each stream on a goroutine of its own, so one lineWriter is
 // only ever written by one goroutine, and buf is read only after Cmd.Wait
-// has returned (by then those goroutines are done).
+// has returned and finish has been called.
 type lineWriter struct {
 	buf     *strings.Builder
 	cb      func(string)
 	pending []byte
+
+	mu     sync.Mutex
+	queue  []string
+	closed bool
+	wake   chan struct{} // capacity 1: "the queue may have lines"
+	done   chan struct{} // closed when the delivery goroutine has finished
+}
+
+func newLineWriter(buf *strings.Builder, cb func(string)) *lineWriter {
+	lw := &lineWriter{buf: buf, cb: cb}
+	if cb != nil {
+		lw.wake = make(chan struct{}, 1)
+		lw.done = make(chan struct{})
+		go lw.deliver()
+	}
+	return lw
 }
 
 func (lw *lineWriter) Write(p []byte) (int, error) {
@@ -670,12 +693,21 @@ func (lw *lineWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// flush emits a last line that had no trailing newline.
-func (lw *lineWriter) flush() {
+// finish emits a last line that had no trailing newline, then waits until
+// cb has been called for every line. Call it once, after Cmd.Wait.
+func (lw *lineWriter) finish() {
 	if len(lw.pending) > 0 {
 		lw.emit(lw.pending)
 		lw.pending = nil
 	}
+	if lw.cb == nil {
+		return
+	}
+	lw.mu.Lock()
+	lw.closed = true
+	lw.mu.Unlock()
+	lw.signal()
+	<-lw.done
 }
 
 func (lw *lineWriter) emit(line []byte) {
@@ -687,12 +719,47 @@ func (lw *lineWriter) emit(line []byte) {
 	text := string(line)
 	lw.buf.WriteString(text)
 	lw.buf.WriteByte('\n')
-	safeLineCallback(lw.cb, text)
+	if lw.cb == nil {
+		return
+	}
+	lw.mu.Lock()
+	lw.queue = append(lw.queue, text)
+	lw.mu.Unlock()
+	lw.signal()
 }
 
-// safeLineCallback runs an output callback. It is called on os/exec's copy
-// goroutines, outside runJob's panic recovery, so a panicking callback is
-// contained here.
+func (lw *lineWriter) signal() {
+	select {
+	case lw.wake <- struct{}{}:
+	default:
+	}
+}
+
+// deliver calls cb for each queued line, in order, until finish is called
+// and the queue is empty.
+func (lw *lineWriter) deliver() {
+	defer close(lw.done)
+	for {
+		lw.mu.Lock()
+		batch := lw.queue
+		lw.queue = nil
+		closed := lw.closed
+		lw.mu.Unlock()
+		for _, line := range batch {
+			safeLineCallback(lw.cb, line)
+		}
+		if len(batch) == 0 {
+			if closed {
+				return
+			}
+			<-lw.wake
+		}
+	}
+}
+
+// safeLineCallback runs an output callback. It is called on a lineWriter's
+// delivery goroutine, outside runJob's panic recovery, so a panicking
+// callback is contained here.
 func safeLineCallback(cb func(string), line string) {
 	if cb == nil {
 		return
@@ -723,8 +790,8 @@ func runCommand(ctx context.Context, cmdArgs []string, env map[string]string, wo
 	}
 
 	var stdoutBuf, stderrBuf strings.Builder
-	stdoutW := &lineWriter{buf: &stdoutBuf, cb: onStdout}
-	stderrW := &lineWriter{buf: &stderrBuf, cb: onStderr}
+	stdoutW := newLineWriter(&stdoutBuf, onStdout)
+	stderrW := newLineWriter(&stderrBuf, onStderr)
 	c.Stdout = stdoutW
 	c.Stderr = stderrW
 	// Once the process has exited, or ctx is done and the process has been
@@ -733,12 +800,14 @@ func runCommand(ctx context.Context, cmdArgs []string, env map[string]string, wo
 	c.WaitDelay = pipeWaitDelay
 
 	if err := c.Start(); err != nil {
+		stdoutW.finish()
+		stderrW.finish()
 		return &ExecResult{ReturnCode: 1, Stderr: fmt.Sprintf("start: %v", err)}
 	}
 
 	err := c.Wait()
-	stdoutW.flush()
-	stderrW.flush()
+	stdoutW.finish()
+	stderrW.finish()
 
 	// Wait returns ErrWaitDelay only when the process exited with a success
 	// status but a child it left behind still held the output pipes, so Wait
