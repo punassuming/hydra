@@ -33,6 +33,10 @@ def allowed(test_id: str, entries: list[str]) -> bool:
 
 
 def main(argv: list[str]) -> int:
+    # The console and CI logs on Windows default to the ANSI code page, which cannot print the non-ASCII text
+    # these checks are about.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("report")
     parser.add_argument("--skip-allowlist")

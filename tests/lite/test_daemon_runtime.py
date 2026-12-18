@@ -28,15 +28,17 @@ def test_lock_is_exclusive_and_reusable(tmp_path):
 def test_lock_dies_with_its_process_so_there_are_no_stale_locks(tmp_path):
     path = tmp_path / "daemon.lock"
     code = (
-        "from hydra_lite.pidlock import DaemonLock; import time; "
-        f"DaemonLock({str(path)!r}).acquire(); print('held', flush=True); time.sleep(60)"
+        "from hydra_lite.pidlock import DaemonLock; import os, time; "
+        f"DaemonLock({str(path)!r}).acquire(); print('held', os.getpid(), flush=True); time.sleep(60)"
     )
-    holder = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    holder = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, encoding="utf-8")
     try:
-        assert holder.stdout.readline().strip() == "held"
+        word, pid = holder.stdout.readline().split()
+        assert word == "held"
         with pytest.raises(AlreadyRunning) as exc:
             DaemonLock(path).acquire()
-        assert exc.value.pid == holder.pid
+        # Not holder.pid: in a Windows virtualenv sys.executable is a launcher that runs the real python as a child.
+        assert exc.value.pid == int(pid)
         holder.kill()
         holder.wait()
         DaemonLock(path).acquire().release()  # crash left no stale lock behind

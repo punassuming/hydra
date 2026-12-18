@@ -214,6 +214,10 @@ def check_service(venv: Path, base: Path) -> None:
 
 
 def main(argv: list[str]) -> int:
+    # The console and CI logs on Windows default to the ANSI code page, which cannot print the non-ASCII text
+    # these checks are about.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     if sys.platform != "win32":
         print("windows_smoke.py runs on Windows only", file=sys.stderr)
         return 2

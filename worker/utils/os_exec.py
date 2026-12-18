@@ -28,9 +28,9 @@ def resolve_output_encoding(name: Optional[str]) -> str:
     if not value:
         return DEFAULT_OUTPUT_ENCODING
     if value == "locale":
-        return locale.getpreferredencoding(False)
+        return locale.getencoding()  # the OS code page, whatever Python's own UTF-8 mode says
     if value == "oem":
-        return "oem" if IS_WINDOWS else locale.getpreferredencoding(False)
+        return "oem" if IS_WINDOWS else locale.getencoding()
     return codecs.lookup(value).name
 
 

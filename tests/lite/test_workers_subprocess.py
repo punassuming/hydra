@@ -217,7 +217,7 @@ def test_daemon_shutdown_lets_running_jobs_finish_on_every_os(sub_live):
     d.supervisor.shutdown()  # the HTTP API stays up here, so the worker can still report the run
     run = _wait_status(api, run_id, "success", "failed", timeout=30)
     assert run["status"] == "success" and "finished" in run["stdout"]
-    assert not pid_alive(w["pid"])
+    wait_for(lambda: not pid_alive(w["pid"]), timeout=15)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="POSIX process groups come with worker parity step 3")
@@ -245,12 +245,12 @@ def test_windows_shutdown_past_the_grace_leaves_no_job_process_behind(tmp_path, 
         wait_for(lambda: any(w["connectivity_status"] == "online" for w in api.request("GET", "/workers/")), timeout=30)
         run_id = _run(api, _submit(api, "outlives-grace", code))
         _wait_status(api, run_id, "running")
-        wait_for(pid_file.exists)
-        grandchild = int(pid_file.read_text(encoding="utf-8"))
+        grandchild = int(wait_for(lambda: pid_file.exists() and pid_file.read_text(encoding="utf-8").strip()))
         [w] = api.request("GET", "/workers/")
         d.supervisor.shutdown()
-        assert not pid_alive(w["pid"])
-        wait_for(lambda: not pid_alive(grandchild), timeout=15)
+        # The reported pid is the real worker; in a virtualenv the supervisor's Popen is a launcher around it.
+        # Process exit after a kill is asynchronous, so wait briefly rather than check at once.
+        wait_for(lambda: not pid_alive(w["pid"]) and not pid_alive(grandchild), timeout=15)
         run = _wait_status(api, run_id, "success", "failed", timeout=15)
         assert run["status"] == "failed"
     finally:
