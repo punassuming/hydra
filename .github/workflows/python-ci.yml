@@ -395,10 +395,18 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
   go-test:
-    name: Go worker tests
-    runs-on: ubuntu-latest
+    name: Go worker tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Go worker runs on Windows hosts as well as in Kubernetes.
+        os: [ubuntu-latest, windows-latest]
+    env:
+      # Windows runners have no /bin/bash; shell jobs use Git for Windows' bash.
+      HYDRA_SHELL_PATH: ${{ matrix.os == 'windows-latest' && 'C:\Program Files\Git\bin\bash.exe' || '' }}
 
     steps:
       - uses: actions/checkout@v7
@@ -409,7 +417,10 @@ jobs:
           go-version-file: go-worker/go.mod
           cache-dependency-path: go-worker/go.sum
 
+      # Linux only: the Windows checkout turns line endings into CRLF, which
+      # gofmt would report on every file.
       - name: Check formatting
+        if: runner.os == 'Linux'
         working-directory: go-worker
         run: |
           unformatted=$(gofmt -l .)
@@ -427,6 +438,7 @@ jobs:
       # heartbeat, kill listener, per-job goroutines).
       - name: Run Go worker tests
         working-directory: go-worker
+        shell: bash
         run: go test -race ./...
 
   # Advisory dependency/vulnerability scan. Deliberately non-blocking
