@@ -48,8 +48,7 @@ services:
       # to override if you're bind-mounting a different tmpfs/path.
       - WORKER_HEARTBEAT_FILE=${WORKER_HEARTBEAT_FILE:-/tmp/hydra_worker_heartbeat}
       # Non-containerized execution path overrides — only relevant if your
-      # worker image bundles alternate interpreter/shell/git locations.
-      - HYDRA_PYTHON_PATH=${HYDRA_PYTHON_PATH:-}
+      # worker image bundles alternate shell/git locations.
       - HYDRA_SHELL_PATH=${HYDRA_SHELL_PATH:-}
       - HYDRA_GIT_PATH=${HYDRA_GIT_PATH:-}
       - HYDRA_TEMP_DIR=${HYDRA_TEMP_DIR:-}

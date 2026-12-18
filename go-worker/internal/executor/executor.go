@@ -1,5 +1,7 @@
 // Package executor implements the job execution engine for the Go worker,
-// supporting shell, external, batch, python, powershell, sql, and http executor types.
+// supporting the shell, external, batch, powershell, http and sensor (HTTP)
+// executor types. Python and SQL jobs run only on Python workers: this worker
+// refuses them with a failed run (see refusePythonOnly).
 package executor
 
 import (
@@ -58,22 +60,13 @@ type Source struct {
 
 // ExecutorSpec holds the executor configuration from the job definition.
 type ExecutorSpec struct {
-	Type        string            `json:"type"`
-	Script      string            `json:"script,omitempty"`
-	Shell       string            `json:"shell,omitempty"`
-	Env         map[string]string `json:"env,omitempty"`
-	Workdir     string            `json:"workdir,omitempty"`
-	Args        []string          `json:"args,omitempty"`
-	Command     string            `json:"command,omitempty"`
-	Code        string            `json:"code,omitempty"`
-	Interpreter string            `json:"interpreter,omitempty"`
-	// SQL executor fields
-	Dialect       string `json:"dialect,omitempty"`
-	ConnectionURI string `json:"connection_uri,omitempty"`
-	Query         string `json:"query,omitempty"`
-	Database      string `json:"database,omitempty"`
-	MaxRows       int    `json:"max_rows,omitempty"`
-	Autocommit    *bool  `json:"autocommit,omitempty"`
+	Type    string            `json:"type"`
+	Script  string            `json:"script,omitempty"`
+	Shell   string            `json:"shell,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Workdir string            `json:"workdir,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	Command string            `json:"command,omitempty"`
 	// HTTP executor fields
 	Method         string            `json:"method,omitempty"`
 	URL            string            `json:"url,omitempty"`
@@ -119,12 +112,10 @@ type ExecResult struct {
 	ReturnCode int
 	Stdout     string
 	Stderr     string
-	// SourceFetchMs and EnvPrepMs are populated by Execute/execPython when
-	// applicable, mirroring the Python worker's run_end timing fields
-	// (timings["source_fetch_ms"]/["env_prep_ms"] in worker/executor.py).
-	// Zero when the corresponding step didn't run for this job.
+	// SourceFetchMs is populated by Execute when the job has a source,
+	// mirroring the Python worker's timings["source_fetch_ms"] in
+	// worker/executor.py. Zero when no source was fetched.
 	SourceFetchMs float64
-	EnvPrepMs     float64
 	// TimedOut is set explicitly when the job's context deadline was
 	// exceeded, decoupled from ReturnCode: a command that legitimately
 	// exits 124 on its own must not be misclassified as a timeout, mirroring
@@ -143,6 +134,10 @@ func Execute(ctx context.Context, env *JobEnvelope, onStdout, onStderr func(stri
 	execType := strings.ToLower(strings.TrimSpace(spec.Type))
 	if execType == "" {
 		execType = "shell"
+	}
+
+	if msg := refusePythonOnly(spec, execType); msg != "" {
+		return &ExecResult{ReturnCode: 1, Stderr: msg}
 	}
 
 	// Sensor executor: delegate entirely to the polling loop, before any of
@@ -246,12 +241,8 @@ func Execute(ctx context.Context, env *JobEnvelope, onStdout, onStderr func(stri
 		result = execExternal(ctx, spec, args, mergedEnv, workdir, impersonateUser, onStdout, onStderr)
 	case "batch":
 		result = execBatch(ctx, spec, args, mergedEnv, workdir, onStdout, onStderr)
-	case "python":
-		result = execPython(ctx, spec, args, mergedEnv, workdir, impersonateUser, onStdout, onStderr)
 	case "powershell":
 		result = execPowershell(ctx, spec, args, mergedEnv, workdir, impersonateUser, onStdout, onStderr)
-	case "sql":
-		result = execSQL(ctx, spec, mergedEnv, onStdout, onStderr)
 	case "http":
 		result = execHTTP(ctx, spec, onStdout, onStderr)
 	default:
@@ -261,6 +252,25 @@ func Execute(ctx context.Context, env *JobEnvelope, onStdout, onStderr func(stri
 		result.SourceFetchMs = sourceFetchMs
 	}
 	return result
+}
+
+// refusePythonOnly returns a message when the job needs a Python worker:
+// python and sql jobs, and SQL sensors. The scheduler already routes them
+// away from this worker (it advertises neither "python" nor "sql"), so this
+// only fires for an envelope that arrives anyway (an older scheduler, a hand
+// edit of the queue). The job then fails with this message instead of
+// running something half-supported.
+func refusePythonOnly(spec *ExecutorSpec, execType string) string {
+	switch {
+	case execType == "python", execType == "sql":
+		return fmt.Sprintf("%s jobs run only on Python workers; this Go worker does not run them. "+
+			"Route the job to a Python worker (the scheduler does this when the job's affinity allows a worker "+
+			"that advertises %q).", execType, execType)
+	case execType == "sensor" && strings.ToLower(strings.TrimSpace(spec.SensorType)) == "sql":
+		return "SQL sensors run only on Python workers; this Go worker does not run them. " +
+			"Route the job to a Python worker that advertises \"sql\"."
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------
@@ -345,41 +355,6 @@ func execBatch(ctx context.Context, spec *ExecutorSpec, args []string, env map[s
 	return runCommand(ctx, cmd, env, workdir, onStdout, onStderr)
 }
 
-func execPython(ctx context.Context, spec *ExecutorSpec, args []string, env map[string]string, workdir, impersonateUser string, onStdout, onStderr func(string)) *ExecResult {
-	envPrepStart := time.Now()
-	code := spec.Code
-	if code == "" {
-		return &ExecResult{ReturnCode: 1, Stderr: "python executor requires non-empty code"}
-	}
-
-	interpreter := spec.Interpreter
-	if interpreter == "" {
-		interpreter = findPython()
-		if interpreter == "" {
-			return &ExecResult{ReturnCode: 1, Stderr: "no python interpreter found (tried python3, python)"}
-		}
-	}
-
-	tmp, err := writeTempFile("hydra-py-", ".py", code)
-	if err != nil {
-		return &ExecResult{ReturnCode: 1, Stderr: fmt.Sprintf("failed to write temp script: %v", err)}
-	}
-	defer os.Remove(tmp)
-
-	cmd := append([]string{interpreter, tmp}, args...)
-	cmd, impErr := withImpersonation(cmd, impersonateUser)
-	if impErr != nil {
-		return &ExecResult{ReturnCode: 1, Stderr: impErr.Error()}
-	}
-	// env_prep_ms covers interpreter resolution + temp-file setup, mirroring
-	// worker/executor.py's timings["env_prep_ms"] (Python's venv/interpreter
-	// prep step) — measured up to but not including the actual run.
-	envPrepMs := float64(time.Since(envPrepStart).Microseconds()) / 1000.0
-	result := runCommand(ctx, cmd, env, workdir, onStdout, onStderr)
-	result.EnvPrepMs = envPrepMs
-	return result
-}
-
 func execPowershell(ctx context.Context, spec *ExecutorSpec, args []string, env map[string]string, workdir, impersonateUser string, onStdout, onStderr func(string)) *ExecResult {
 	script := spec.Script
 	if script == "" {
@@ -397,107 +372,6 @@ func execPowershell(ctx context.Context, spec *ExecutorSpec, args []string, env 
 		return &ExecResult{ReturnCode: 1, Stderr: impErr.Error()}
 	}
 	return runCommand(ctx, cmd, env, workdir, onStdout, onStderr)
-}
-
-// execSQL executes a SQL query by generating and running a small Python driver
-// script (matching the Python worker strategy). The Go worker uses Python as
-// the SQL execution bridge to avoid compiling heavy native DB drivers.
-func execSQL(ctx context.Context, spec *ExecutorSpec, env map[string]string, onStdout, onStderr func(string)) *ExecResult {
-	connURI := spec.ConnectionURI
-	if connURI == "" {
-		return &ExecResult{ReturnCode: 1, Stderr: "sql executor requires connection_uri or credential_ref"}
-	}
-	query := spec.Query
-	if strings.TrimSpace(query) == "" {
-		return &ExecResult{ReturnCode: 1, Stderr: "sql executor requires a non-empty query"}
-	}
-
-	dialect := spec.Dialect
-	if dialect == "" {
-		dialect = "postgres"
-	}
-	maxRows := spec.MaxRows
-	if maxRows <= 0 {
-		maxRows = 10000
-	}
-	autocommit := true
-	if spec.Autocommit != nil {
-		autocommit = *spec.Autocommit
-	}
-
-	var driverCode string
-	if dialect == "mongodb" {
-		database := spec.Database
-		driverCode = fmt.Sprintf(
-			"import json, sys\n"+
-				"try:\n"+
-				"    from pymongo import MongoClient\n"+
-				"except ImportError:\n"+
-				"    print('pymongo is not installed on this worker', file=sys.stderr); sys.exit(1)\n"+
-				"client = MongoClient(%q)\n"+
-				"db = client[%q] if %q else client.get_default_database()\n"+
-				"result = db.command(%q)\n"+
-				"print(json.dumps(result, default=str))\n",
-			connURI, database, database, query,
-		)
-	} else {
-		var queryBlock string
-		if !autocommit {
-			queryBlock = fmt.Sprintf(
-				"    trans = conn.begin()\n"+
-					"    try:\n"+
-					"        result = conn.execute(text(%q))\n"+
-					"        try:\n"+
-					"            rows = [dict(r._mapping) for r in result]\n"+
-					"            truncated = len(rows) > %d\n"+
-					"            rows = rows[:%d]\n"+
-					"            print(json.dumps({\"rows\": rows, \"row_count\": len(rows), \"truncated\": truncated}, default=str))\n"+
-					"        except Exception:\n"+
-					"            print(json.dumps({\"rows\": [], \"row_count\": 0, \"truncated\": False, \"message\": \"query executed (no result set)\"}, default=str))\n"+
-					"        trans.commit()\n"+
-					"    except Exception as e:\n"+
-					"        trans.rollback()\n"+
-					"        raise\n",
-				query, maxRows, maxRows,
-			)
-		} else {
-			queryBlock = fmt.Sprintf(
-				"    result = conn.execute(text(%q))\n"+
-					"    try:\n"+
-					"        rows = [dict(r._mapping) for r in result]\n"+
-					"        truncated = len(rows) > %d\n"+
-					"        rows = rows[:%d]\n"+
-					"        print(json.dumps({\"rows\": rows, \"row_count\": len(rows), \"truncated\": truncated}, default=str))\n"+
-					"    except Exception:\n"+
-					"        print(json.dumps({\"rows\": [], \"row_count\": 0, \"truncated\": False, \"message\": \"query executed (no result set)\"}, default=str))\n",
-				query, maxRows, maxRows,
-			)
-		}
-		driverCode = fmt.Sprintf(
-			"import json, sys\n"+
-				"try:\n"+
-				"    from sqlalchemy import create_engine, text\n"+
-				"except ImportError:\n"+
-				"    print('sqlalchemy is not installed on this worker', file=sys.stderr); sys.exit(1)\n"+
-				"engine = create_engine(%q)\n"+
-				"with engine.connect() as conn:\n"+
-				"%s",
-			connURI, queryBlock,
-		)
-	}
-
-	interpreter := findPython()
-	if interpreter == "" {
-		return &ExecResult{ReturnCode: 1, Stderr: "no python interpreter found to run SQL driver script"}
-	}
-
-	tmp, err := writeTempFile("hydra-sql-", ".py", driverCode)
-	if err != nil {
-		return &ExecResult{ReturnCode: 1, Stderr: fmt.Sprintf("failed to write SQL driver script: %v", err)}
-	}
-	defer os.Remove(tmp)
-
-	return runCommand(ctx, []string{interpreter, tmp}, env, "", onStdout, onStderr)
 }
 
 // execHTTP performs an HTTP request and returns the response.
@@ -865,17 +739,9 @@ var (
 
 // DetectCapabilities returns the list of executor types this worker supports.
 func DetectCapabilities() []string {
+	// No "python" or "sql": those jobs run only on Python workers, and the
+	// scheduler routes them by capability (scheduler/utils/affinity.py).
 	caps := []string{"shell", "external"}
-
-	if findPython() != "" {
-		caps = append(caps, "python")
-		// SQL executor uses Python as a bridge — only advertise "sql" if
-		// sqlalchemy actually imports (fail-closed), mirroring the Python
-		// worker's own _detect_capabilities() check.
-		if sqlalchemyImportable() {
-			caps = append(caps, "sql")
-		}
-	}
 	if findPowershell() != "" {
 		caps = append(caps, "powershell")
 	}
@@ -886,28 +752,11 @@ func DetectCapabilities() []string {
 	}
 	// HTTP executor uses Go's stdlib — always available.
 	caps = append(caps, "http")
-	// Sensor executor is always advertised, mirroring the Python worker:
-	// the HTTP sensor path always works via stdlib regardless of "sql"
-	// capability, so a sensor job isn't blocked from dispatch just because
-	// this worker lacks SQL — only a sensor_type="sql" job needs "sql" too
-	// (enforced scheduler-side via affinity, not here).
+	// Sensor executor is always advertised: the HTTP sensor runs on the Go
+	// stdlib. A sensor_type="sql" job also needs "sql", which only Python
+	// workers advertise, so the scheduler never sends one here.
 	caps = append(caps, "sensor")
 	return caps
-}
-
-// sqlalchemyImportable reports whether the bundled Python interpreter can
-// actually import sqlalchemy, mirroring findPython()/findPowershell()'s
-// preflight-check pattern. Advertising "sql" without this check is a
-// capability lie: execSQL/checkSQLSensor both fail at runtime otherwise.
-func sqlalchemyImportable() bool {
-	python := findPython()
-	if python == "" {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, python, "-c", "import sqlalchemy")
-	return cmd.Run() == nil
 }
 
 // DetectShells returns the list of shell interpreters available on this system.
@@ -1018,22 +867,6 @@ func writeTempFile(prefix, suffix, content string) (string, error) {
 		log.Printf("[executor] chmod warning: %v", err)
 	}
 	return path, nil
-}
-
-// findPython returns the first available Python interpreter or "".
-// Honours HYDRA_PYTHON_PATH for non-containerized environments.
-func findPython() string {
-	if configured := strings.TrimSpace(os.Getenv("HYDRA_PYTHON_PATH")); configured != "" {
-		if probeCmd([]string{configured, "--version"}) {
-			return configured
-		}
-	}
-	for _, interp := range []string{"python3", "python"} {
-		if probeCmd([]string{interp, "--version"}) {
-			return interp
-		}
-	}
-	return ""
 }
 
 // findPowershell returns the first available PowerShell binary or "".

@@ -8,7 +8,7 @@
 | **Orchestrator** | Control-plane process: owns all background reconciliation loops (dispatch, failover, schedule, events, monitoring). Can run as a separate process (`python -m scheduler.orchestrator_entrypoint`) or co-located with the API in `combined` mode. |
 | **Redis** | Message bus: job queues, worker coordination, heartbeats, log streaming, run events |
 | **MongoDB** | Durable store: domains, job definitions, run history, credentials |
-| **Workers** | Execution agents: Redis-only at runtime — receive jobs, run them, emit events. Available in Python and Go with feature parity. |
+| **Workers** | Execution agents: Redis-only at runtime — receive jobs, run them, emit events. Two flavors speak the same protocol: the Python worker runs every executor type; the lean Go worker runs shell, external, batch, powershell, http and HTTP sensor jobs (no python or SQL). |
 | **UI** | React frontend: monitors jobs/workers/runs via scheduler REST API and SSE |
 
 ## Runtime Modes
@@ -521,18 +521,20 @@ Jobs with `bypass_concurrency: true` skip the normal capacity check during worke
 
 ## Executor Types
 
-Both Python and Go workers support the following executor types:
+Python and SQL jobs run only on Python workers; the Go worker runs every other type. The scheduler routes by
+capability (it always requires the job's own executor type, plus `sql` for an SQL sensor), so a python or SQL job
+waits for a Python worker rather than going to a Go worker.
 
 | Type | Description | Notes |
 |---|---|---|
 | `shell` | Run a shell script (bash/sh) | Default executor |
 | `external` | Run an external binary | Direct command execution |
-| `python` | Run inline Python code | Python worker has venv/uv support |
+| `python` | Run inline Python code | Python worker only; venv/uv support |
 | `powershell` | Run PowerShell scripts | Requires pwsh or powershell |
 | `batch` | Run Windows batch scripts | Windows only |
-| `sql` | Execute SQL queries | Supports postgres, mysql, mssql, oracle, mongodb; uses credential_ref for secrets |
+| `sql` | Execute SQL queries | Python worker only; supports postgres, mysql, mssql, oracle, mongodb; uses credential_ref for secrets |
 | `http` | Make HTTP requests | REST triggers, webhooks, health checks; supports credential_ref for auth |
-| `sensor` | Poll until a condition is met | HTTP or SQL sensor; runs on worker, not scheduler |
+| `sensor` | Poll until a condition is met | HTTP or SQL sensor; runs on worker, not scheduler; SQL sensors on Python workers only |
 
 ### Sensor Executor
 
@@ -551,10 +553,10 @@ Workers advertise only executor types that pass a concrete preflight check at st
 | Capability | Preflight check |
 |---|---|
 | `shell` / `external` | At least one shell binary executes `exit 0` successfully |
-| `python` | `HYDRA_PYTHON_PATH` or `python3`/`python` found and executable |
+| `python` | Python worker only: `HYDRA_PYTHON_PATH` or `python3`/`python` found and executable |
 | `powershell` | `pwsh` or `powershell` executes `exit 0` successfully |
 | `batch` | Windows OS **and** `cmd.exe` executes `exit 0` successfully |
-| `sql` | Python present **and** `sqlalchemy` importable |
+| `sql` | Python worker only: Python present **and** `sqlalchemy` importable |
 | `http` | Always available (stdlib `urllib`) |
 | `sensor` | Always available (HTTP sensor uses stdlib; SQL sensor requires same as `sql`) |
 

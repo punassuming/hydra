@@ -909,15 +909,13 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 
 	endTS := float64(time.Now().UnixMilli()) / 1000.0
 
-	// source_fetch_ms/env_prep_ms are nil (not 0) when the corresponding step
-	// didn't run for this job, mirroring Python's timings.get(...) returning
-	// None in that case — so duration analytics aren't skewed by fake zeros.
+	// source_fetch_ms is nil (not 0) when no source was fetched, mirroring
+	// Python's timings.get(...) returning None in that case, so duration
+	// analytics aren't skewed by fake zeros. env_prep_ms is always nil here:
+	// only the Python worker prepares a Python environment.
 	var sourceFetchMs, envPrepMs interface{}
 	if result.SourceFetchMs > 0 {
 		sourceFetchMs = round2(result.SourceFetchMs)
-	}
-	if result.EnvPrepMs > 0 {
-		envPrepMs = round2(result.EnvPrepMs)
 	}
 
 	limit := maxLogBytes()

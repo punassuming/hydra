@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
 	"strings"
 	"time"
 )
@@ -68,84 +66,6 @@ func checkHTTPSensor(spec *ExecutorSpec) bool {
 	return false
 }
 
-// checkSQLSensor returns true if the SQL sensor condition is met (the query
-// returns at least one row). Mirrors worker/executor.py's _check_sql_sensor
-// — like the SQL executor (execSQL), this bridges through a Python
-// interpreter since Go has no native driver for these dialects. ctx is the
-// sensor's overall run context (job-kill cancellation); the subprocess is
-// additionally bounded by its own deadline (capped below poll_interval, the
-// same way checkHTTPSensor bounds its request timeout) so a hung connection
-// or query can't block the poll loop from ever re-checking cancellation or
-// the overall sensor timeout.
-func checkSQLSensor(ctx context.Context, spec *ExecutorSpec) bool {
-	connURI := strings.TrimSpace(spec.ConnectionURI)
-	if connURI == "" {
-		return false
-	}
-	query := strings.TrimSpace(spec.Target)
-	if query == "" {
-		return false
-	}
-	dialect := spec.Dialect
-	if dialect == "" {
-		dialect = "postgres"
-	}
-
-	python := findPython()
-	if python == "" {
-		return false
-	}
-
-	var script string
-	if dialect == "mongodb" {
-		script = fmt.Sprintf(
-			"import sys\n"+
-				"try:\n"+
-				"    from pymongo import MongoClient\n"+
-				"    client = MongoClient(%q, serverSelectionTimeoutMS=5000)\n"+
-				"    db = client.get_default_database()\n"+
-				"    result = db.command(%q)\n"+
-				"    sys.exit(0 if result else 1)\n"+
-				"except Exception:\n"+
-				"    sys.exit(1)\n",
-			connURI, query,
-		)
-	} else {
-		script = fmt.Sprintf(
-			"import sys\n"+
-				"try:\n"+
-				"    import sqlalchemy\n"+
-				"    engine = sqlalchemy.create_engine(%q, pool_pre_ping=True)\n"+
-				"    with engine.connect() as conn:\n"+
-				"        result = conn.execute(sqlalchemy.text(%q))\n"+
-				"        row = result.fetchone()\n"+
-				"        sys.exit(0 if row is not None else 1)\n"+
-				"except Exception:\n"+
-				"    sys.exit(1)\n",
-			connURI, query,
-		)
-	}
-
-	tmp, err := writeTempFile("hydra-sensor-sql-", ".py", script)
-	if err != nil {
-		return false
-	}
-	defer os.Remove(tmp)
-
-	pollInterval := spec.PollIntervalSeconds
-	if pollInterval <= 0 {
-		pollInterval = 30
-	}
-	queryTimeout := pollInterval
-	if queryTimeout > 25 {
-		queryTimeout = 25
-	}
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(queryTimeout)*time.Second)
-	defer cancel()
-
-	return exec.CommandContext(runCtx, python, tmp).Run() == nil
-}
-
 // execSensor executes a sensor job: poll until the condition is met or the
 // overall timeout expires. Mirrors worker/executor.py's _execute_sensor —
 // the poll loop runs on the worker, keeping the scheduler free from direct
@@ -182,8 +102,6 @@ func execSensor(ctx context.Context, spec *ExecutorSpec, onStdout func(string)) 
 		switch sensorType {
 		case "http":
 			met = checkHTTPSensor(spec)
-		case "sql":
-			met = checkSQLSensor(ctx, spec)
 		default:
 			return &ExecResult{ReturnCode: 1, Stderr: fmt.Sprintf("unknown sensor_type '%s'", sensorType)}
 		}

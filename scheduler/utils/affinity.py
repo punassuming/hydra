@@ -37,27 +37,30 @@ def executor_types_match(job_exec_types: List[str], worker_capabilities: List[st
 
 
 def normalize_affinity(job: Dict) -> Dict:
-    """Ensure affinity.executor_types is populated from the job's executor type.
+    """Make affinity.executor_types always include what the job's own executor needs.
 
-    This allows jobs to omit executor_types in their affinity and still get
-    correct capability-based worker matching at dispatch time.
+    A job can omit executor_types and still be matched only to workers that can run it. An explicit list is kept
+    as it is, but the job's own executor type is added when the list leaves it out, so a hand-written list (say
+    ``["shell"]`` on a python job) can never send a job to a worker that lacks its executor. That matters because
+    the worker flavors differ on purpose: python and SQL jobs run only on Python workers.
     """
     executor = job.get("executor") or {}
     executor_type = executor.get("type", "")
     if not executor_type:
         return job
+    required = [executor_type]
+    # A SQL-flavored sensor needs a worker with real SQL runtime deps (sqlalchemy importable), not just any worker
+    # that can run sensors at all (the HTTP sensor path needs nothing beyond stdlib) -- require both capabilities
+    # so dispatch doesn't land on a worker that would fail the poll at runtime.
+    if executor_type == "sensor" and executor.get("sensor_type") == "sql":
+        required.append("sql")
     affinity = job.get("affinity") or {}
-    if not affinity.get("executor_types"):
-        executor_types = [executor_type]
-        # A SQL-flavored sensor needs a worker with real SQL runtime deps
-        # (sqlalchemy importable), not just any worker that can run sensors
-        # at all (the HTTP sensor path needs nothing beyond stdlib) — require
-        # both capabilities so dispatch doesn't land on a worker that would
-        # fail the poll at runtime.
-        if executor_type == "sensor" and executor.get("sensor_type") == "sql":
-            executor_types.append("sql")
-        return {**job, "affinity": {**affinity, "executor_types": executor_types}}
-    return job
+    current = list(affinity.get("executor_types") or [])
+    have = {t.lower() for t in current}
+    missing = [t for t in required if t.lower() not in have]
+    if not missing:
+        return job
+    return {**job, "affinity": {**affinity, "executor_types": current + missing}}
 
 
 def passes_affinity(job: Dict, worker: Dict) -> bool:
