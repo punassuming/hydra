@@ -154,26 +154,6 @@ func TestExecute_SourceFetchMsZeroWithoutSource(t *testing.T) {
 	}
 }
 
-func TestExecPython_EnvPrepMsPopulated(t *testing.T) {
-	env := &JobEnvelope{
-		JobID: "test-python-timing",
-		RunID: "run-python-timing",
-		Job: JobDef{
-			Executor: ExecutorSpec{
-				Type: "python",
-				Code: "print('hi')",
-			},
-		},
-	}
-	result := Execute(context.Background(), env, nil, nil)
-	if result.ReturnCode != 0 {
-		t.Skipf("skipping: no python interpreter available (rc=%d, stderr=%s)", result.ReturnCode, result.Stderr)
-	}
-	if result.EnvPrepMs <= 0 {
-		t.Errorf("expected EnvPrepMs > 0 for a python job, got %v", result.EnvPrepMs)
-	}
-}
-
 func TestExecShell_StreamCallbacks(t *testing.T) {
 	var stdoutLines []string
 	env := &JobEnvelope{
@@ -300,44 +280,43 @@ func TestUnsupportedExecutorType(t *testing.T) {
 	}
 }
 
-func TestExecSQL_RequiresConnectionURI(t *testing.T) {
-	env := &JobEnvelope{
-		JobID: "test-sql-1",
-		RunID: "run-sql-1",
-		Job: JobDef{
-			Executor: ExecutorSpec{
-				Type:  "sql",
-				Query: "SELECT 1",
-			},
-		},
+// Python and SQL jobs run only on Python workers: an envelope that reaches
+// the Go worker anyway fails with a message that says so, and never runs.
+func TestExecute_RefusesPythonOnlyJobs(t *testing.T) {
+	cases := []struct {
+		name string
+		spec ExecutorSpec
+		want string
+	}{
+		{"python", ExecutorSpec{Type: "python", Script: "print('hi')"}, "python jobs run only on Python workers"},
+		{"python mixed case", ExecutorSpec{Type: " Python "}, "python jobs run only on Python workers"},
+		{"sql", ExecutorSpec{Type: "sql"}, "sql jobs run only on Python workers"},
+		{"sql sensor", ExecutorSpec{Type: "sensor", SensorType: "SQL", Target: "SELECT 1"}, "SQL sensors run only on Python workers"},
 	}
-	result := Execute(context.Background(), env, nil, nil)
-	if result.ReturnCode != 1 {
-		t.Errorf("expected rc=1 for missing connection_uri, got %d", result.ReturnCode)
-	}
-	if !strings.Contains(result.Stderr, "connection_uri") {
-		t.Errorf("expected stderr to mention connection_uri, got %q", result.Stderr)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var streamed []string
+			env := &JobEnvelope{JobID: "job-" + tc.name, RunID: "run-" + tc.name, Job: JobDef{Executor: tc.spec}}
+			result := Execute(context.Background(), env, func(l string) { streamed = append(streamed, l) }, nil)
+			if result.ReturnCode != 1 {
+				t.Errorf("expected rc=1, got %d", result.ReturnCode)
+			}
+			if !strings.Contains(result.Stderr, tc.want) {
+				t.Errorf("expected stderr to contain %q, got %q", tc.want, result.Stderr)
+			}
+			if len(streamed) != 0 || result.Stdout != "" {
+				t.Errorf("a refused job must not run; got stdout %q, streamed %v", result.Stdout, streamed)
+			}
+		})
 	}
 }
 
-func TestExecSQL_RequiresQuery(t *testing.T) {
-	env := &JobEnvelope{
-		JobID: "test-sql-2",
-		RunID: "run-sql-2",
-		Job: JobDef{
-			Executor: ExecutorSpec{
-				Type:          "sql",
-				ConnectionURI: "postgresql://localhost/test",
-				Query:         "",
-			},
-		},
+func TestExecute_HTTPSensorStillRuns(t *testing.T) {
+	if msg := refusePythonOnly(&ExecutorSpec{Type: "sensor", SensorType: "http"}, "sensor"); msg != "" {
+		t.Errorf("an HTTP sensor must not be refused, got %q", msg)
 	}
-	result := Execute(context.Background(), env, nil, nil)
-	if result.ReturnCode != 1 {
-		t.Errorf("expected rc=1 for empty query, got %d", result.ReturnCode)
-	}
-	if !strings.Contains(result.Stderr, "non-empty query") {
-		t.Errorf("expected stderr to mention non-empty query, got %q", result.Stderr)
+	if msg := refusePythonOnly(&ExecutorSpec{Type: "sensor"}, "sensor"); msg != "" {
+		t.Errorf("a sensor with no sensor_type (HTTP by default) must not be refused, got %q", msg)
 	}
 }
 
@@ -419,29 +398,6 @@ func TestDetectCapabilities_IncludesHTTP(t *testing.T) {
 	}
 }
 
-func TestDetectCapabilities_SQLRequiresPythonAndSQLAlchemy(t *testing.T) {
-	caps := DetectCapabilities()
-	hasPython := false
-	hasSQL := false
-	for _, c := range caps {
-		if c == "python" {
-			hasPython = true
-		}
-		if c == "sql" {
-			hasSQL = true
-		}
-	}
-	// SQL should never be advertised without Python.
-	if !hasPython && hasSQL {
-		t.Error("sql should not be advertised without python")
-	}
-	// SQL should be advertised iff sqlalchemy actually imports — it's not
-	// enough for python to merely be present (that would be a capability lie).
-	if hasSQL != sqlalchemyImportable() {
-		t.Errorf("hasSQL=%v should match sqlalchemyImportable()=%v", hasSQL, sqlalchemyImportable())
-	}
-}
-
 func hasCap(caps []string, want string) bool {
 	for _, c := range caps {
 		if c == want {
@@ -476,49 +432,28 @@ func TestDetectCapabilities_BatchRequiresWindowsAndCmd(t *testing.T) {
 	}
 }
 
-func TestDetectCapabilities_SQLExcludedWhenImportFails(t *testing.T) {
-	// Point HYDRA_PYTHON_PATH at a fake interpreter that answers "--version"
-	// (so findPython() accepts it) but fails "-c import sqlalchemy", to force
-	// the import-preflight to fail deterministically regardless of what's
-	// actually installed on the host running this test.
-	fakePython := writeFakePythonScript(t, false)
-	t.Setenv("HYDRA_PYTHON_PATH", fakePython)
-
-	if sqlalchemyImportable() {
-		t.Error("expected sqlalchemyImportable() to return false when the import fails")
-	}
+// The Go worker never advertises "python" or "sql", even on a host where a
+// Python interpreter with SQLAlchemy is available, so the scheduler never
+// sends it those jobs.
+func TestDetectCapabilities_NeverPythonOrSQL(t *testing.T) {
+	t.Setenv("HYDRA_PYTHON_PATH", writeFakePythonScript(t, true))
 	caps := DetectCapabilities()
-	for _, c := range caps {
-		if c == "sql" {
-			t.Error("expected 'sql' to be excluded from capabilities when sqlalchemy import fails")
+	for _, unwanted := range []string{"python", "sql"} {
+		if hasCap(caps, unwanted) {
+			t.Errorf("Go worker must not advertise %q, got %v", unwanted, caps)
 		}
 	}
-}
-
-func TestDetectCapabilities_SQLIncludedWhenImportSucceeds(t *testing.T) {
-	fakePython := writeFakePythonScript(t, true)
-	t.Setenv("HYDRA_PYTHON_PATH", fakePython)
-
-	if !sqlalchemyImportable() {
-		t.Error("expected sqlalchemyImportable() to return true when the import succeeds")
-	}
-	caps := DetectCapabilities()
-	found := false
-	for _, c := range caps {
-		if c == "sql" {
-			found = true
+	for _, wanted := range []string{"shell", "external", "http", "sensor"} {
+		if !hasCap(caps, wanted) {
+			t.Errorf("Go worker should advertise %q, got %v", wanted, caps)
 		}
-	}
-	if !found {
-		t.Error("expected 'sql' to be included in capabilities when sqlalchemy import succeeds")
 	}
 }
 
 // writeFakePythonScript writes a shell script standing in for a python3
-// interpreter: it exits 0 for any "--version" probe (so findPython() accepts
-// it), and for an "-c ..." probe it exits 0 if importSucceeds is true, 1
-// otherwise — deterministic stand-in for sqlalchemyImportable()'s subprocess
-// check without needing a real Python/sqlalchemy install in the test env.
+// interpreter: it exits 0 for any "--version" probe, and for an "-c ..."
+// probe it exits 0 if importSucceeds is true, 1 otherwise (so it looks like a
+// Python with SQLAlchemy installed, or without it).
 //
 // On Windows a shebang script can't be started directly, so the stand-in is a
 // .bat file with the same behaviour (Windows starts .bat files through cmd).

@@ -6,11 +6,13 @@ tagged pools, which the kubectl backend deliberately does not do (see
 _infra.py's KubectlInfra docstring — pool topology there is Helm's job).
 """
 
+import time
+
 import pytest
 
 from ._config import SKIP_REASON, enabled
 from ._domains import wait_for_worker_online
-from ._jobs import submit_and_wait
+from ._jobs import TERMINAL_STATES, submit_and_wait, submit_job
 
 pytestmark = pytest.mark.skipif(not enabled(), reason=SKIP_REASON)
 
@@ -83,15 +85,12 @@ def test_job_lands_on_the_tagged_pool(domain_factory, infra, config):
     assert run2.get("worker_id") == python_worker
 
 
-def test_go_pool_advertises_sql_when_sqlalchemy_bundled(domain_factory, infra, config):
-    """The Go worker's SQL executor and SQL sensor bridge through a bundled
-    Python interpreter (no native Go DB drivers) — go-worker/Dockerfile
-    installs sqlalchemy/pymongo into that interpreter, and
-    DetectCapabilities() only advertises "sql" after a real
-    `python3 -c "import sqlalchemy"` preflight succeeds. Confirm the built
-    image actually has it, not just the source code claiming it does —
-    a worker that lies about "sql" here would get SQL jobs dispatched to it
-    and fail every one at runtime instead of never being routed there."""
+def test_python_and_sql_jobs_never_go_to_a_go_worker(domain_factory, infra, config):
+    """Python and SQL jobs run only on Python workers. The Go worker advertises
+    neither "python" nor "sql" (its image carries no Python at all), and the
+    scheduler always requires the job's own executor type, so with only a Go
+    worker that matches the job's tags such a job stays pending instead of
+    being dispatched to a worker that cannot run it."""
     domain = domain_factory()
     go_worker = f"hydra-accept-{domain.name}-go-caps"
     infra.start_worker(
@@ -104,4 +103,32 @@ def test_go_pool_advertises_sql_when_sqlalchemy_bundled(domain_factory, infra, c
 
     workers = domain.client.get("/workers/")
     go_info = next(w for w in workers if w.get("worker_id") == go_worker)
-    assert "sql" in (go_info.get("capabilities") or []), go_info
+    capabilities = go_info.get("capabilities") or []
+    assert "python" not in capabilities and "sql" not in capabilities, go_info
+    assert "shell" in capabilities, go_info
+
+    job_ids = []
+    for payload in (
+        {
+            "name": "routing-python-on-go-only",
+            "affinity": {"tags": ["go-caps"]},
+            "executor": {"type": "python", "code": "print('should not run on go')"},
+            "timeout": 30,
+        },
+        {
+            "name": "routing-sql-on-go-only",
+            # A hand-written executor_types list that leaves out "sql" must not let the job through.
+            "affinity": {"tags": ["go-caps"], "executor_types": ["shell"]},
+            "executor": {"type": "sql", "dialect": "postgres", "connection_uri": "postgresql://unused/db", "query": "SELECT 1"},
+            "timeout": 30,
+        },
+    ):
+        job = submit_job(domain.client, payload)
+        job_ids.append(job.get("_id") or job.get("id"))
+
+    # Give the scheduler several dispatch passes; nothing may start on the Go worker.
+    time.sleep(15)
+    for job_id in job_ids:
+        for run in domain.client.get(f"/jobs/{job_id}/runs"):
+            assert not run.get("worker_id"), f"job {job_id} was dispatched to {run.get('worker_id')}: {run}"
+            assert run.get("status") not in TERMINAL_STATES | {"running", "dispatched"}, run

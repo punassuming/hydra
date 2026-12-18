@@ -240,7 +240,7 @@ by the container image:
 
 | Variable | Default | Description |
 |---|---|---|
-| `HYDRA_PYTHON_PATH` | `python3` (PATH lookup) | Full path to Python interpreter for `python`/`sql` executors |
+| `HYDRA_PYTHON_PATH` | `python3` (PATH lookup) | Full path to Python interpreter for `python`/`sql` executors (Python worker only) |
 | `HYDRA_SHELL_PATH` | `/bin/bash` | Full path to bash for `shell` executor |
 | `HYDRA_GIT_PATH` | `git` (PATH lookup) | Full path to git binary for source provisioning |
 | `HYDRA_TEMP_DIR` | OS default (`/tmp`) | Scratch directory for executor temp files |

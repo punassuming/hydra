@@ -1,13 +1,16 @@
 # Hydra Go Worker
 
-A Go implementation of the Hydra worker with feature parity to the existing
-Python worker (`worker/`).
+A lean Go implementation of the Hydra worker for shell, batch and container
+jobs on Linux and Windows. It speaks the same protocol as the Python worker
+(`worker/`): heartbeats, concurrency control, log streaming, kill support,
+source fetching and retries.
 
 ## Status
 
-**Feature-complete.** The Go worker supports all core functionality of the
-Python worker including job execution, heartbeats, concurrency control, log
-streaming, kill support, source fetching, and retry logic.
+**Lean by design.** Python and SQL jobs (and SQL sensors) run only on Python
+workers. The Go worker does not advertise `python` or `sql`, so the scheduler
+never sends it those jobs; one that arrives anyway fails with a message saying
+it needs a Python worker. Its image carries no Python.
 
 ### Supported Features
 
@@ -16,7 +19,7 @@ streaming, kill support, source fetching, and retry logic.
 | Shell executor | ✅ |
 | External executor | ✅ |
 | Batch executor | ✅ |
-| Python executor | ✅ |
+| Python executor | ❌ Python workers only |
 | PowerShell executor | ✅ |
 | Heartbeat + metrics | ✅ |
 | Concurrency control | ✅ |
@@ -34,7 +37,8 @@ streaming, kill support, source fetching, and retry logic.
 | Worker ops logging | ✅ |
 | Rich registration (OS, capabilities, shells, hostname) | ✅ |
 | Domain-scoped Redis ACL | ✅ |
-| SQL executor | ✅ (bridges through a bundled Python interpreter — no native Go DB drivers) |
+| SQL executor and SQL sensor | ❌ Python workers only |
+| HTTP executor and HTTP sensor | ✅ |
 | Impersonation / Kerberos | ✅ (Linux/macOS, via `sudo`/`kinit`) |
 
 ## Prerequisites
@@ -109,7 +113,7 @@ go-worker/
     ├── redisclient/
     │   └── client.go               # Redis connection setup (go-redis)
     ├── executor/
-    │   ├── executor.go             # Job execution engine (shell/external/batch/python/powershell)
+    │   ├── executor.go             # Job execution engine (shell/external/batch/powershell/http/sensor)
     │   └── executor_test.go        # Executor tests
     ├── source/
     │   └── source.go               # Source provisioning (git/copy/rsync)
