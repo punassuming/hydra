@@ -73,7 +73,11 @@ class WorkspaceCache:
         if cache_mode == "never":
             # Fall back to ephemeral temp directory (current behaviour).
             tmp = tempfile.mkdtemp(prefix=f"hydra-source-{job_id}-")
-            fetch_fn(tmp, source_config)
+            try:
+                fetch_fn(tmp, source_config)
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
             return tmp, lambda: shutil.rmtree(tmp, ignore_errors=True)
 
         cache_key = self._cache_key(source_config)
@@ -90,7 +94,12 @@ class WorkspaceCache:
                 raise FileNotFoundError(f"cache mode is 'always' but no cached workspace exists at {cache_path}")
             else:
                 os.makedirs(cache_path, exist_ok=True)
-                fetch_fn(cache_path, source_config)
+                try:
+                    fetch_fn(cache_path, source_config)
+                except BaseException:
+                    # Leave nothing behind: an empty or half-fetched entry would count as a cache hit next time.
+                    shutil.rmtree(cache_path, ignore_errors=True)
+                    raise
                 self._touch(cache_path)
             self._evict_if_needed()
 
@@ -136,30 +145,25 @@ class WorkspaceCache:
             return 0.0
 
     def _git_update(self, cache_path: str, source_config: dict) -> None:
-        """Fast-update a cached git workspace."""
+        """Fast-update a cached git workspace.
+
+        Private repositories authenticate the same way as the first clone (the token travels in git's environment,
+        see ``git_auth_env``); the checkout itself never holds it.
+        """
         import subprocess
+
+        from .git import git_auth_env
 
         git = os.environ.get("HYDRA_GIT_PATH", "").strip() or "git"
         ref = source_config.get("ref", "main")
+        env = git_auth_env(source_config.get("url") or "", source_config.get("token") or "")
         try:
-            subprocess.run(
-                [git, "fetch", "-q", "origin"],
-                cwd=cache_path,
-                capture_output=True,
-                timeout=120,
-            )
-            subprocess.run(
-                [git, "checkout", ref],
-                cwd=cache_path,
-                capture_output=True,
-                timeout=60,
-            )
-            subprocess.run(
-                [git, "pull", "-q", "--ff-only"],
-                cwd=cache_path,
-                capture_output=True,
-                timeout=120,
-            )
+            for args, timeout in (
+                ([git, "fetch", "-q", "origin"], 120),
+                ([git, "checkout", ref], 60),
+                ([git, "pull", "-q", "--ff-only"], 120),
+            ):
+                subprocess.run(args, cwd=cache_path, capture_output=True, timeout=timeout, env=env)
         except Exception:
             pass  # best effort; stale cache is better than no cache
 
