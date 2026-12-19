@@ -69,7 +69,7 @@ scheduler:
   replicas: 1
   image:
     repository: hydra-scheduler
-    tag: 0.5.0
+    tag: 0.5.1
   service:
     type: ClusterIP
     port: 8000
@@ -110,7 +110,7 @@ ui:
   replicas: 1
   image:
     repository: hydra-ui
-    tag: 0.5.0
+    tag: 0.5.1
   service:
     type: ClusterIP
     port: 80
@@ -139,7 +139,7 @@ workers:
     extraEnv: []
     image:
       repository: hydra-worker
-      tag: 0.5.0
+      tag: 0.5.1
     resources:
       requests:
         cpu: 100m
@@ -173,7 +173,7 @@ workers:
     extraEnv: []
     image:
       repository: hydra-go-worker
-      tag: 0.5.0
+      tag: 0.5.1
     resources:
       requests:
         cpu: 50m
@@ -199,7 +199,7 @@ domainSeed:
   extraDomains: []
   image:
     repository: hydra-scheduler
-    tag: 0.5.0
+    tag: 0.5.1
 ingress:
   enabled: false
   className: ''

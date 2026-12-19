@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.1](https://github.com/punassuming/hydra/compare/v0.5.0...v0.5.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **lite:** create a new data dir before registering the Windows service ([0058dc0](https://github.com/punassuming/hydra/commit/0058dc001102797517f9b434985fd448f1fb5c8b))
+* **windows:** job text encoding, lite stop and service fixes, Windows CI workflow ([552f71f](https://github.com/punassuming/hydra/commit/552f71f22df6260a6b8b998997c2210ddf534054))
+* **windows:** read job text as UTF-8, drain and clean up lite workers, quote service paths ([21bece5](https://github.com/punassuming/hydra/commit/21bece5088f4acfc6ed2b871691bfa6f6ec6cbcf))
+* **windows:** read the OS code page without the UTF-8 mode warning and fix Windows test details ([3d6216f](https://github.com/punassuming/hydra/commit/3d6216fac68b8026e8274c37e086131add609855))
+
 ## [0.5.0](https://github.com/punassuming/hydra/compare/v0.4.1...v0.5.0) (2026-12-18)
 
 
