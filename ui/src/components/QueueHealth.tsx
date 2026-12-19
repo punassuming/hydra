@@ -77,7 +77,12 @@ export function QueueHealth() {
           columns={columns}
           pagination={false}
           size="small"
-          locale={{ emptyText: "No queue pressure data available." }}
+          locale={{
+            emptyText:
+              pressureQuery.isError && !pressureQuery.data
+                ? "Queue health couldn't be loaded."
+                : "No queue pressure data available.",
+          }}
         />
       </Space>
     </Card>

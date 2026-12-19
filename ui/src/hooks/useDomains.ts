@@ -1,13 +1,21 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchDomains } from "../api/admin";
+import { getTokenContext } from "../api/client";
 
 type DomainOption = { domain: string; label: string };
 
 export function useDomains() {
   const [options, setOptions] = useState<DomainOption[]>([]);
 
-  const adminQuery = useQuery({ queryKey: ["domains"], queryFn: fetchDomains, staleTime: 10000, retry: false });
+  // Listing domains is admin-only: unless calls go out with the admin token it can only fail, so don't make it.
+  const adminQuery = useQuery({
+    queryKey: ["domains"],
+    queryFn: fetchDomains,
+    staleTime: 10000,
+    retry: false,
+    enabled: getTokenContext().source === "admin",
+  });
 
   useEffect(() => {
     if (adminQuery.data?.domains?.length) {

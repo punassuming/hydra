@@ -91,6 +91,34 @@ def test_followups_run_exactly_once(env):
     assert len([r for r in store.list_runs(job_id=job["_id"]) if r["trigger"] == "retry"]) == 1
 
 
+def test_no_thread_sees_a_failed_run_before_its_retry_is_queued(env, monkeypatch):
+    # The pipeline engine (maintenance-loop reconcile) reads a task's run under store.lock and settles the task as
+    # failed if the run failed with no retry. A read between the terminal write and the retry enqueue made a retried
+    # pipeline task fail on slow machines.
+    store, _, life = env
+    job = mkjob(store, max_retries=1, schedule={"mode": "cron", "cron": "0 0 1 1 *"})
+    run = store.enqueue_run(job["_id"])
+    seen = []
+
+    def observe():
+        with store.lock:
+            seen.append((store.get_run(run["id"])["status"], store.retry_of(run["id"]) is not None))
+
+    observer = threading.Thread(target=observe)
+    real_finish = store.finish_run
+
+    def finish_then_race(*args, **kwargs):
+        result = real_finish(*args, **kwargs)
+        observer.start()
+        observer.join(timeout=0.5)  # gives the observer its chance right after the terminal write
+        return result
+
+    monkeypatch.setattr(store, "finish_run", finish_then_race)
+    fail(store, life, run)
+    observer.join(timeout=10)
+    assert seen == [("failed", True)]
+
+
 def test_dependents_trigger_on_success_only(env):
     store, _, life = env
     cron = {"mode": "cron", "cron": "0 0 1 1 *"}

@@ -57,4 +57,10 @@ describe("QueueHealth", () => {
     expect(screen.queryByText(/starved for workers/i)).not.toBeInTheDocument();
     expect(screen.getByText("none")).toBeInTheDocument();
   });
+
+  it("says queue health couldn't be loaded instead of showing an empty table", async () => {
+    mockFetchQueuePressure.mockRejectedValue(new Error("unreachable"));
+    renderWithProviders(<QueueHealth />);
+    await waitFor(() => expect(screen.getByText("Queue health couldn't be loaded.")).toBeInTheDocument());
+  });
 });

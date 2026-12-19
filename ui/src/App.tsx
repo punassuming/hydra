@@ -14,6 +14,7 @@ import { HydraLogo } from "./components/HydraLogo";
 import { HeaderSettings } from "./components/HeaderSettings";
 import { AuthPrompt } from "./components/AuthPrompt";
 import { InvestigateDrawer } from "./components/InvestigateDrawer";
+import { ConnectionBanner } from "./components/ConnectionBanner";
 import { AUTH_REQUIRED_EVENT, hasAnyToken } from "./api/client";
 import { WorkerDetailPage } from "./pages/WorkerDetail";
 import { ActiveDomainProvider, useActiveDomain } from "./context/ActiveDomainContext";
@@ -204,6 +205,7 @@ function AppShell({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode: (
           </div>
         </Header>
         <InvestigateDrawer open={investigateOpen} onClose={() => setInvestigateOpen(false)} />
+        <ConnectionBanner />
         <Content
           style={{
             background: darkMode ? "#0c1220" : colors.bgSecondary,

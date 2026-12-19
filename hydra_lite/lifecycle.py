@@ -44,11 +44,20 @@ class Lifecycle:
         event_type: Optional[str] = None,
         timings: Optional[dict] = None,
     ) -> dict:
-        run, changed = self.store.finish_run(run_id, status, returncode, reason, attempt, event_type, timings)
+        # Hold the store lock from the terminal write until any retry is queued. Pipeline advances (the maintenance
+        # loop's reconcile, other runs' hooks) take the same lock, so none can see this run failed with no retry yet
+        # and settle its task as failed for good.
+        with self.store.lock:
+            run, changed = self.store.finish_run(run_id, status, returncode, reason, attempt, event_type, timings)
+            if changed:
+                try:
+                    self._post_run(run)
+                except Exception:  # a follow-up bug must never wedge the worker
+                    log.exception("post-run actions failed for run %s", run_id)
         if changed:
             try:
-                self._follow_up(run)
-            except Exception:  # a follow-up bug must never wedge the worker
+                self.pipelines.on_run_changed(run)
+            except Exception:
                 log.exception("post-run actions failed for run %s", run_id)
         return run
 

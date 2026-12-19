@@ -253,6 +253,17 @@ def _load_popped_run(r, db, domain: str, member: str):
     return run, job
 
 
+# A run that can't go out yet (no eligible worker, or overlap_policy=queue with another run active) waits this long,
+# times its no-worker count and capped at the max, before it is tried again.
+NO_WORKER_RETRY_SECONDS = float(os.getenv("SCHEDULER_NO_WORKER_RETRY_SECONDS", "1"))
+NO_WORKER_RETRY_MAX_SECONDS = float(os.getenv("SCHEDULER_NO_WORKER_RETRY_MAX_SECONDS", "10"))
+
+
+def _park(r, domain: str, run_id: str, delay: float) -> None:
+    """Put a pending run that can't go out yet on the delayed set, so the scheduling loop moves on to other runs."""
+    r.zadd(run_queue.delayed_key(domain), {run_id: time.time() + max(delay, 0.0)})
+
+
 def scheduling_loop(stop_event: threading.Event):
     r = get_redis()
     db = get_db()
@@ -279,7 +290,6 @@ def scheduling_loop(stop_event: threading.Event):
             run_id = run["_id"]
             job_id = job["_id"]
             domain = run.get("domain") or job.get("domain", domain)
-            priority = run_queue.job_priority(job)
             bypass_concurrency = bool(job.get("bypass_concurrency", False))
             enqueue_reason = run.get("enqueue_reason")
             retry_attempt = int(run.get("retry_attempt") or 0)
@@ -291,8 +301,7 @@ def scheduling_loop(stop_event: threading.Event):
                 run_queue.open_run(db, job_id, run_queue.ACTIVE_STATES, exclude=run_id) is not None
                 or r.exists(f"job_running:{domain}:{job_id}")
             ):
-                r.zadd(run_queue.pending_key(domain), {run_id: priority})
-                time.sleep(1)
+                _park(r, domain, run_id, NO_WORKER_RETRY_SECONDS)
                 continue
 
             # Sensor jobs are dispatched through the normal worker path.
@@ -344,7 +353,10 @@ def scheduling_loop(stop_event: threading.Event):
                 db.job_runs.update_one(
                     {"_id": run_id, "status": run_queue.PENDING}, {"$set": {"no_worker_count": no_worker_count}}
                 )
-                r.zadd(run_queue.pending_key(domain), {run_id: priority})
+                # Park the run on the delayed set rather than the due set: among equal priorities the due set always
+                # pops the highest id first, so a run put straight back would be popped again on every pass and
+                # starve the runs behind it. The reconcile loop moves it back once its short wait is over.
+                _park(r, domain, run_id, min(NO_WORKER_RETRY_SECONDS * no_worker_count, NO_WORKER_RETRY_MAX_SECONDS))
                 event_bus.publish(
                     "job_pending",
                     {
@@ -355,7 +367,6 @@ def scheduling_loop(stop_event: threading.Event):
                         "no_worker_count": no_worker_count,
                     },
                 )
-                time.sleep(1)
                 continue
             wid = worker["worker_id"]
             claimed = run_queue.claim_run(db, run_id, wid)

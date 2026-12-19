@@ -126,8 +126,18 @@ def test_second_daemon_on_the_same_data_dir_refuses_and_logs_go_to_a_rotating_fi
             # uvicorn finishes its graceful shutdown and then re-raises SIGTERM; systemd treats that as a clean stop
             assert first.wait(timeout=40) in (0, -signal.SIGTERM)
             assert "Finished server process" in (tmp_path / "data" / "daemon.log").read_text(encoding="utf-8")
-        # after the first daemon is gone the lock is free again
-        DaemonLock(tmp_path / "data" / "daemon.lock").acquire().release()
+        # after the first daemon is gone the lock is free again. Windows drops a dead process's byte-range locks
+        # asynchronously ("the time it takes ... depends upon available system resources", LockFileEx docs), so a
+        # free lock may take a moment to show there.
+        lock_deadline = time.time() + (15 if sys.platform == "win32" else 0)
+        while True:
+            try:
+                DaemonLock(tmp_path / "data" / "daemon.lock").acquire().release()
+                break
+            except AlreadyRunning:
+                if time.time() >= lock_deadline:
+                    raise
+                time.sleep(0.2)
     finally:
         if first.poll() is None:
             first.kill()
