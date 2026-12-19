@@ -198,3 +198,37 @@ def test_missing_systemd_is_explained(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(sys, "platform", "linux")
     assert main(["lite", "service", "install", "--python", "/usr/bin/python3"]) == 1
     assert "systemctl was not found" in capsys.readouterr().err
+
+
+def test_windows_command_keeps_a_spaced_data_dir_as_one_argument():
+    spec = ServiceSpec(python="C:\\Program Files\\Py\\python.exe", data_dir="C:\\Users\\Jane Doe\\hydra data", port=8765)
+    cmd = windows.build_command(spec)
+    assert cmd == (
+        '"C:\\Program Files\\Py\\python.exe" -m hydra_lite --service --port 8765 --data-dir "C:\\Users\\Jane Doe\\hydra data"'
+    )
+
+
+def test_register_script_splits_a_quoted_program_from_its_arguments():
+    # A plain split on the first space registered "C:\Program as the program for any interpreter under Program
+    # Files or a user folder with a space in it.
+    assert windows_tasks.split_command('"C:\\Program Files\\Py\\pythonw.exe" -m hydra_lite --service') == (
+        "C:\\Program Files\\Py\\pythonw.exe",
+        "-m hydra_lite --service",
+    )
+    assert windows_tasks.split_command("C:\\py\\python.exe -m x") == ("C:\\py\\python.exe", "-m x")
+    assert windows_tasks.split_command("python.exe") == ("python.exe", "")
+    script = windows_tasks.build_register_script("\\Hydra\\T", '"C:\\Program Files\\Py\\pythonw.exe" -m hydra_lite')
+    assert "-Execute 'C:\\Program Files\\Py\\pythonw.exe'" in script and "-Argument '-m hydra_lite'" in script
+
+
+def test_windows_install_creates_a_new_data_dir_so_the_task_can_start(monkeypatch, tmp_path):
+    # Task Scheduler fails to start a task whose working directory is missing (0x8007010B), seen on Windows CI.
+    monkeypatch.setattr(windows_tasks, "_IS_WINDOWS", True)
+    monkeypatch.setattr(windows_tasks, "install_task", lambda *a, **k: None)
+    monkeypatch.setattr(windows_tasks, "start_task", lambda *a, **k: None)
+    data_dir = tmp_path / "new data dir"
+    windows.WindowsTaskService().install(ServiceSpec(python="C:\\py\\python.exe", data_dir=str(data_dir)))
+    assert data_dir.is_dir()
+    dry = tmp_path / "dry"
+    windows.WindowsTaskService().install(ServiceSpec(python="C:\\py\\python.exe", data_dir=str(dry)), dry_run=True)
+    assert not dry.exists()  # a dry run changes nothing

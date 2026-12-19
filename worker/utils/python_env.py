@@ -13,7 +13,7 @@ def _venv_python_path(venv_dir: str) -> str:
 
 
 def _run(cmd: List[str]):
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
 
 
 def _install_requirements(python_bin: str, requirements: List[str], requirements_file: Optional[str]):

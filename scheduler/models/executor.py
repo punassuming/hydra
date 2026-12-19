@@ -1,6 +1,7 @@
+import codecs
 from typing import Annotated, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class KerberosConfig(BaseModel):
@@ -15,6 +16,24 @@ class ExecutorBase(BaseModel):
     workdir: Optional[str] = None
     impersonate_user: Optional[str] = None
     kerberos: Optional[KerberosConfig] = None
+    # How the worker reads the job's output and writes its script file. Unset means UTF-8 on every OS. "oem" is the
+    # Windows console code page (what cmd.exe and older console tools print), "locale" the OS code page; any other
+    # value is a codec name such as cp1252 or shift_jis. Go workers pass output through as bytes and ignore it.
+    output_encoding: Optional[str] = None
+
+    @field_validator("output_encoding")
+    @classmethod
+    def _known_encoding(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        name = value.strip().lower()
+        if name in {"oem", "locale"}:
+            return name
+        try:
+            codecs.lookup(name)
+        except LookupError as exc:
+            raise ValueError(f"unknown output_encoding {value!r}") from exc
+        return name
 
 
 class PythonEnvironment(BaseModel):

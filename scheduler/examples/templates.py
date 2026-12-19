@@ -252,6 +252,7 @@ TEMPLATES = [
             "type": "shell",
             "shell": "bash",
             "script": (
+                # portable-ok: this demo job is pinned to Linux workers (affinity os=linux)
                 "set -euo pipefail\n"
                 "file=/tmp/hydra-demo-cache.txt\n"
                 'echo "written at $(date -u +%FT%TZ) by $(hostname)" > "${file}"\n'

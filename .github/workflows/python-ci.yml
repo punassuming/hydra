@@ -15,7 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Windows runs in windows.yml (same job names), with its own skip check and smoke tests.
+        os: [ubuntu-latest, macos-latest]
         python-version: ["3.11", "3.13"]
 
     steps:
@@ -32,6 +33,10 @@ jobs:
           uv sync --frozen --dev --all-extras
 
       - name: Run tests
+        env:
+          # Text I/O without an explicit encoding in Hydra's own code fails the run (see pytest.ini): it works here
+          # and breaks on Windows, where Python falls back to the ANSI code page.
+          PYTHONWARNDEFAULTENCODING: "1"
         run: |
           uv run --frozen pytest tests/ --ignore=tests/test_end_to_end.py -v --basetemp="${{ runner.temp }}/pytest"
 
@@ -55,6 +60,9 @@ jobs:
 
       - name: Run ruff
         run: uv run --frozen ruff check .
+
+      - name: Portability check (code that works on Linux and breaks on Windows)
+        run: uv run --frozen python scripts/check_portability.py
 
   helm:
     name: Helm chart lint + template

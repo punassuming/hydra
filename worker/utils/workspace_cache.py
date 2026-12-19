@@ -123,14 +123,14 @@ class WorkspaceCache:
     def _touch(path: str) -> None:
         """Update the mtime of the sentinel file inside *path*."""
         sentinel = os.path.join(path, ".hydra_cache_ts")
-        with open(sentinel, "w") as f:
+        with open(sentinel, "w", encoding="utf-8") as f:
             f.write(str(time.time()))
 
     @staticmethod
     def _last_used(path: str) -> float:
         sentinel = os.path.join(path, ".hydra_cache_ts")
         try:
-            with open(sentinel) as f:
+            with open(sentinel, encoding="utf-8") as f:
                 return float(f.read().strip())
         except Exception:
             return 0.0

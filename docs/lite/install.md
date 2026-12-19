@@ -55,6 +55,9 @@ Notes:
 * Windows: the task runs while you are logged on. Starting at boot with nobody logged in needs an administrator and a
   stored password; use the NSSM recipe in [`../windows-worker-bootstrap.md`](../windows-worker-bootstrap.md) with
   `python -m hydra_lite --service` if you need that.
+* Stopping with jobs running: runs still in progress when the daemon stops are marked lost on the next start and
+  follow their retry setting. On Windows, `service stop` and signing out end the task at once, and the daemon's
+  workers and every process their jobs started end with it, so nothing keeps running unattended.
 * Install Hydra with `uv tool install`/`pipx` first: a service that points at a throw-away `uv run` environment stops
   working when that environment is cleaned up (the installer warns when it sees one).
 * Logs: `daemon.log` (rotating, 10 MB x 5) and `workers/*.log` in the data directory.

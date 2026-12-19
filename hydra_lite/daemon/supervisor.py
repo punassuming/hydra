@@ -17,6 +17,7 @@ from ..config import Config
 from ..logging_setup import rotate_if_large
 from ..store import NotFound, Store
 from ..worker.router import WorkerRouter
+from .winjob import KillOnCloseJob
 
 log = logging.getLogger("hydra_lite.supervisor")
 
@@ -49,6 +50,7 @@ class Supervisor:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_scale_up = 0.0
+        self._job = KillOnCloseJob()  # Windows: workers (and their jobs) end when the daemon does
 
     # ----------------------------------------------------------------- control
     def start(self) -> None:
@@ -99,8 +101,8 @@ class Supervisor:
             procs = [(w, w.proc) for w in self.workers.values() if w.proc and w.proc.poll() is None]
             for w, _ in procs:
                 w.wanted = False
-        for _, proc in procs:
-            self._terminate(proc, force=False)
+        for w, proc in procs:
+            self._ask_to_drain(w, proc)
         deadline = time.monotonic() + STOP_GRACE_SECONDS
         for _, proc in procs:
             try:
@@ -124,20 +126,46 @@ class Supervisor:
             "WORKER_ID": worker.worker_id,
             "MAX_CONCURRENCY": str(worker.max_concurrency),
             "WORKER_TAGS": ",".join(worker.tags),
-            "WORKER_SHUTDOWN_GRACE_SECONDS": str(int(STOP_GRACE_SECONDS)),
+            # A few seconds short of the supervisor's own grace, so the worker cancels and reports overrunning jobs
+            # itself before it is force-killed.
+            "WORKER_SHUTDOWN_GRACE_SECONDS": str(max(1, int(STOP_GRACE_SECONDS) - 5)),
+            "HYDRA_WORKER_STOP_FILE": str(self._stop_file(worker)),
         }
+        self._stop_file(worker).unlink(missing_ok=True)
         kwargs: dict = {"stdin": subprocess.DEVNULL, "env": env}
         rotate_if_large(log_dir / f"{worker.worker_id}.log")
         out = open(log_dir / f"{worker.worker_id}.log", "ab")  # noqa: SIM115 - owned by the child
         kwargs.update(stdout=out, stderr=subprocess.STDOUT)
         if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            # CREATE_NO_WINDOW: a daemon started detached or as a service has no console, so each worker (a
+            # console program) would otherwise open a console window of its own.
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         else:
             kwargs["start_new_session"] = True
         worker.proc = subprocess.Popen([sys.executable, "-m", "hydra_lite.worker"], **kwargs)  # noqa: S603
+        self._job.assign(worker.proc)
         out.close()
         worker.last_busy = time.monotonic()
         log.info("started worker %s (pid %s)", worker.worker_id, worker.proc.pid)
+
+    def _stop_file(self, worker: ManagedWorker) -> Path:
+        return Path(self.config.data_dir) / "workers" / f"{worker.worker_id}.stop"
+
+    def _ask_to_drain(self, worker: ManagedWorker, proc: subprocess.Popen) -> None:
+        """Ask a worker to finish its runs and exit.
+
+        POSIX gets SIGTERM. On Windows ``terminate()`` is ``TerminateProcess``: no handler runs, the worker's job
+        processes are left running, and the daemon then retries those runs while the first copies still run. A
+        console control event would need a shared console, which a service has not got, so the worker watches for
+        a stop file instead. ``shutdown`` force-kills the whole tree if the drain overstays.
+        """
+        if sys.platform == "win32":
+            try:
+                self._stop_file(worker).write_text("stop\n", encoding="utf-8")
+                return
+            except OSError:
+                log.warning("could not write the stop file for %s; terminating it", worker.worker_id)
+        self._terminate(proc, force=False)
 
     @staticmethod
     def _terminate(proc: subprocess.Popen, force: bool) -> None:
