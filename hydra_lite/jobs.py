@@ -15,6 +15,7 @@ from scheduler.utils.job_secrets import (  # noqa: F401 - MASKED_SECRET re-expor
 from scheduler.utils.job_validation import unsupported_field_errors, validate_job_definition
 from scheduler.utils.schedule import initialize_schedule
 
+
 class JobValidationError(ValueError):
     def __init__(self, errors: list[str]):
         super().__init__("; ".join(errors))
