@@ -25,7 +25,11 @@ export function RetryAdvancedSection({ payload, updatePayload }: Props) {
             min={0}
             style={{ width: "100%" }}
             value={payload.max_retries ?? 0}
-            onChange={(value) => updatePayload("max_retries", Number(value))}
+            onChange={(value) => {
+              // Same setting as the form's main "Retries" field; keep retry_count in step with it.
+              updatePayload("max_retries", Number(value));
+              updatePayload("retry_count", Number(value));
+            }}
           />
         </Form.Item>
       </Col>
