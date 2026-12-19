@@ -809,7 +809,7 @@ def test_no_worker_count_increments_on_miss():
         scheduling_loop(stop)
 
     assert db.job_runs.find_one({"_id": run_id})["no_worker_count"] == 3
-    assert r.zscore("job_queue:prod:pending", run_id) is not None
+    assert r.zscore(run_queue.delayed_key("prod"), run_id) is not None
 
 
 def test_no_worker_count_in_queue_overview():

@@ -31,15 +31,15 @@ def worker(wid="w1"):
     return {"worker_id": wid, "current_running": 0, "max_concurrency": 4, "tags": [], "os": "linux", "capabilities": ["shell"]}
 
 
-def dispatch_once(r, db, workers=None):
-    """Run one pass of the scheduling loop against the fakes."""
+def dispatch_once(r, db, workers=None, passes=1):
+    """Run ``passes`` passes of the scheduling loop against the fakes."""
     stop = threading.Event()
     real_bzpopmax = r.bzpopmax
     calls = {"n": 0}
 
     def bzpopmax(keys, timeout=2):
         calls["n"] += 1
-        if calls["n"] > 1:
+        if calls["n"] > passes:
             stop.set()
             return None
         return real_bzpopmax(keys, timeout)
@@ -136,12 +136,49 @@ def test_a_run_that_is_no_longer_pending_is_not_dispatched(env):
     assert envelopes(r) == []
 
 
+def parked(r, run_id):
+    """A run waiting on the delayed set, out of the due set, until the reconcile loop moves it back."""
+    return r.zscore(run_queue.delayed_key("prod"), run_id) is not None and r.zscore("job_queue:prod:pending", run_id) is None
+
+
 def test_no_eligible_worker_puts_the_run_back_and_counts_the_miss(env):
     r, db = env
     run_id = run_queue.enqueue_run(r, db, make_job(), reason="manual_run")
     dispatch_once(r, db, [])
-    assert r.zscore("job_queue:prod:pending", run_id) is not None
+    assert parked(r, run_id)
     assert db.job_runs.find_one({"_id": run_id})["no_worker_count"] == 1
+    assert run_queue.promote_due(r, db, "prod", now=time.time() + 60) == 1
+    assert r.zscore("job_queue:prod:pending", run_id) is not None
+
+
+def test_the_wait_before_another_try_grows_with_the_misses_up_to_a_cap(env):
+    r, db = env
+    run_id = run_queue.enqueue_run(r, db, make_job(), reason="manual_run")
+    db.job_runs.update_one({"_id": run_id}, {"$set": {"no_worker_count": 3}})
+    before = time.time()
+    dispatch_once(r, db, [])
+    assert 4 <= r.zscore(run_queue.delayed_key("prod"), run_id) - before <= 5
+    db.job_runs.update_one({"_id": run_id}, {"$set": {"no_worker_count": 500}})
+    run_queue.promote_due(r, db, "prod", now=time.time() + 60)
+    before = time.time()
+    dispatch_once(r, db, [])
+    assert 10 <= r.zscore(run_queue.delayed_key("prod"), run_id) - before <= 11
+
+
+def test_a_run_no_worker_can_take_does_not_hold_up_other_runs_of_its_priority(env):
+    """Among runs of equal priority the queue pops the highest id first. A run no worker can take used to go back with
+    the same score, so it was popped again on every pass and the runs behind it never went out."""
+    r, db = env
+    linux = make_job("linux-job", executor={"type": "shell", "script": "echo hi"})
+    windows = make_job("windows-job", executor={"type": "batch", "script": "echo hi"}, affinity={"os": ["windows"]})
+    db.job_definitions = FakeMongo(jobs=[linux, windows]).job_definitions
+    with patch("scheduler.utils.run_queue.new_run_id", side_effect=["aaa-linux", "zzz-windows"]):
+        linux_run = run_queue.enqueue_run(r, db, linux, reason="schedule")
+        stuck_run = run_queue.enqueue_run(r, db, windows, reason="manual_run")
+    dispatch_once(r, db, [worker()], passes=5)
+    assert [e["run_id"] for e in envelopes(r)] == [linux_run]
+    stuck = db.job_runs.find_one({"_id": stuck_run})
+    assert stuck["status"] == "pending" and stuck["no_worker_count"] >= 1
 
 
 GO_CAPS = ["shell", "external", "http", "sensor"]  # what the Go worker advertises: never python or sql
@@ -174,7 +211,7 @@ def test_python_and_sql_runs_stay_pending_with_only_go_workers(env, executor, af
     run_id = run_queue.enqueue_run(r, db, job, reason="manual_run")
     dispatch_once(r, db, [go_worker()])
     assert envelopes(r, "go1") == []
-    assert r.zscore("job_queue:prod:pending", run_id) is not None
+    assert parked(r, run_id)
     doc = db.job_runs.find_one({"_id": run_id})
     assert doc["status"] == "pending" and doc["no_worker_count"] == 1
 
@@ -215,8 +252,23 @@ def test_overlap_queue_holds_a_run_while_another_run_of_the_job_is_active(env):
     r.zrem("job_queue:prod:pending", first)
     second = run_queue.enqueue_run(r, db, make_job(), reason="manual_run")
     dispatch_once(r, db, [worker()])
-    assert envelopes(r) == [] and r.zscore("job_queue:prod:pending", second) is not None
+    assert envelopes(r) == [] and parked(r, second)
     assert db.job_runs.find_one({"_id": second})["no_worker_count"] == 0  # waiting, not starving
+
+
+def test_a_run_held_by_overlap_queue_does_not_hold_up_other_jobs(env):
+    r, db = env
+    held_job = make_job("zzz-held", schedule={"overlap_policy": "queue"})
+    other_job = make_job("aaa-other")
+    db.job_definitions = FakeMongo(jobs=[held_job, other_job]).job_definitions
+    with patch("scheduler.utils.run_queue.new_run_id", side_effect=["zzz-1", "zzz-2", "aaa-1"]):
+        first = run_queue.enqueue_run(r, db, held_job, reason="manual_run")
+        db.job_runs.update_one({"_id": first}, {"$set": {"status": "running"}})
+        r.zrem("job_queue:prod:pending", first)
+        run_queue.enqueue_run(r, db, held_job, reason="manual_run")
+        other = run_queue.enqueue_run(r, db, other_job, reason="manual_run")
+    dispatch_once(r, db, [worker()], passes=3)
+    assert [e["run_id"] for e in envelopes(r)] == [other]
 
 
 def test_a_run_of_a_deleted_job_is_dropped(env):

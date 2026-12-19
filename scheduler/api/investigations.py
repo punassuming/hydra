@@ -386,7 +386,8 @@ def _investigate_queue_starvation(r, jobs: list, db=None) -> list:
         by_domain.setdefault(job.get("domain", "prod"), {})[job["_id"]] = job
     worst: dict = {}
     for domain, domain_jobs in by_domain.items():
-        members = r.zrange(run_queue.pending_key(domain), 0, -1) or []
+        # A run no worker can take waits on the delayed set between tries, so look at both sets.
+        members = (r.zrange(run_queue.pending_key(domain), 0, -1) or []) + (r.zrange(run_queue.delayed_key(domain), 0, -1) or [])
         for member, info in run_queue.describe_members(r, db, domain, members).items():
             job_id = info.get("job_id") or member
             job = domain_jobs.get(job_id)

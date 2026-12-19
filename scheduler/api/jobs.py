@@ -852,14 +852,17 @@ def queue_pressure(request: Request):
     results: List[Dict[str, Any]] = []
     now = time.time()
     for dom in known_domains:
-        # Pending backlog
-        pending_total = int(r.zcard(f"job_queue:{dom}:pending") or 0)
+        # Pending backlog: runs on the due set plus runs waiting on the delayed set (retry backoff, a future start,
+        # or a short wait after no worker could take them).
+        pending_total = int(r.zcard(run_queue.pending_key(dom)) or 0) + int(r.zcard(run_queue.delayed_key(dom)) or 0)
 
         # Walk pending items to find stalled jobs (no_worker_count >= threshold)
         stalled_jobs: List[str] = []
         max_no_worker_count = 0
         if pending_total > 0:
-            all_pending = r.zrange(run_queue.pending_key(dom), 0, -1) or []
+            all_pending = (r.zrange(run_queue.pending_key(dom), 0, -1) or []) + (
+                r.zrange(run_queue.delayed_key(dom), 0, -1) or []
+            )
             for member, info in run_queue.describe_members(r, get_db(), dom, all_pending).items():
                 nwc = int(info.get("no_worker_count") or 0)
                 if nwc > max_no_worker_count:
