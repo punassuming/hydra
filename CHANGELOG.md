@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.2](https://github.com/punassuming/hydra/compare/v0.5.1...v0.5.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **lite:** keep a retried pipeline task from failing in a race ([261b34f](https://github.com/punassuming/hydra/commit/261b34fb456d598e680d6ccde179c98190df232c))
+* **scheduler:** stop one unplaceable run from starving others of its priority ([1090f7f](https://github.com/punassuming/hydra/commit/1090f7f52e355f0a63d0e18e86db32a9631b56c0))
+* stop one unplaceable run from starving others, and show when the UI can't reach the scheduler ([814b8ce](https://github.com/punassuming/hydra/commit/814b8ce9f06202e7ccf0e9467437ffd80484ba12))
+* **ui:** say so when the scheduler can't be reached instead of showing zeros ([e8bf827](https://github.com/punassuming/hydra/commit/e8bf8278ce68c386f7b285195485dfebdaeb5f78))
+
 ## [0.5.1](https://github.com/punassuming/hydra/compare/v0.5.0...v0.5.1) (2026-12-19)
 
 
