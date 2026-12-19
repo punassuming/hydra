@@ -1,0 +1,80 @@
+"""Jobs don't inherit Hydra's own credentials from the worker (or lite daemon) environment."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from worker.utils import job_env
+from worker.utils.os_exec import run_command
+
+FIXTURE = Path(__file__).parent / "fixtures" / "job_env_contract.json"
+
+WORKER_ENV = {
+    "PATH": "/usr/bin",
+    "HOME": "/home/hydra",
+    "LC_ALL": "C.UTF-8",
+    "API_TOKEN": "domain-token",
+    "REDIS_PASSWORD": "redis-pw",
+    "REDIS_URL": "redis://:pw@redis:6379/0",
+    "HYDRA_TOKEN": "lite-token",
+    "MY_APP_SETTING": "keep-me",
+}
+
+
+def test_lists_match_the_contract_shared_with_the_go_worker():
+    fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    assert sorted(job_env.HYDRA_OWN_SECRETS) == fixture["hydra_own_secrets"]
+    assert sorted(job_env.MINIMAL_KEEP) == fixture["minimal_keep"]
+    assert list(job_env._MINIMAL_KEEP_PREFIXES) == fixture["minimal_keep_prefixes"]
+
+
+def test_scrub_is_the_default_and_drops_only_hydra_credentials():
+    env = job_env.base_job_env(WORKER_ENV)
+    assert not {"API_TOKEN", "REDIS_PASSWORD", "REDIS_URL", "HYDRA_TOKEN"} & env.keys()
+    assert {"PATH", "HOME", "LC_ALL", "MY_APP_SETTING"} <= env.keys()
+
+
+def test_minimal_keeps_only_the_basics():
+    env = job_env.base_job_env({**WORKER_ENV, "WORKER_JOB_ENV": "minimal"})
+    assert env == {"PATH": "/usr/bin", "HOME": "/home/hydra", "LC_ALL": "C.UTF-8"}
+
+
+def test_passthrough_and_inherit():
+    env = job_env.base_job_env({**WORKER_ENV, "WORKER_JOB_ENV_PASSTHROUGH": "REDIS_URL"})
+    assert env["REDIS_URL"] and "API_TOKEN" not in env
+    assert job_env.base_job_env({**WORKER_ENV, "WORKER_JOB_ENV": "inherit"})["API_TOKEN"] == "domain-token"
+    assert job_env.job_env_mode({"WORKER_JOB_ENV": "bogus"}) == "scrub"
+
+
+@pytest.mark.skipif(not __import__("shutil").which("bash"), reason="needs bash")
+def test_a_job_cannot_read_the_worker_token(monkeypatch):
+    monkeypatch.setenv("API_TOKEN", "synthetic-domain-token")
+    monkeypatch.setenv("REDIS_PASSWORD", "synthetic-redis-pw")
+    rc, out, _ = run_command('echo "[$API_TOKEN][$REDIS_PASSWORD]"', shell="bash")
+    assert rc == 0 and out.strip() == "[][]"
+
+
+@pytest.mark.skipif(not __import__("shutil").which("bash"), reason="needs bash")
+def test_job_env_still_overrides(monkeypatch):
+    monkeypatch.setenv("API_TOKEN", "synthetic-domain-token")
+    rc, out, _ = run_command('echo "$API_TOKEN"', shell="bash", env={"API_TOKEN": "the-job-set-this"})
+    assert out.strip() == "the-job-set-this"
+
+
+def test_failed_fetch_leaves_no_cache_entry(tmp_path):
+    from worker.utils.workspace_cache import WorkspaceCache
+
+    cache = WorkspaceCache(cache_root=str(tmp_path))
+
+    def boom(dest, cfg):
+        raise RuntimeError("network down")
+
+    source = {"protocol": "copy", "url": "/nope", "cache": "auto"}
+    for _ in range(2):  # the second call must try to fetch again, not run in an empty directory
+        with pytest.raises(RuntimeError):
+            cache.get_or_create("prod", "j1", source, boom)
+    with pytest.raises(RuntimeError):
+        cache.get_or_create("prod", "j1", {**source, "cache": "never"}, boom)
+    leftovers = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert leftovers == []

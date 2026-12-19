@@ -815,9 +815,11 @@ func buildEnv(executorEnv, params map[string]string) map[string]string {
 	return merged
 }
 
-// mergeOSEnv returns os.Environ() with the extra key=value pairs overlaid.
+// mergeOSEnv returns the job's share of the worker environment (see
+// jobenv.go: Hydra's own credentials are left out) with the extra key=value
+// pairs overlaid.
 func mergeOSEnv(extra map[string]string) []string {
-	base := os.Environ()
+	base := jobProcessEnv()
 	if len(extra) == 0 {
 		return base
 	}
