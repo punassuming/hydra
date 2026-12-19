@@ -45,6 +45,10 @@ export function JobsDashboard() {
     .slice(0, 5);
 
   const successRate = totalRuns > 0 ? ((successRuns / totalRuns) * 100).toFixed(1) : "0";
+  // A failed load is not "zero": show a dash rather than a number that looks real.
+  const UNKNOWN = "–";
+  const overviewFailed = overviewQuery.isError && !overviewQuery.data;
+  const historyFailed = historyQuery.isError && !historyQuery.data;
 
   return (
     <Space direction="vertical" size="large" style={{ width: "100%" }}>
@@ -52,7 +56,7 @@ export function JobsDashboard() {
         <Col xs={24} sm={12} md={6}>
           <MetricCard
             title="Total Jobs"
-            value={totalJobs}
+            value={overviewFailed ? UNKNOWN : totalJobs}
             loading={overviewQuery.isLoading}
             prefix={<ClockCircleOutlined />}
             tooltip="Total number of jobs configured in the system"
@@ -61,7 +65,7 @@ export function JobsDashboard() {
         <Col xs={24} sm={12} md={6}>
           <MetricCard
             title="Success Rate"
-            value={`${successRate}%`}
+            value={overviewFailed ? UNKNOWN : `${successRate}%`}
             loading={overviewQuery.isLoading}
             prefix={<CheckCircleOutlined />}
             tooltip="Percentage of successful runs"
@@ -71,7 +75,7 @@ export function JobsDashboard() {
         <Col xs={24} sm={12} md={6}>
           <MetricCard
             title="Failed Runs"
-            value={failedRuns}
+            value={overviewFailed ? UNKNOWN : failedRuns}
             loading={overviewQuery.isLoading}
             prefix={<CloseCircleOutlined />}
             tooltip="Total number of failed runs"
@@ -81,7 +85,7 @@ export function JobsDashboard() {
         <Col xs={24} sm={12} md={6}>
           <MetricCard
             title="Running Now"
-            value={runningRuns}
+            value={historyFailed ? UNKNOWN : runningRuns}
             loading={historyQuery.isLoading}
             prefix={<SyncOutlined spin />}
             tooltip="Jobs currently running"
@@ -139,6 +143,8 @@ export function JobsDashboard() {
               </List.Item>
             )}
           />
+        ) : historyFailed ? (
+          <Empty description="Recent runs couldn't be loaded" image={Empty.PRESENTED_IMAGE_SIMPLE} />
         ) : (
           <Empty description="No failed jobs recently" image={Empty.PRESENTED_IMAGE_SIMPLE} />
         )}

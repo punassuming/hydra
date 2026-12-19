@@ -8,6 +8,30 @@ const API_BASE_RAW = (runtimeApiBase && runtimeApiBase.trim()) || import.meta.en
 // prefix, so it is resolved against the page and API paths are appended to it rather than replacing its path.
 const API_BASE = new URL(API_BASE_RAW, window.location.origin).toString().replace(/\/+$/, "");
 
+/** Where the UI sends API calls, for messages: the host (and any path prefix), without a trailing slash. */
+export const API_BASE_LABEL = API_BASE.replace(/^https?:\/\//, "");
+
+/** A call that never got an HTTP answer: the scheduler is down, unreachable, or blocked by the browser (CORS). */
+export class ApiUnreachableError extends Error {
+  constructor() {
+    super(`Can't reach the Hydra scheduler at ${API_BASE_LABEL}`);
+    this.name = "ApiUnreachableError";
+  }
+}
+
+export function isApiUnreachable(error: unknown): boolean {
+  return error instanceof ApiUnreachableError;
+}
+
+/**
+ * Retry policy for queries. Most views poll every few seconds, and a poll restarts a query that is still retrying,
+ * so react-query's default (3 retries over ~7 s) kept a failing query "loading" forever and its error never showed.
+ * An unreachable scheduler is not retried at all (the next poll tries again); any other error is retried once.
+ */
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  return !isApiUnreachable(error) && failureCount < 1;
+}
+
 export function apiUrl(path: string): URL {
   return new URL(API_BASE + (path.startsWith("/") ? path : `/${path}`));
 }
@@ -163,7 +187,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!url.searchParams.has("domain")) {
     url.searchParams.set("domain", activeDomain);
   }
-  const res = await fetch(url.toString(), { ...init, headers });
+  let res: Response;
+  try {
+    res = await fetch(url.toString(), { ...init, headers });
+  } catch {
+    // fetch only rejects when there is no HTTP response at all (network down, DNS, refused, CORS).
+    throw new ApiUnreachableError();
+  }
   return handleResponse<T>(res);
 }
 
