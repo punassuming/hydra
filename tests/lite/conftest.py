@@ -66,7 +66,9 @@ def live_server(daemon):
 @pytest.fixture()
 def sub_daemon(tmp_path):
     """A daemon that supervises real worker processes (one permanent worker by default)."""
-    return Daemon(make_config(tmp_path, worker_mode="subprocess", default_workers=1, max_workers=3, heartbeat_ttl=3.0))
+    # Workers beat every 2 s. A 3 s limit leaves one second of slack, which a busy Windows runner can miss; the run
+    # is then marked lost though the worker is fine. Scale it like every other wait.
+    return Daemon(make_config(tmp_path, worker_mode="subprocess", default_workers=1, max_workers=3, heartbeat_ttl=scaled(3.0)))
 
 
 @pytest.fixture()
