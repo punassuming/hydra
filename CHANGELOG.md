@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3](https://github.com/punassuming/hydra/compare/v0.5.2...v0.5.3) (2026-12-20)
+
+
+### Tests
+
+* The release-gated acceptance suite's worker failover test now watches the newest run, so it can see the retried run succeed after a worker is killed. It had read the oldest run since 0.4.0 ([#142](https://github.com/punassuming/hydra/pull/142)). No change to Hydra itself in this release.
+
 ## [0.5.2](https://github.com/punassuming/hydra/compare/v0.5.1...v0.5.2) (2026-12-20)
 
 
