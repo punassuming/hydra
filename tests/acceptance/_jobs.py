@@ -8,6 +8,22 @@ from ._client import Client
 TERMINAL_STATES = {"success", "failed", "timed_out"}
 
 
+def newest_run(runs: list[dict]) -> Optional[dict]:
+    """The most recent run in a ``GET /jobs/{id}/runs`` list.
+
+    That endpoint returns runs oldest first, by ``start_ts``. A run that is queued or dispatched but not started yet
+    has no ``start_ts`` and is newer than any run that has started; among equals, the later one in the list wins.
+    """
+    if not runs:
+        return None
+    def rank(item):
+        index, run = item
+        start = run.get("start_ts")
+        return (start is None, start or "", index)
+
+    return max(enumerate(runs), key=rank)[1]
+
+
 def submit_job(client: Client, payload: dict) -> dict:
     return client.post("/jobs/", payload)
 
