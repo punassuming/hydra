@@ -15,9 +15,13 @@ import pytest
 from ._config import SKIP_REASON, enabled
 from ._domains import wait_for_worker_online
 from ._infra import wait_until
-from ._jobs import submit_and_wait
+from ._jobs import newest_run, submit_and_wait
 
 pytestmark = pytest.mark.skipif(not enabled(), reason=SKIP_REASON)
+
+
+def _run_id(run: dict):
+    return run.get("_id") or run.get("id")
 
 
 @pytest.fixture(autouse=True)
@@ -54,12 +58,14 @@ def test_worker_failover_reassigns_a_job_killed_mid_run(domain_factory, infra, c
     )
     job_id = job.get("_id") or job.get("id")
 
+    # GET /jobs/{id}/runs lists runs oldest first, so the run to watch is newest_run(), not runs[0].
     def _is_running():
-        runs = domain.client.get(f"/jobs/{job_id}/runs")
-        return bool(runs) and runs[0].get("status") == "running"
+        latest = newest_run(domain.client.get(f"/jobs/{job_id}/runs"))
+        return bool(latest) and latest.get("status") == "running"
 
     wait_until(_is_running, timeout=15, interval=0.5, description="the job to start running")
-    running_worker = domain.client.get(f"/jobs/{job_id}/runs")[0].get("worker_id")
+    first_run = newest_run(domain.client.get(f"/jobs/{job_id}/runs"))
+    running_worker = first_run.get("worker_id")
     assert running_worker in (survivor, victim)
     other_worker = survivor if running_worker == victim else victim
 
@@ -70,14 +76,14 @@ def test_worker_failover_reassigns_a_job_killed_mid_run(domain_factory, infra, c
     # Heartbeat TTL (default 10s) + failover_loop's own poll cadence (2s) +
     # re-dispatch + the job's own runtime, with slack for slower hardware.
     def _recovered():
-        runs = domain.client.get(f"/jobs/{job_id}/runs")
-        return bool(runs) and runs[0].get("status") == "success"
+        latest = newest_run(domain.client.get(f"/jobs/{job_id}/runs"))
+        return bool(latest) and _run_id(latest) != _run_id(first_run) and latest.get("status") == "success"
 
     wait_until(_recovered, timeout=max(90, config.timeout_seconds), interval=1.0,
                description="the failed-over job to succeed on its retry")
     runs = domain.client.get(f"/jobs/{job_id}/runs")
-    latest = runs[0]
-    cut_off = [r for r in runs[1:] if r.get("worker_id") == running_worker]
+    latest = newest_run(runs)
+    cut_off = [r for r in runs if _run_id(r) == _run_id(first_run)]
     assert cut_off and cut_off[0].get("status") == "failed", (
         f"expected the run on the killed worker to be recorded as failed: {runs}"
     )
