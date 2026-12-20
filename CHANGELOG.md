@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.5.2](https://github.com/punassuming/hydra/compare/v0.5.1...v0.5.2) (2026-12-20)
+
+
+### Behaviour change
+
+* Jobs no longer see Hydra's own environment variables from the worker (such as `API_TOKEN` or `REDIS_URL`). Set `WORKER_JOB_ENV_PASSTHROUGH` to pass named ones through, or `WORKER_JOB_ENV=inherit` for all of them ([#141](https://github.com/punassuming/hydra/pull/141))
+
+### Bug Fixes
+
+* **api:** keep a job's domain fixed and its secrets masked everywhere ([e4c77af](https://github.com/punassuming/hydra/commit/e4c77af167f629532e1b0d4f2a42919ff7766532))
+* **api:** validate HTTP jobs and refuse unenforced global locks ([05d0aad](https://github.com/punassuming/hydra/commit/05d0aad43db724ca0abf87779c66be8354bc4692))
+* keep job domains fixed and secrets masked; accept HTTP jobs; make retry edits stick ([69df968](https://github.com/punassuming/hydra/commit/69df968b5907993d12456efe0f0c65f7ca94d37c))
+* **lite:** keep a retried pipeline task from failing in a race ([261b34f](https://github.com/punassuming/hydra/commit/261b34fb456d598e680d6ccde179c98190df232c))
+* **scheduler:** stop one unplaceable run from starving others of its priority ([1090f7f](https://github.com/punassuming/hydra/commit/1090f7f52e355f0a63d0e18e86db32a9631b56c0))
+* stop one unplaceable run from starving others, and show when the UI can't reach the scheduler ([814b8ce](https://github.com/punassuming/hydra/commit/814b8ce9f06202e7ccf0e9467437ffd80484ba12))
+* **ui:** make the two retry inputs one setting ([fb0eeb4](https://github.com/punassuming/hydra/commit/fb0eeb421bf575e44b48f9b4bb0025b6c26120f7))
+* **ui:** say so when the scheduler can't be reached instead of showing zeros ([e8bf827](https://github.com/punassuming/hydra/commit/e8bf8278ce68c386f7b285195485dfebdaeb5f78))
+* **worker:** keep git tokens out of checkouts, argv and run output ([ad11870](https://github.com/punassuming/hydra/commit/ad118705d3bb304eece76e2316b1293ae2e96d2e))
+* **worker:** keep the worker's credentials and git tokens away from jobs ([c0d7692](https://github.com/punassuming/hydra/commit/c0d7692ae2cfcd50e11928d7ecb36c23c8b6722f))
+* **worker:** stop jobs inheriting Hydra's own credentials ([2b56361](https://github.com/punassuming/hydra/commit/2b56361456f0d3aac087ae0940949722d9cecd99))
+
 ## [0.5.1](https://github.com/punassuming/hydra/compare/v0.5.0...v0.5.1) (2026-12-19)
 
 
