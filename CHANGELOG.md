@@ -3,6 +3,10 @@
 ## [0.5.2](https://github.com/punassuming/hydra/compare/v0.5.1...v0.5.2) (2026-12-20)
 
 
+### Behaviour change
+
+* Jobs no longer see Hydra's own environment variables from the worker (such as `API_TOKEN` or `REDIS_URL`). Set `WORKER_JOB_ENV_PASSTHROUGH` to pass named ones through, or `WORKER_JOB_ENV=inherit` for all of them ([#141](https://github.com/punassuming/hydra/pull/141))
+
 ### Bug Fixes
 
 * **api:** keep a job's domain fixed and its secrets masked everywhere ([e4c77af](https://github.com/punassuming/hydra/commit/e4c77af167f629532e1b0d4f2a42919ff7766532))
