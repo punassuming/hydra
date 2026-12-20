@@ -1,4 +1,7 @@
-"""The acceptance suite only runs on release PRs; its helpers are checked here on every run."""
+"""Helpers of the release-gated suite in tests/acceptance, checked on every CI run (that suite only runs on release PRs).
+
+The file name avoids the word "acceptance": tests/acceptance/conftest.py skips every collected test whose path has it.
+"""
 
 from acceptance._jobs import newest_run
 
