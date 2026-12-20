@@ -8,6 +8,7 @@ import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..runtime import _resolve_shell
+from .job_env import base_job_env
 
 IS_WINDOWS = platform.system().lower().startswith("win")
 
@@ -72,7 +73,7 @@ def kill_process_tree(proc: "subprocess.Popen") -> None:
 
 
 def _merged_env(extra: Optional[Dict[str, str]], encoding: str = DEFAULT_OUTPUT_ENCODING) -> Dict[str, str]:
-    merged = os.environ.copy()
+    merged = base_job_env()  # the worker's environment minus Hydra's own credentials (see job_env.py)
     merged.update(child_env_defaults(encoding))
     if extra:
         merged.update({k: str(v) for k, v in extra.items()})

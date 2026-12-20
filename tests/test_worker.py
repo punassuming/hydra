@@ -252,21 +252,33 @@ def test_file_criteria_no_criteria_passes():
     job = {"completion": {}}
     ok, reason = evaluate_file_criteria(job, time.time())
     assert ok
-    from worker.utils.git import _inject_token_into_url
-
-    url = "https://github.com/user/repo.git"
-    result = _inject_token_into_url(url, "mytoken")
-    assert "x-oauth-token:mytoken@github.com" in result
-    assert result.startswith("https://")
 
 
-def test_git_token_injection_ssh_passthrough():
-    from worker.utils.git import _inject_token_into_url
+def test_git_token_goes_to_git_only_as_a_host_scoped_header():
+    import base64
 
-    url = "git@github.com:user/repo.git"
-    result = _inject_token_into_url(url, "mytoken")
-    # SSH URLs should pass through unchanged
-    assert result == url
+    from worker.utils.git import git_auth_env
+
+    env = git_auth_env("https://github.com/user/repo.git", "mytoken", environ={"PATH": "/usr/bin"})
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraHeader"
+    assert env["GIT_CONFIG_VALUE_0"] == "Authorization: Basic " + base64.b64encode(b"x-oauth-token:mytoken").decode()
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_git_auth_env_appends_to_existing_git_config():
+    from worker.utils.git import git_auth_env
+
+    env = git_auth_env("https://git.example.com:8443/r.git", "t", environ={"GIT_CONFIG_COUNT": "2"})
+    assert env["GIT_CONFIG_COUNT"] == "3"
+    assert env["GIT_CONFIG_KEY_2"] == "http.https://git.example.com:8443/.extraHeader"
+
+
+def test_git_token_ssh_url_gets_no_header():
+    from worker.utils.git import git_auth_env
+
+    env = git_auth_env("git@github.com:user/repo.git", "mytoken", environ={})
+    assert "GIT_CONFIG_COUNT" not in env
 
 
 def test_ensure_worker_registration_refreshes_missing_registry():
@@ -340,45 +352,39 @@ def test_ensure_worker_registration_handles_refresh_failure():
     assert refreshed is False
 
 
-def test_git_token_injection_empty_token():
-    from worker.utils.git import _inject_token_into_url
+def test_git_token_empty_token_adds_no_header():
+    from worker.utils.git import git_auth_env
 
-    url = "https://github.com/user/repo.git"
-    result = _inject_token_into_url(url, "")
-    assert result == url
+    assert "GIT_CONFIG_COUNT" not in git_auth_env("https://github.com/user/repo.git", "", environ={})
 
 
-def test_git_remote_credential_cleanup_is_required(monkeypatch):
-    import subprocess
-    from unittest.mock import MagicMock
-
-    from worker.utils.git import _strip_credentials_from_remote
-
-    run = MagicMock()
-    monkeypatch.setattr(subprocess, "run", run)
-    _strip_credentials_from_remote("/workspace", "https://example.com/repo.git")
-
-    run.assert_called_once_with(
-        ["git", "remote", "set-url", "origin", "https://example.com/repo.git"],
-        cwd="/workspace",
-        check=True,
-        capture_output=True,
-    )
-
-
-def test_git_remote_credential_cleanup_failure_propagates(monkeypatch):
+def test_git_fetch_keeps_the_token_out_of_disk_and_errors(tmp_path):
+    """A private-repo clone leaves no credentials in .git/config; a failed one leaves no directory and no token in
+    the error (which becomes the run's stderr)."""
+    import shutil
     import subprocess
 
     import pytest
 
-    from worker.utils.git import _strip_credentials_from_remote
+    from worker.utils.git import GitFetchError, fetch_git_source
 
-    def fail(*args, **kwargs):
-        raise subprocess.CalledProcessError(1, args[0])
+    if not shutil.which("git"):
+        pytest.skip("git not installed")
+    origin = tmp_path / "origin"
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    subprocess.run(
+        ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"],
+        check=True,
+    )
+    dest = tmp_path / "ws"
+    fetch_git_source(str(origin), "", str(dest), token="SYNTHETIC-PAT")
+    assert "SYNTHETIC-PAT" not in (dest / ".git" / "config").read_text(encoding="utf-8")
 
-    monkeypatch.setattr(subprocess, "run", fail)
-    with pytest.raises(subprocess.CalledProcessError):
-        _strip_credentials_from_remote("/workspace", "https://example.com/repo.git")
+    failed = tmp_path / "ws2"
+    with pytest.raises(GitFetchError) as exc:
+        fetch_git_source("https://x-oauth-token:SYNTHETIC-PAT@127.0.0.1:9/x.git", "main", str(failed), token="SYNTHETIC-PAT")
+    assert "SYNTHETIC-PAT" not in str(exc.value)
+    assert not failed.exists()
 
 
 def test_copy_source_directory():

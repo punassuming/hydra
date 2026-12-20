@@ -4,11 +4,14 @@
 package source
 
 import (
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -21,81 +24,111 @@ func gitBin() string {
 }
 
 // FetchGit clones a git repository to dest, checking out ref.
-// token is injected into HTTPS URLs for private repository auth.
 // When sparsePath is non-empty, a sparse-checkout is used.
+//
+// A token for a private HTTPS repository reaches git only through its
+// environment (GIT_CONFIG_COUNT/KEY/VALUE, git 2.31+) as an Authorization
+// header scoped to the repository's host, so it is never in a command line,
+// .git/config, or an error message. Mirrors worker/utils/git.py.
 func FetchGit(repoURL, ref, dest, token, sparsePath string) error {
-	cloneURL := repoURL
-	if token != "" {
-		cloneURL = injectToken(repoURL, token)
-	}
+	env := GitAuthEnv(os.Environ(), repoURL, token)
+	var err error
 	if sparsePath != "" {
-		return sparseClone(cloneURL, repoURL, ref, dest, sparsePath)
+		err = sparseClone(repoURL, ref, dest, sparsePath, env)
+	} else {
+		err = fullClone(repoURL, ref, dest, env)
 	}
-	return fullClone(cloneURL, repoURL, ref, dest)
-}
-
-// stripCredentials rewrites the origin remote to cleanURL so no credentials
-// injected by injectToken remain in dest/.git/config once the network
-// operation that needed them is done. Mirrors worker/utils/git.py's
-// _strip_credentials_from_remote. Failure is fatal: continuing could cache
-// or execute a checkout whose .git/config still contains a personal access
-// token.
-func stripCredentials(dest, cleanURL string) error {
-	git := gitBin()
-	cmd := exec.Command(git, "remote", "set-url", "origin", cleanURL)
-	cmd.Dir = dest
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("git remote set-url failed: %s", string(out))
+	if err != nil {
+		return errors.New(redactToken(err.Error(), token))
 	}
 	return nil
 }
 
-func fullClone(cloneURL, cleanURL, ref, dest string) error {
-	git := gitBin()
+// GitAuthEnv returns environ plus the git settings that send token as HTTP
+// basic auth (user x-oauth-token, as GitHub and GitLab accept) to repoURL's
+// host only, and that stop git from prompting. environ is returned with only
+// the no-prompt setting added when there is no token or the URL isn't HTTP(S).
+func GitAuthEnv(environ []string, repoURL, token string) []string {
+	env := append(append([]string(nil), environ...), "GIT_TERMINAL_PROMPT=0")
+	if token == "" {
+		return env
+	}
+	u, err := url.Parse(repoURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return env
+	}
+	count := 0
+	for _, entry := range environ {
+		if v, ok := strings.CutPrefix(entry, "GIT_CONFIG_COUNT="); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				count = n
+			}
+		}
+	}
+	basic := base64.StdEncoding.EncodeToString([]byte("x-oauth-token:" + token))
+	key := fmt.Sprintf("http.%s://%s/.extraHeader", u.Scheme, u.Host)
+	filtered := env[:0]
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, "GIT_CONFIG_COUNT=") {
+			filtered = append(filtered, entry)
+		}
+	}
+	return append(filtered,
+		fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", count, key),
+		fmt.Sprintf("GIT_CONFIG_VALUE_%d=Authorization: Basic %s", count, basic),
+		fmt.Sprintf("GIT_CONFIG_COUNT=%d", count+1),
+	)
+}
+
+// redactToken removes token, and the basic-auth value made from it, from text.
+func redactToken(text, token string) string {
+	if token == "" {
+		return text
+	}
+	basic := base64.StdEncoding.EncodeToString([]byte("x-oauth-token:" + token))
+	return strings.ReplaceAll(strings.ReplaceAll(text, basic, "********"), token, "********")
+}
+
+func gitCmd(env []string, dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command(gitBin(), args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	return cmd
+}
+
+func fullClone(repoURL, ref, dest string, env []string) error {
 	// Try shallow clone first.
-	cmd := exec.Command(git, "clone", "-q", "--depth", "1", cloneURL, dest)
-	if err := cmd.Run(); err != nil {
+	if err := gitCmd(env, "", "clone", "-q", "--depth", "1", repoURL, dest).Run(); err != nil {
 		// Fall back to full clone.
 		os.RemoveAll(dest)
 		os.MkdirAll(dest, 0755)
-		cmd = exec.Command(git, "clone", "-q", cloneURL, dest)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := gitCmd(env, "", "clone", "-q", repoURL, dest).CombinedOutput(); err != nil {
 			return fmt.Errorf("git clone failed: %s", string(out))
 		}
 	}
 	if ref != "" {
-		cmd = exec.Command(git, "checkout", ref)
-		cmd.Dir = dest
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := gitCmd(env, dest, "checkout", ref).CombinedOutput(); err != nil {
 			return fmt.Errorf("git checkout %s failed: %s", ref, string(out))
-		}
-	}
-	if cleanURL != "" && cleanURL != cloneURL {
-		if err := stripCredentials(dest, cleanURL); err != nil {
-			return err
 		}
 	}
 	return nil
 }
 
-func sparseClone(cloneURL, cleanURL, ref, dest, sparsePath string) error {
-	git := gitBin()
+func sparseClone(repoURL, ref, dest, sparsePath string, env []string) error {
 	os.MkdirAll(dest, 0755)
 	run := func(args ...string) error {
-		cmd := exec.Command(args[0], args[1:]...)
-		cmd.Dir = dest
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%s failed: %s", args[0], string(out))
+		if out, err := gitCmd(env, dest, args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("git %s failed: %s", args[0], string(out))
 		}
 		return nil
 	}
-	if err := run(git, "init", "-q", dest); err != nil {
+	if err := run("init", "-q", dest); err != nil {
 		return err
 	}
-	if err := run(git, "remote", "add", "origin", cloneURL); err != nil {
+	if err := run("remote", "add", "origin", repoURL); err != nil {
 		return err
 	}
-	if err := run(git, "sparse-checkout", "set", "--cone", sparsePath); err != nil {
+	if err := run("sparse-checkout", "set", "--cone", sparsePath); err != nil {
 		return err
 	}
 	fetchRef := ref
@@ -103,10 +136,8 @@ func sparseClone(cloneURL, cleanURL, ref, dest, sparsePath string) error {
 		fetchRef = "HEAD"
 	}
 	// Try shallow fetch first.
-	cmd := exec.Command(git, "fetch", "-q", "--depth", "1", "origin", fetchRef)
-	cmd.Dir = dest
-	if err := cmd.Run(); err != nil {
-		if err := run(git, "fetch", "-q", "origin", fetchRef); err != nil {
+	if err := gitCmd(env, dest, "fetch", "-q", "--depth", "1", "origin", fetchRef).Run(); err != nil {
+		if err := run("fetch", "-q", "origin", fetchRef); err != nil {
 			return err
 		}
 	}
@@ -114,31 +145,7 @@ func sparseClone(cloneURL, cleanURL, ref, dest, sparsePath string) error {
 	if checkoutRef == "" {
 		checkoutRef = "FETCH_HEAD"
 	}
-	if err := run(git, "checkout", checkoutRef); err != nil {
-		return err
-	}
-	if cleanURL != "" && cleanURL != cloneURL {
-		if err := stripCredentials(dest, cleanURL); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func injectToken(rawURL, token string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return rawURL
-	}
-	host := u.Hostname()
-	if u.Port() != "" {
-		host = host + ":" + u.Port()
-	}
-	u.User = url.UserPassword("x-oauth-token", token)
-	return u.String()
+	return run("checkout", checkoutRef)
 }
 
 // FetchCopy copies a local file or directory to dest.

@@ -1,6 +1,7 @@
 package source
 
 import (
+	"encoding/base64"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,77 +9,92 @@ import (
 	"testing"
 )
 
-// TestStripCredentials verifies that stripCredentials rewrites the origin
-// remote so a token injected by injectToken does not remain in
-// dest/.git/config once the network operation that needed it is done.
-func TestStripCredentials(t *testing.T) {
-	dir := t.TempDir()
-	if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
-		t.Fatalf("git init failed: %s", string(out))
-	}
+const secret = "super-secret-token"
 
-	dirtyURL := "https://x-oauth-token:super-secret-token@github.com/example/repo.git"
-	cleanURL := "https://github.com/example/repo.git"
-
-	addCmd := exec.Command("git", "remote", "add", "origin", dirtyURL)
-	addCmd.Dir = dir
-	if out, err := addCmd.CombinedOutput(); err != nil {
-		t.Fatalf("git remote add failed: %s", string(out))
+func envValue(env []string, key string) string {
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, key+"="); ok {
+			return v
+		}
 	}
+	return ""
+}
 
-	if err := stripCredentials(dir, cleanURL); err != nil {
-		t.Fatalf("stripCredentials returned error: %v", err)
+// TestGitAuthEnv_ScopesTheTokenToTheRepoHost checks the token travels only as
+// a host-scoped Authorization header in git's environment.
+func TestGitAuthEnv_ScopesTheTokenToTheRepoHost(t *testing.T) {
+	env := GitAuthEnv([]string{"PATH=/usr/bin"}, "https://github.com/example/repo.git", secret)
+	if envValue(env, "GIT_CONFIG_COUNT") != "1" {
+		t.Fatalf("GIT_CONFIG_COUNT = %q", envValue(env, "GIT_CONFIG_COUNT"))
 	}
-
-	configPath := filepath.Join(dir, ".git", "config")
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatalf("failed to read .git/config: %v", err)
+	if got := envValue(env, "GIT_CONFIG_KEY_0"); got != "http.https://github.com/.extraHeader" {
+		t.Fatalf("GIT_CONFIG_KEY_0 = %q", got)
 	}
-	config := string(data)
-
-	if strings.Contains(config, "super-secret-token") {
-		t.Fatalf(".git/config still contains the token after stripCredentials:\n%s", config)
+	want := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-oauth-token:"+secret))
+	if got := envValue(env, "GIT_CONFIG_VALUE_0"); got != want {
+		t.Fatalf("GIT_CONFIG_VALUE_0 = %q", got)
 	}
-	if !strings.Contains(config, cleanURL) {
-		t.Fatalf(".git/config does not contain the clean URL after stripCredentials:\n%s", config)
+	if envValue(env, "GIT_TERMINAL_PROMPT") != "0" {
+		t.Fatal("git may prompt for credentials")
 	}
 }
 
-// TestInjectTokenThenStripCredentials exercises the full round trip: inject
-// a token the way FetchGit does, then strip it, confirming the two halves
-// compose correctly.
-func TestInjectTokenThenStripCredentials(t *testing.T) {
-	dir := t.TempDir()
-	if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
-		t.Fatalf("git init failed: %s", string(out))
+func TestGitAuthEnv_AppendsToExistingGitConfig(t *testing.T) {
+	env := GitAuthEnv([]string{"GIT_CONFIG_COUNT=2"}, "https://git.example.com:8443/r.git", secret)
+	if envValue(env, "GIT_CONFIG_COUNT") != "3" {
+		t.Fatalf("GIT_CONFIG_COUNT = %q", envValue(env, "GIT_CONFIG_COUNT"))
 	}
-
-	repoURL := "https://github.com/example/repo.git"
-	token := "super-secret-token"
-	dirtyURL := injectToken(repoURL, token)
-
-	if !strings.Contains(dirtyURL, token) {
-		t.Fatalf("expected injectToken to embed the token, got: %s", dirtyURL)
+	if envValue(env, "GIT_CONFIG_KEY_2") != "http.https://git.example.com:8443/.extraHeader" {
+		t.Fatalf("key = %q", envValue(env, "GIT_CONFIG_KEY_2"))
 	}
+}
 
-	addCmd := exec.Command("git", "remote", "add", "origin", dirtyURL)
-	addCmd.Dir = dir
-	if out, err := addCmd.CombinedOutput(); err != nil {
-		t.Fatalf("git remote add failed: %s", string(out))
+func TestGitAuthEnv_NoTokenOrNonHTTP(t *testing.T) {
+	for _, tc := range []struct{ url, token string }{
+		{"https://github.com/example/repo.git", ""},
+		{"git@github.com:example/repo.git", secret},
+	} {
+		env := GitAuthEnv(nil, tc.url, tc.token)
+		if envValue(env, "GIT_CONFIG_COUNT") != "" {
+			t.Errorf("%s: unexpected git config %v", tc.url, env)
+		}
 	}
+}
 
-	if err := stripCredentials(dir, repoURL); err != nil {
-		t.Fatalf("stripCredentials returned error: %v", err)
+// TestFetchGit_TokenNeverOnDiskOrInErrors clones a local repository over the
+// file protocol with a token and checks .git/config has no credentials, then
+// fails a clone and checks the error doesn't carry the token.
+func TestFetchGit_TokenNeverOnDiskOrInErrors(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
 	}
-
-	data, err := os.ReadFile(filepath.Join(dir, ".git", "config"))
+	origin := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q", origin},
+		{"-C", origin, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	dest := filepath.Join(t.TempDir(), "ws")
+	if err := FetchGit(origin, "", dest, secret, ""); err != nil {
+		t.Fatalf("FetchGit: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, ".git", "config"))
 	if err != nil {
-		t.Fatalf("failed to read .git/config: %v", err)
+		t.Fatal(err)
 	}
-	config := string(data)
+	if strings.Contains(string(data), secret) {
+		t.Fatalf(".git/config holds the token:\n%s", data)
+	}
 
-	if strings.Contains(config, token) {
-		t.Fatalf(".git/config still contains the token after the inject+strip round trip:\n%s", config)
+	bad := "https://x-oauth-token:" + secret + "@127.0.0.1:9/missing.git"
+	err = FetchGit(bad, "main", filepath.Join(t.TempDir(), "ws2"), secret, "")
+	if err == nil {
+		t.Fatal("expected the clone to fail")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error carries the token: %v", err)
 	}
 }

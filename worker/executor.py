@@ -13,7 +13,7 @@ from .runtime import (
     _sql_python,
 )
 from .utils.copy import fetch_copy_source
-from .utils.git import fetch_git_source
+from .utils.git import fetch_git_source, redact_token
 from .utils.os_exec import _run_with_callbacks, resolve_output_encoding, run_external
 from .utils.python_env import prepare_python_command
 from .utils.rsync import fetch_rsync_source
@@ -458,7 +458,8 @@ def execute_job(
             source_cleanup = release_fn
 
         except Exception as e:
-            return 1, "", f"Failed to fetch source: {str(e)}"
+            # Backstop: never let a source token reach the run's output through an error message.
+            return 1, "", redact_token(f"Failed to fetch source: {str(e)}", str(source.get("token") or ""))
 
     try:
         if exec_type == "python":

@@ -248,6 +248,21 @@ by the container image:
 These apply to both the Python and Go workers.  When unset, all paths fall back to
 the defaults used inside the Docker container image.
 
+### What a Job Inherits From the Worker
+
+A job process starts with the worker's environment, minus Hydra's own credentials
+(`API_TOKEN`, `HYDRA_TOKEN`, `REDIS_URL`, `REDIS_PASSWORD`, `MONGO_URL` and the like; full
+list in `tests/fixtures/job_env_contract.json`). The job's own `env`, its params and the
+`HYDRA_*` run variables are added on top as before. Private git sources get their token
+through git's environment only, so it never lands in the checkout or in a run's output.
+
+| Variable | Default | Description |
+|---|---|---|
+| `WORKER_JOB_ENV` | `scrub` | `scrub`: everything but Hydra's credentials. `minimal`: only `PATH`, `HOME`, locale, temp dirs, proxies and the Windows system variables. `inherit`: everything (only where every job author may hold the worker's credentials) |
+| `WORKER_JOB_ENV_PASSTHROUGH` | empty | Comma-separated names to keep in any mode |
+
+Both workers and the lite daemon apply these. Private git sources need git 2.31 or newer.
+
 ---
 
 ## Scheduling
