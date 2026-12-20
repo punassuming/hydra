@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3](https://github.com/punassuming/hydra/compare/v0.5.2...v0.5.3) (2026-12-20)
+
+
+### Miscellaneous
+
+* release 0.5.3 ([97e618c](https://github.com/punassuming/hydra/commit/97e618c8d623ef1755ac59d94c4bd360b1cb764c))
+
 ## [0.5.2](https://github.com/punassuming/hydra/compare/v0.5.1...v0.5.2) (2026-12-20)
 
 
