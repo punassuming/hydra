@@ -219,9 +219,11 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
     @app.get("/jobs/{job_id}/versions/{version}")
     def job_version(job_id: str, version: int):
         try:
-            return store.get_version(job_id, version)
+            version_doc = store.get_version(job_id, version)
         except NotFound:
             raise HTTPException(404, "version not found") from None
+        version_doc["definition"] = to_api(version_doc["definition"])
+        return version_doc
 
     @app.post("/jobs/{job_id}/backfill")
     def backfill(job_id: str):

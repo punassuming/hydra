@@ -143,7 +143,7 @@ class JobCreate(BaseModel):
 class JobUpdate(BaseModel):
     name: Optional[str] = None
     user: Optional[str] = None
-    domain: Optional[str] = None
+    domain: Optional[str] = None  # may only repeat the job's own domain: update_job refuses a change
     bypass_concurrency: Optional[bool] = None
     global_locks: Optional[List[str]] = None
     source: Optional[SourceConfig] = None
@@ -156,6 +156,7 @@ class JobUpdate(BaseModel):
     completion: Optional[CompletionCriteria] = None
     tags: Optional[List[str]] = None
     depends_on: Optional[List[str]] = None
+    retry_count: Optional[int] = Field(default=None, description="Simplified retry setting; maps to max_retries")
     max_retries: Optional[int] = None
     retry_delay_seconds: Optional[int] = None
     on_failure_webhooks: Optional[List[str]] = None

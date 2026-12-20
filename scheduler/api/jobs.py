@@ -1,4 +1,3 @@
-import copy
 import os
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -22,10 +21,18 @@ from ..mongo_client import get_db
 from ..redis_client import get_redis
 from ..utils import run_queue
 from ..utils.auth import request_user
-from ..utils.job_validation import validate_job_definition as _validate_job_definition
+from ..utils.job_secrets import (  # noqa: F401 - MASKED_SECRET re-exported
+    MASKED_SECRET,
+    apply_retry_count_update,
+    mask_job_secrets,
+    restore_masked_secrets,
+)
+from ..utils.job_validation import unsupported_field_errors, validate_job_definition
 from ..utils.schedule import initialize_schedule, ticks_between
 
 router = APIRouter()
+
+_validate_job_definition = validate_job_definition
 
 
 def _apply_retry_count(payload: dict) -> dict:
@@ -36,25 +43,13 @@ def _apply_retry_count(payload: dict) -> dict:
     return payload
 
 
-MASKED_SECRET = "********"
-
-
 def _sanitize_job_dict(data: dict) -> dict:
-    """Strip sensitive fields (e.g. connection_uri) from a raw job dict.
+    """Mask inline secrets in a raw job dict (a copy: the input is not changed).
 
-    Returns a new dict rather than mutating the input — used both for live
-    job responses (via _sanitize_job_response) and for job_versions
-    before/after snapshots, which must not leak secrets any more than the
-    live endpoints do.
+    Used for live job responses (via _sanitize_job_response) and for job_versions before/after snapshots, which
+    must not leak secrets any more than the live endpoints do. See scheduler.utils.job_secrets for the fields.
     """
-    data = copy.deepcopy(data)
-    executor = data.get("executor") or {}
-    if executor.get("type") == "sql" and "connection_uri" in executor:
-        executor["connection_uri"] = MASKED_SECRET if executor["connection_uri"] else None
-    kerberos = executor.get("kerberos") or {}
-    if kerberos.get("keytab"):
-        kerberos["keytab"] = MASKED_SECRET
-    return data
+    return mask_job_secrets(data)
 
 
 def _sanitize_job_response(job: JobDefinition) -> dict:
@@ -262,6 +257,9 @@ def submit_job(job: JobCreate, request: Request):
     domain = getattr(request.state, "domain", "prod")
     payload = _apply_retry_count(job.model_dump())
     payload["domain"] = domain
+    unsupported = unsupported_field_errors(payload)
+    if unsupported:
+        raise HTTPException(status_code=422, detail=unsupported)
     job_def = JobDefinition(**payload)
     validation = _validate_job_definition(job_def)
     if not validation.valid:
@@ -336,7 +334,16 @@ def update_job(job_id: str, updates: JobUpdate, request: Request):
     update_doc = updates.model_dump(exclude_unset=True)
     if not update_doc:
         raise HTTPException(status_code=400, detail="no fields to update")
-    merged = {**existing, **update_doc}
+    # A job's domain decides which workers run it and whose credentials it gets, and the token that may edit it.
+    # It is fixed at creation: an update may repeat it but never change it, admin or not.
+    if "domain" in update_doc and update_doc["domain"] != existing.get("domain", "prod"):
+        raise HTTPException(status_code=422, detail=["domain can't be changed; create the job in the other domain instead"])
+    update_doc.pop("domain", None)
+    unsupported = unsupported_field_errors(update_doc, existing)
+    if unsupported:
+        raise HTTPException(status_code=422, detail=unsupported)
+    apply_retry_count_update(update_doc, existing)
+    merged = restore_masked_secrets({**existing, **update_doc}, existing)
     merged["updated_at"] = datetime.now(timezone.utc)
     job_def = JobDefinition.model_validate(merged)
     validation = _validate_job_definition(job_def)
@@ -395,8 +402,9 @@ def get_job_version(job_id: str, version: int, request: Request):
         "changed_at": version_doc.get("changed_at"),
         "changed_by_domain": version_doc.get("changed_by_domain"),
         "changed_by_is_admin": version_doc.get("changed_by_is_admin", False),
-        "before": version_doc.get("before"),
-        "after": version_doc.get("after"),
+        # Masked again on read: versions recorded before a field was added to the mask list still hold it in clear.
+        "before": _sanitize_job_dict(version_doc.get("before")),
+        "after": _sanitize_job_dict(version_doc.get("after")),
     }
 
 
@@ -453,10 +461,14 @@ def validate_job(job_id: str, request: Request):
 @router.post("/jobs/validate", response_model=JobValidationResult)
 def validate_payload(job: JobCreate, request: Request):
     domain = getattr(request.state, "domain", "prod")
-    payload = job.model_dump()
+    payload = _apply_retry_count(job.model_dump())
     payload["domain"] = domain
     job_def = JobDefinition(**payload)
-    return _validate_job_definition(job_def)
+    result = _validate_job_definition(job_def)
+    unsupported = unsupported_field_errors(payload)
+    if unsupported:
+        result = result.model_copy(update={"valid": False, "errors": [*result.errors, *unsupported]})
+    return result
 
 
 @router.post("/jobs/{job_id}/run")
@@ -620,6 +632,9 @@ def run_adhoc_job(job: JobCreate, request: Request):
     job_dict = _apply_retry_count(job.model_dump())
     job_dict["schedule"] = adhoc_schedule.model_dump()
     job_dict["domain"] = domain
+    unsupported = unsupported_field_errors(job_dict)
+    if unsupported:
+        raise HTTPException(status_code=422, detail=unsupported)
     job_def = JobDefinition(**job_dict)
     validation = _validate_job_definition(job_def)
     if not validation.valid:

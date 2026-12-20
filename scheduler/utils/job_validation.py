@@ -53,8 +53,16 @@ def validate_job_definition(job: JobDefinition) -> JobValidationResult:
             credential_ref = getattr(executor, "credential_ref", None) or ""
             if not connection_uri.strip() and not credential_ref.strip():
                 errors.append("sql sensor requires connection_uri or credential_ref")
+    elif exec_type == "http":
+        url = (getattr(executor, "url", "") or "").strip()
+        if not url:
+            errors.append("http executor requires a url")
+        elif not url.lower().startswith(("http://", "https://")):
+            errors.append("http executor url must start with http:// or https://")
+        if not getattr(executor, "expected_status", None):
+            errors.append("http executor requires at least one expected_status")
     else:
-        errors.append("executor.type must be one of python|shell|batch|powershell|sql|external|sensor")
+        errors.append("executor.type must be one of python|shell|batch|powershell|sql|http|external|sensor")
 
     try:
         next_run_at = initialize_schedule(job.schedule, datetime.now(timezone.utc)).next_run_at
@@ -62,3 +70,18 @@ def validate_job_definition(job: JobDefinition) -> JobValidationResult:
         errors.append(str(exc))
 
     return JobValidationResult(valid=not errors, errors=errors, next_run_at=next_run_at)
+
+
+def unsupported_field_errors(payload: dict, existing: dict | None = None) -> list[str]:
+    """Errors for fields a job may carry but that no edition enforces yet.
+
+    ``payload`` is a create body or an update's changed fields; ``existing`` the stored job for an update, so a job
+    that already holds such a value can still be edited as long as the update leaves it alone.
+    """
+    errors = []
+    locks = payload.get("global_locks")
+    if locks and locks != (existing or {}).get("global_locks"):
+        errors.append(
+            "global_locks are not enforced by any Hydra edition yet, so they would not limit anything; leave them empty"
+        )
+    return errors

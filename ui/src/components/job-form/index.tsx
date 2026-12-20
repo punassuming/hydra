@@ -269,6 +269,14 @@ export function JobForm({
     setPayload((prev) => ({ ...prev, [field]: value }));
   };
 
+  // "Retries" here and "Scheduler-Level Retries" in the advanced section are the same setting (max_retries). Keep
+  // retry_count in step with it so older schedulers, which only read retry_count on create, get the same number.
+  const updateRetries = (value: number) => {
+    userModifiedFields.add("max_retries");
+    userModifiedFields.add("retry_count");
+    setPayload((prev) => ({ ...prev, max_retries: value, retry_count: value }));
+  };
+
   const updateExecutor = (update: Record<string, unknown>) => {
     setPayload((prev) => {
       const nextExecutor = { ...prev.executor, ...update } as JobPayload["executor"];
@@ -1202,8 +1210,8 @@ export function JobForm({
             <InputNumber
               min={0}
               style={{ width: "100%" }}
-              value={payload.retry_count ?? 0}
-              onChange={(value) => updatePayload("retry_count", Number(value))}
+              value={payload.max_retries ?? 0}
+              onChange={(value) => updateRetries(Number(value))}
             />
           </Form.Item>
         </Col>

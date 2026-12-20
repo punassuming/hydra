@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import copy
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from scheduler.models.job_definition import JobCreate, JobDefinition
-from scheduler.utils.job_validation import validate_job_definition
+from scheduler.utils.job_secrets import (  # noqa: F401 - MASKED_SECRET re-exported
+    MASKED_SECRET,
+    apply_retry_count_update,
+    mask_job_secrets,
+    restore_masked_secrets,
+)
+from scheduler.utils.job_validation import unsupported_field_errors, validate_job_definition
 from scheduler.utils.schedule import initialize_schedule
-
-MASKED_SECRET = "********"
 
 
 class JobValidationError(ValueError):
@@ -47,17 +50,23 @@ def validate_definition(job: JobDefinition) -> list[str]:
     return errors
 
 
-def build_job(payload: dict, now: Optional[datetime] = None, preserve_schedule: Optional[dict] = None) -> dict:
+def build_job(
+    payload: dict,
+    now: Optional[datetime] = None,
+    preserve_schedule: Optional[dict] = None,
+    existing: Optional[dict] = None,
+) -> dict:
     """Validate a JobCreate-shaped payload and return the document to store.
 
     ``preserve_schedule`` keeps an existing schedule (including its ``next_run_at``) instead of
-    re-initialising it, so editing an unrelated field never re-fires an interval job.
+    re-initialising it, so editing an unrelated field never re-fires an interval job. ``existing`` is the stored job
+    when this builds an update, so values it already held aren't rejected as new.
     """
     create = JobCreate.model_validate(payload)  # raises pydantic.ValidationError
     data = apply_retry_count(create.model_dump())
     data["domain"] = "prod"
     job = JobDefinition(**data)
-    errors = validate_definition(job)
+    errors = validate_definition(job) + unsupported_field_errors(data, existing)
     if errors:
         raise JobValidationError(errors)
     try:
@@ -81,20 +90,15 @@ def validate_payload(payload: dict) -> dict:
 
 
 def mask_secrets(doc: dict) -> dict:
-    doc = copy.deepcopy(doc)
-    executor = doc.get("executor") or {}
-    if executor.get("type") == "sql" and executor.get("connection_uri"):
-        executor["connection_uri"] = MASKED_SECRET
-    kerberos = executor.get("kerberos") or {}
-    if kerberos.get("keytab"):
-        kerberos["keytab"] = MASKED_SECRET
-    return doc
+    return mask_job_secrets(doc)
 
 
 def merge_update(existing: dict, patch: dict) -> dict:
     """Validate ``existing`` shallow-merged with ``patch``; return the new full doc."""
+    patch = apply_retry_count_update(dict(patch), existing)
     merged = {**{k: v for k, v in existing.items() if k not in ("_id", "created_at", "updated_at", "enabled")}, **patch}
-    return build_job(merged, preserve_schedule=None if "schedule" in patch else existing.get("schedule"))
+    restore_masked_secrets(merged, existing)  # the edit form sends back the masked values it was shown
+    return build_job(merged, preserve_schedule=None if "schedule" in patch else existing.get("schedule"), existing=existing)
 
 
 def with_schedule_enabled(doc: dict, enabled: bool, now: Optional[datetime] = None) -> dict:
@@ -103,7 +107,7 @@ def with_schedule_enabled(doc: dict, enabled: bool, now: Optional[datetime] = No
         schedule["next_run_at"] = None
     payload = {k: v for k, v in doc.items() if k not in ("_id", "created_at", "updated_at", "enabled")}
     payload["schedule"] = schedule
-    return build_job(payload, now)
+    return build_job(payload, now, existing=doc)
 
 
 def to_api(doc: dict[str, Any]) -> dict[str, Any]:
