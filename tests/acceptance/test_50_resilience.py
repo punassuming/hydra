@@ -41,7 +41,8 @@ def test_worker_failover_reassigns_a_job_killed_mid_run(domain_factory, infra, c
             tags="acceptance", flavor="python", max_concurrency=config.docker_max_concurrency,
         )
     domain.worker_names.extend([survivor, victim])
-    wait_for_worker_online(domain.client, timeout=config.timeout_seconds)
+    # Both workers must be online before the job starts, or the run may land on the only one registered so far.
+    wait_for_worker_online(domain.client, timeout=config.timeout_seconds, count=2)
     workers = domain.client.get("/workers/")
     assert len(workers) == 2, f"expected both workers registered before starting the chaos test: {workers}"
 
