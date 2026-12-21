@@ -737,6 +737,9 @@ def test_failover_drains_worker_queue():
     """requeue_jobs_for_worker recovers both running jobs AND dispatched-but-not-started
     envelopes from the per-worker dispatch queue."""
     import json
+    from unittest.mock import patch
+
+    from scheduler import run_events
 
     runs = [
         {
@@ -748,19 +751,35 @@ def test_failover_drains_worker_queue():
             "priority": 7,
         }
     ]
+    runs.append({"_id": "run-abc", "job_id": "job-running-1", "domain": "prod",
+                 "worker_id": "worker-a", "status": "dispatched", "dispatch_generation": "generation-a"})
     r, db = _failover_env(
         running={"job-running-1": {"run_id": "run-abc"}},
         queued=[{"run_id": "run-q", "job_id": "job-queued-1", "job": {"priority": 7}}],
         runs=runs,
+        jobs=[{"_id": "job-running-1", "domain": "prod", "max_retries": 1}],
     )
 
     # The started run is failed through a run_end event (its retry policy
     # decides whether it runs again); the unstarted run goes back to pending.
     run_end_events = [json.loads(x) for x in r.lrange("run_events:prod", 0, -1)]
     assert [e["run_id"] for e in run_end_events] == ["run-abc"]
+    assert db.job_runs.find_one({"_id": "run-abc"})["status"] == "dispatched"
+    assert run_end_events[0]["dispatch_generation"] == "generation-a"
     assert db.job_runs.find_one({"_id": "run-q"})["status"] == "pending"
     assert r.zscore("job_queue:prod:pending", "run-q") == 7.0
     assert r.llen("job_queue:prod:worker-a") == 0
+
+    with patch.object(run_events, "get_db", return_value=db), \
+         patch.object(run_events, "get_redis", return_value=r), \
+         patch.object(run_events, "append_worker_op"), \
+         patch.object(run_events, "metrics"):
+        assert run_events._process_one(r, "prod")
+    assert db.job_runs.find_one({"_id": "run-abc"})["status"] == "failed"
+    [retry] = db.job_runs.find({"job_id": "job-running-1", "retry_of": "run-abc"})
+    assert retry["retry_attempt"] == 1
+    assert retry["status"] == "pending"
+    assert not r.lrange(run_events.processing_key("prod"), 0, -1)
 
 
 def test_failover_drains_queue_empty_running_set():
@@ -1210,8 +1229,11 @@ def test_failover_fails_a_started_run_so_its_retry_policy_decides():
     ]
     mock_r.lrange.side_effect = lambda key, *a: history if key == "log_stream:prod:run-9:history" else []
 
+    db = MagicMock()
+    db.job_runs.find_one.return_value = {"dispatch_generation": "generation-9", "status": "running"}
+
     with patch("scheduler.utils.failover.get_redis", return_value=mock_r), \
-         patch("scheduler.utils.failover.get_db", return_value=MagicMock()), \
+         patch("scheduler.utils.failover.get_db", return_value=db), \
          patch("scheduler.utils.failover.append_worker_op"), \
          patch("scheduler.utils.failover.event_bus"):
         requeue_jobs_for_worker("prod:worker-a")
@@ -1223,6 +1245,10 @@ def test_failover_fails_a_started_run_so_its_retry_policy_decides():
     assert event["type"] == "run_end"
     assert event["run_id"] == "run-9"
     assert event["job_id"] == "job-started"
+    from scheduler.utils.worker_event_identity import validate_worker_event
+
+    identity = validate_worker_event(db, "prod", event)
+    assert identity["dispatch_generation"] == "generation-9"
     assert event["status"] == "failed"
     assert event["completion_reason"] == WORKER_OFFLINE_REASON
     assert event["retry_attempt"] == 1
@@ -1367,7 +1393,12 @@ def test_failover_recovers_two_overlapping_runs_of_one_job():
         "run-1": {"run_id": "run-1", "job_id": "job-o", "started_ts": "10", "retry_attempt": "0"},
         "run-2": {"run_id": "run-2", "job_id": "job-o", "started_ts": "20", "retry_attempt": "0"},
     }
-    r, _db = _failover_env(running=running)
+    runs = [
+        {"_id": run_id, "job_id": "job-o", "domain": "prod", "worker_id": "worker-a",
+         "status": "running", "dispatch_generation": f"generation-{run_id}"}
+        for run_id in running
+    ]
+    r, _db = _failover_env(running=running, runs=runs)
     ended = sorted(json.loads(raw)["run_id"] for raw in r.lrange("run_events:prod", 0, -1))
     assert ended == ["run-1", "run-2"]
     assert all(json.loads(raw)["job_id"] == "job-o" for raw in r.lrange("run_events:prod", 0, -1))

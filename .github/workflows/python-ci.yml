@@ -401,10 +401,9 @@ jobs:
 
       - name: Install the chart with its default security settings
         run: |
-          # Point every Hydra image at this commit's build. A copy of the chart's values keeps the worker list intact
-          # (--set on a list index replaces the whole entry).
-          sed -E 's/^( +tag: )[0-9]+\.[0-9]+\.[0-9]+$/\1ci/' deploy/helm/hydra/values.yaml > /tmp/kind-values.yaml
-          grep -c 'tag: ci$' /tmp/kind-values.yaml
+          # Preserve the worker list and leave third-party image tags unchanged.
+          python -m pip install PyYAML==6.0.3
+          python scripts/kind_helm_values.py deploy/helm/hydra/values.yaml > /tmp/kind-values.yaml
           helm install hydra deploy/helm/hydra --wait --timeout 10m -f /tmp/kind-values.yaml
 
       - name: Every Hydra pod is running, as the non-root user

@@ -360,6 +360,7 @@ def worker_main(shutdown_event: threading.Event | None = None):
                     # Lets the scheduler's failover apply the job's retry
                     # policy (with the right attempt count) if this worker dies.
                     "retry_attempt": retry_attempt,
+                    "dispatch_generation": dispatch_generation or "",
                 },
             )
             add_active_job(worker_id, run_id)

@@ -98,6 +98,7 @@ def worker_offline_run_end(domain: str, worker_id: str, job_id: str, running_inf
         "user": running_info.get("user", ""),
         "domain": domain,
         "worker_id": worker_id,
+        "dispatch_generation": running_info.get("dispatch_generation"),
         "status": "failed",
         "returncode": None,
         "stdout": output.get("stdout", ""),
@@ -163,19 +164,37 @@ def requeue_jobs_for_worker(domain_and_worker: str):
             message=f"Worker heartbeat expired; recovering {len(members)} running run(s)",
             details={"requeued_jobs": list(members)},
         )
+    completing_runs = set()
     for member in members:
         running_info = r.hgetall(f"job_running:{domain}:{member}") or {}
         run_id = running_info.get("run_id")
         job_id = running_info.get("job_id") or member
-        r.delete(f"job_running:{domain}:{member}")
+        marker_key = f"job_running:{domain}:{member}"
         if run_id:
-            # The run had started: fail it and let its job's retry policy decide.
-            output = recover_streamed_output(r, domain, run_id)
-            event = worker_offline_run_end(domain, worker_id, job_id, running_info, output)
-            r.rpush(f"run_events:{domain}", json.dumps(event))
+            # The scheduler created this assignment. Bind the synthetic event to
+            # its generation rather than bypassing ordinary worker-event checks.
+            assignment = db.job_runs.find_one(
+                {"_id": run_id, "domain": domain, "job_id": job_id, "worker_id": worker_id,
+                 "status": {"$in": [run_queue.DISPATCHED, "running"]}},
+                {"dispatch_generation": 1},
+            )
+            generation = (assignment or {}).get("dispatch_generation")
+            marker_generation = running_info.get("dispatch_generation")
+            matched = isinstance(generation, str) and bool(generation) and marker_generation in (None, "", generation)
+            if matched:
+                output = recover_streamed_output(r, domain, run_id)
+                event = worker_offline_run_end(
+                    domain, worker_id, job_id, {**running_info, "dispatch_generation": generation}, output,
+                )
+                r.rpush(f"run_events:{domain}", json.dumps(event))
+                completing_runs.add(run_id)
+            # Retain recovery metadata until the enqueue succeeds.
+            r.delete(marker_key)
             r.srem(set_key, member)
-            event_bus.publish("job_run_lost", {"job_id": job_id, "run_id": run_id, "worker_id": worker_id, "domain": domain})
+            if matched:
+                event_bus.publish("job_run_lost", {"job_id": job_id, "run_id": run_id, "worker_id": worker_id, "domain": domain})
             continue
+        r.delete(marker_key)
         # Never started: its run goes back to the pending queue. A member that is a run id of this worker is
         # returned directly; anything else is an older worker's job id.
         run_doc = db.job_runs.find_one({"_id": member, "worker_id": worker_id}, {"_id": 1, "job_id": 1})
@@ -207,12 +226,16 @@ def requeue_jobs_for_worker(domain_and_worker: str):
             r.rpush(dead_letter_key, raw)
             r.expire(dead_letter_key, 7 * 24 * 3600)
             continue
+        if envelope.get("run_id") in completing_runs:
+            continue
         run_queue.requeue_envelope(r, db, domain, envelope, "failover_requeue")
         drained_count += 1
         event_bus.publish("job_requeued", {"job_id": job_id, "worker_id": worker_id, "domain": domain})
     # A worker can take an envelope while at capacity and hold it in memory until a slot frees; those runs are
     # in neither place above. Anything still dispatched to the lost worker goes back to pending.
     for doc in db.job_runs.find({"worker_id": worker_id, "domain": domain, "status": run_queue.DISPATCHED}, {"_id": 1}):
+        if doc["_id"] in completing_runs:
+            continue
         if run_queue.return_to_pending(r, db, doc["_id"], "failover_requeue"):
             drained_count += 1
     if drained_count:
