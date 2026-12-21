@@ -9,6 +9,7 @@ rather than by the full edition's version compare-and-set.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -20,6 +21,14 @@ from scheduler.utils.schedule import plan_ticks, select_ticks
 
 from .store import NotFound, Store
 from .store.store import iso, norm_ts, now_utc, run_date_params
+
+_SCHEDULED_NAMESPACE = uuid.UUID("9c3e6a10-5b7d-4e2a-8f41-2d6b7a0c9e13")
+
+
+def scheduled_pipeline_run_id(pipeline_id: str, tick: datetime) -> str:
+    """The fixed id of ``pipeline_id``'s run for schedule tick ``tick``."""
+    when = tick if tick.tzinfo else tick.replace(tzinfo=timezone.utc)
+    return uuid.uuid5(_SCHEDULED_NAMESPACE, f"{pipeline_id}|{when.astimezone(timezone.utc).isoformat()}").hex
 
 log = logging.getLogger("hydra_lite.pipelines")
 
@@ -49,6 +58,7 @@ class Pipelines:
         tick_ts: Optional[datetime] = None,
         execution_date: Optional[str] = None,
         extra_params: Optional[dict] = None,
+        run_id: Optional[str] = None,
     ) -> str:
         """Record a pipeline run (``queued``) and start it if the pipeline is under its ``max_active_runs``."""
         tasks = engine.task_specs(pipeline.get("tasks") or [])
@@ -56,7 +66,7 @@ class Pipelines:
         run_params.update({str(k): str(v) for k, v in (extra_params or {}).items()})
         tick = _to_dt(tick_ts)
         doc = {
-            "id": uuid.uuid4().hex,
+            "id": run_id or uuid.uuid4().hex,
             "pipeline_id": pipeline["_id"],
             "pipeline_name": pipeline.get("name", ""),
             "status": engine.RUN_QUEUED,
@@ -77,6 +87,13 @@ class Pipelines:
         self.store.insert_pipeline_run(doc)
         self.start_queued(pipeline["_id"])
         return doc["id"]
+
+    def _exists(self, pipeline_run_id: str) -> bool:
+        try:
+            self.store.get_pipeline_run(pipeline_run_id)
+            return True
+        except NotFound:
+            return False
 
     def start_queued(self, pipeline_id: str) -> int:
         """Start the oldest queued runs of a pipeline while it is under its ``max_active_runs``."""
@@ -340,13 +357,20 @@ class Pipelines:
                 schedule = ScheduleConfig.model_validate(pipeline.get("schedule") or {})
                 ticks, next_schedule = plan_ticks(schedule, now)
                 run_ticks, _dropped = select_ticks(schedule, ticks, now)
-                if not self.store.advance_pipeline_schedule(
-                    pipeline["_id"], norm_ts(schedule.next_run_at), next_schedule.model_dump(mode="json")
-                ):
-                    continue
+                # Each tick's run is made first, under a fixed id, and the schedule moves on afterwards: a stop in
+                # between leaves the schedule where it was, and the next pass finds those runs already made.
                 for tick in run_ticks:
-                    self.create_run(pipeline, trigger="schedule", tick_ts=tick)
+                    run_id = scheduled_pipeline_run_id(pipeline["_id"], tick)
+                    if self._exists(run_id):
+                        continue
+                    try:
+                        self.create_run(pipeline, trigger="schedule", tick_ts=tick, run_id=run_id)
+                    except sqlite3.IntegrityError:
+                        continue
                     made += 1
+                self.store.advance_pipeline_schedule(
+                    pipeline["_id"], norm_ts(schedule.next_run_at), next_schedule.model_dump(mode="json")
+                )
             except Exception:
                 log.exception("failed to trigger pipeline %s", pipeline.get("_id"))
         return made
