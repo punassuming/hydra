@@ -1,32 +1,42 @@
 import { act, screen } from "@testing-library/react";
-import { message } from "antd";
-import { afterEach, describe, expect, it } from "vitest";
+import { unmount } from "@rc-component/util";
+import { ConfigProvider, message } from "antd";
+import { describe, expect, it } from "vitest";
 
-// The UI calls antd's *static* message API all over (AuthPrompt, HeaderSettings,
-// Admin, Workers, ...). antd 5 needed a compatibility patch for these to render on
-// React 19; antd 6 supports React 19 itself. A type-check and component tests would
-// not notice them going silent, so this keeps checking that they still render.
+// Keep a real static message smoke test: component tests can pass even if the
+// notifications used by AuthPrompt, HeaderSettings, Admin, etc. stop rendering.
 describe("antd static message API on React 19", () => {
-  // The static API renders into its own React root, and its leave animation never
-  // finishes in jsdom, so the DOM is not a usable "done" signal. Unmount inside
-  // act() and let the queued React work and motion timers run while jsdom still
-  // exists; otherwise they fire after vitest tears it down and fail the whole run
-  // with an unhandled "window is not defined" (intermittent under parallel load).
-  afterEach(async () => {
-    await act(async () => {
-      message.destroy();
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-    });
-  });
-
   it("renders message.success / message.error into the document", async () => {
-    act(() => {
-      message.success("Token saved for domain prod");
-      message.error("Domain token required");
+    let holder: DocumentFragment | undefined;
+    // Ant Design mounts static messages in a separate React root on a detached
+    // fragment. message.destroy() only starts removing notices, not that root.
+    // Capture the fragment via Ant Design's public static holder wrapper, then
+    // use the same renderer's unmount while jsdom is still installed.
+    ConfigProvider.config({
+      holderRender: (children) => (
+        <div ref={(element) => {
+          const parent = element?.parentNode;
+          if (parent instanceof DocumentFragment) holder = parent;
+        }}>
+          {children}
+        </div>
+      ),
     });
-    expect(await screen.findByText("Token saved for domain prod")).toBeInTheDocument();
-    expect(await screen.findByText("Domain token required")).toBeInTheDocument();
+    try {
+      await act(async () => {
+        message.success("Token saved for domain prod");
+        message.error("Domain token required");
+      });
+      expect(holder).toBeInstanceOf(DocumentFragment);
+      expect(await screen.findByText("Token saved for domain prod")).toBeInTheDocument();
+      expect(await screen.findByText("Domain token required")).toBeInTheDocument();
+    } finally {
+      ConfigProvider.config({ holderRender: undefined });
+      await act(async () => {
+        if (holder) await unmount(holder);
+      });
+    }
+    expect(screen.queryByText("Token saved for domain prod")).not.toBeInTheDocument();
+    expect(screen.queryByText("Domain token required")).not.toBeInTheDocument();
   });
 });

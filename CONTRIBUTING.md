@@ -80,15 +80,19 @@ Before pushing, run the same checks CI will: `python scripts/ci_local.py --fast`
 No manual version bumping or changelog editing needed; just use Conventional
 Commits and merge the release PR whenever you're ready to cut a release.
 
-### Optional: PAT for the release PR to get CI-checked
+### Run the generated release PR's checks
 
-By default the workflow uses `GITHUB_TOKEN`, which works but has one
-limitation: PRs/pushes made with the default token don't trigger *other*
-workflows, so the release PR won't automatically get `python-ci.yml`'s
-checks run against it before merge (the code in it was already tested when
-its component commits were merged, so this is a minor gap, not a
-correctness risk).
+By default release-please uses `GITHUB_TOKEN`. GitHub creates its
+pull-request checks in an approval-required state rather than executing
+them automatically. When the release PR shows **Approve workflows to
+run**, a repository maintainer with write access should review the revision
+and approve the workflows. Recheck after new commits. Don't merge while
+checks are waiting or failing; the release PR's acceptance suite tests the
+deployment, not just the individual changes.
 
-To close that gap, add a fine-grained PAT (repo-scoped, `contents: write` +
-`pull requests: write`) as a repository secret named
-`RELEASE_PLEASE_TOKEN`; the workflow already prefers it when present.
+For unattended approval of this trusted workflow, have a repository owner
+configure a scoped GitHub App token or a fine-grained PAT (`Contents: write`
+and `Pull requests: write`, restricted to Hydra) as the
+`RELEASE_PLEASE_TOKEN` repository secret. Prefer the GitHub App with an
+installation token where possible. Don't paste credentials into a PR or chat.
+See [GitHub's workflow trigger documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow).
