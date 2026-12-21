@@ -16,3 +16,15 @@ Object.defineProperty(window, 'matchMedia', {
   })),
 });
 
+
+// antd 6 components (Table, Tabs, Typography ellipsis, ...) measure themselves with ResizeObserver, which jsdom
+// doesn't provide. A no-op stand-in is enough: the tests check content and behaviour, not layout.
+if (!("ResizeObserver" in window)) {
+  class ResizeObserverStub {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  Object.defineProperty(window, "ResizeObserver", { writable: true, value: ResizeObserverStub });
+  Object.defineProperty(globalThis, "ResizeObserver", { writable: true, value: ResizeObserverStub });
+}

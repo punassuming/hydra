@@ -19,7 +19,7 @@ export function WorkersMini() {
           </Tag>
         </Space>
       }
-      bordered={false}
+      variant="borderless"
     >
       {isLoading ? (
         <Skeleton active paragraph={{ rows: 2 }} />
@@ -27,8 +27,8 @@ export function WorkersMini() {
         <Row gutter={[12, 12]}>
           {workers.slice(0, 4).map((w) => (
             <Col key={w.worker_id} xs={24} sm={12} md={12} lg={12}>
-              <Card size="small" bordered style={{ minHeight: 120 }}>
-                <Space direction="vertical" size={4}>
+              <Card size="small" style={{ minHeight: 120 }}>
+                <Space orientation="vertical" size={4}>
                   <Space>
                     <Typography.Text strong>{w.worker_id}</Typography.Text>
                     <Tag color={w.status === "online" ? "green" : "volcano"}>{w.status}</Tag>

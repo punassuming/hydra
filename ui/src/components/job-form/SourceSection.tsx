@@ -153,7 +153,7 @@ export function SourceSection({ source, updateSource }: Props) {
                 <Alert
                   type="info"
                   showIcon
-                  message={
+                  title={
                     (source.protocol ?? "git") === "git"
                       ? source.sparse && source.path
                         ? "Sparse checkout enabled - only the specified sub-directory will be fetched."

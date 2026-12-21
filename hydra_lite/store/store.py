@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from scheduler.models.job_run import TERMINAL_STATES
+
+log = logging.getLogger("hydra_lite.store")
 
 BASE_VERSION = 1  # schema.sql (frozen); later versions are migrations/NNNN_name.sql
 MIN_SQLITE = (3, 35, 0)
@@ -416,42 +419,69 @@ class Store:
         now: Optional[datetime] = None,
         accept: Optional[Callable[[dict, Optional[dict]], bool]] = None,
         scan: int = 50,
+        max_scan: int = 2000,
     ) -> Optional[dict]:
         """Atomically hand the best eligible pending run to ``worker_id`` (or None).
 
-        ``accept(run, job)`` lets the caller veto runs this worker may not take (affinity, capabilities);
-        the best ``scan`` candidates are examined in priority order and the first accepted one is claimed.
+        ``accept(run, job)`` lets the caller veto runs this worker may not take (affinity, capabilities). Candidates
+        are read ``scan`` at a time in priority order, each page continuing after the last (priority, queued_at,
+        rowid) seen, and the first accepted one is claimed. So a pile of high-priority runs that no worker can take
+        doesn't hide the runs behind them; the search stops after ``max_scan`` candidates.
         ``job`` is None when the run's job was deleted (the caller decides how to fail it).
         """
         now = now or now_utc()
         ts = iso(now)
+        base = (
+            "SELECT r.*, r.rowid AS _rowid, j.definition AS _definition, j.name AS _job_name"
+            " FROM runs r LEFT JOIN jobs j ON j.id=r.job_id"
+            " WHERE r.status='pending' AND (r.not_before IS NULL OR r.not_before<=?)"
+            " AND NOT (r.exclusive=1 AND EXISTS (SELECT 1 FROM runs r2 WHERE r2.job_id=r.job_id"
+            " AND r2.status IN ('dispatched','running')))"
+        )
+        order = " ORDER BY r.priority DESC, r.queued_at, r.rowid LIMIT ?"
         with self._tx() as c:
-            rows = c.execute(
-                "SELECT r.*, j.definition AS _definition, j.name AS _job_name FROM runs r LEFT JOIN jobs j ON j.id=r.job_id"
-                " WHERE r.status='pending' AND (r.not_before IS NULL OR r.not_before<=?)"
-                " AND NOT (r.exclusive=1 AND EXISTS (SELECT 1 FROM runs r2 WHERE r2.job_id=r.job_id"
-                " AND r2.status IN ('dispatched','running')))"
-                " ORDER BY r.priority DESC, r.queued_at, r.rowid LIMIT ?",
-                (ts, scan if accept else 1),
-            ).fetchall()
-            for cand in rows:
-                if accept is not None:
-                    job = None
-                    if cand["_definition"] is not None:
-                        job = json.loads(cand["_definition"])
-                        job.update({"_id": cand["job_id"], "name": cand["_job_name"]})
-                    if not accept(self._run_row_from(cand), job):
-                        continue
-                row = c.execute(
-                    "UPDATE runs SET status='dispatched', worker_id=?, dispatched_at=?, queue_latency_ms="
-                    " CAST((julianday(?) - julianday(queued_at)) * 86400000 AS INTEGER)"
-                    " WHERE id=? AND status='pending' RETURNING *",
-                    (worker_id, ts, ts, cand["id"]),
-                ).fetchone()
-                if row:
-                    self._event(c, row["id"], "dispatched", {"worker_id": worker_id})
-                    return self._run_row(row)
-        return None
+            checked = 0
+            cursor = None
+            while True:
+                if cursor is None:
+                    rows = c.execute(base + order, (ts, scan if accept else 1)).fetchall()
+                else:
+                    rows = c.execute(
+                        base + " AND (r.priority<? OR (r.priority=? AND (r.queued_at>? OR (r.queued_at=? AND r.rowid>?))))"
+                        + order,
+                        (ts, cursor[0], cursor[0], cursor[1], cursor[1], cursor[2], scan),
+                    ).fetchall()
+                if not rows:
+                    return None
+                for cand in rows:
+                    checked += 1
+                    if accept is not None:
+                        job = None
+                        if cand["_definition"] is not None:
+                            job = json.loads(cand["_definition"])
+                            job.update({"_id": cand["job_id"], "name": cand["_job_name"]})
+                        if not accept(self._run_row_from(cand), job):
+                            continue
+                    row = c.execute(
+                        "UPDATE runs SET status='dispatched', worker_id=?, dispatched_at=?, queue_latency_ms="
+                        " CAST((julianday(?) - julianday(queued_at)) * 86400000 AS INTEGER)"
+                        " WHERE id=? AND status='pending' RETURNING *",
+                        (worker_id, ts, ts, cand["id"]),
+                    ).fetchone()
+                    if row:
+                        self._event(c, row["id"], "dispatched", {"worker_id": worker_id})
+                        return self._run_row(row)
+                if accept is None or len(rows) < scan:
+                    return None
+                if checked >= max_scan:
+                    log.warning(
+                        "claim_run: worker %s checked %d pending runs and could take none; runs further down wait",
+                        worker_id,
+                        checked,
+                    )
+                    return None
+                last = rows[-1]
+                cursor = (last["priority"], last["queued_at"], last["_rowid"])
 
     def has_pending(self, now: Optional[datetime] = None) -> bool:
         """Cheap read-only check so idle workers polling for work never take the write lock."""
@@ -515,7 +545,7 @@ class Store:
             if row["start_ts"]:
                 total = int((end - datetime.fromisoformat(row["start_ts"])).total_seconds() * 1000)
             c.execute(
-                "UPDATE runs SET status=?, returncode=?, completion_reason=?, end_ts=?, total_run_ms=?,"
+                "UPDATE runs SET status=?, returncode=?, completion_reason=?, end_ts=?, total_run_ms=?, followups_pending=1,"
                 " attempt=COALESCE(?, attempt), source_fetch_ms=COALESCE(?, source_fetch_ms),"
                 " env_prep_ms=COALESCE(?, env_prep_ms) WHERE id=?",
                 (
@@ -534,6 +564,38 @@ class Store:
                 c, run_id, event_type or status, {"status": status, "returncode": returncode, "reason": completion_reason}
             )
         return self.get_run(run_id), True
+
+    FOLLOWUP_MAX_TRIES = 10
+
+    def mark_followups_done(self, run_id: str) -> None:
+        with self._tx() as c:
+            c.execute("UPDATE runs SET followups_pending=0 WHERE id=?", (run_id,))
+
+    def mark_followups_failed(self, run_id: str) -> int:
+        """Count one more failed try at a run's follow-ups (``followups_pending`` counts tries); returns the count."""
+        with self._tx() as c:
+            row = c.execute(
+                "UPDATE runs SET followups_pending=followups_pending+1 WHERE id=? AND followups_pending>0"
+                " RETURNING followups_pending",
+                (run_id,),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def runs_with_followups_pending(self, ended_before: Optional[datetime] = None, limit: int = 100) -> list[dict]:
+        """Ended runs whose follow-ups haven't all been done (oldest first), optionally only those ended before a time.
+
+        A run whose follow-ups failed ``FOLLOWUP_MAX_TRIES`` times is left out (and logged when it gets there).
+        """
+        query = "SELECT * FROM runs WHERE followups_pending BETWEEN 1 AND ?"
+        args: list[Any] = [self.FOLLOWUP_MAX_TRIES]
+        if ended_before is not None:
+            query += " AND end_ts<=?"
+            args.append(iso(ended_before))
+        query += " ORDER BY end_ts LIMIT ?"
+        args.append(limit)
+        with self._reader() as conn:
+            rows = conn.execute(query, args).fetchall()
+        return [self._run_row(r) for r in rows]
 
     def get_run(self, run_id: str) -> dict:
         with self._reader() as conn:

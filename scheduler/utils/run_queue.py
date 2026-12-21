@@ -57,6 +57,20 @@ def new_run_id() -> str:
     return uuid.uuid4().hex
 
 
+SCHEDULED_RUN_NAMESPACE = uuid.UUID("6d1c2f43-6a0e-4c43-9b1e-0f6a5d9a7c21")
+
+
+def scheduled_run_id(owner_id: str, tick: Any) -> str:
+    """The fixed run id for ``owner_id``'s schedule tick ``tick`` (a job or a pipeline).
+
+    The schedule loop creates a tick's run before it moves ``next_run_at`` on. If it stops in between, the next pass
+    plans the same tick again and gets the same id, so the run is made once (at-least-once without duplicates).
+    """
+    when = to_datetime(tick)
+    stamp = when.astimezone(timezone.utc).isoformat() if when else str(tick)
+    return uuid.uuid5(SCHEDULED_RUN_NAMESPACE, f"{owner_id}|{stamp}").hex
+
+
 def to_datetime(value: Any) -> Optional[datetime]:
     """An aware UTC datetime from an epoch, a datetime or an ISO string (``None`` when it can't tell)."""
     if value is None or value == "":

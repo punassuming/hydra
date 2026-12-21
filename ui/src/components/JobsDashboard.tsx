@@ -1,4 +1,5 @@
-import { Row, Col, Card, Typography, Space, List, Empty } from "antd";
+import { Row, Col, Card, Typography, Space, Empty } from "antd";
+import { ItemList, ItemRow } from "./ItemList";
 import { useQuery } from "@tanstack/react-query";
 import { fetchJobOverview, fetchHistory } from "../api/jobs";
 import { useActiveDomain } from "../context/ActiveDomainContext";
@@ -51,7 +52,7 @@ export function JobsDashboard() {
   const historyFailed = historyQuery.isError && !historyQuery.data;
 
   return (
-    <Space direction="vertical" size="large" style={{ width: "100%" }}>
+    <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       <Row gutter={[16, 16]}>
         <Col xs={24} sm={12} md={6}>
           <MetricCard
@@ -105,42 +106,35 @@ export function JobsDashboard() {
         loading={historyQuery.isLoading}
       >
         {failedJobRuns.length > 0 ? (
-          <List
-            dataSource={failedJobRuns}
+          <ItemList
+            items={failedJobRuns}
+            rowKey="_id"
             renderItem={(run) => (
-              <List.Item
-                key={run._id}
-                actions={[
-                  <Link key="view" to={`/jobs/${run.job_id}`}>
-                    View Job
-                  </Link>,
-                ]}
-              >
-                <List.Item.Meta
-                  avatar={<StatusBadge status={run.status} />}
-                  title={
-                    <Space>
-                      <Typography.Text strong>{run.job_id}</Typography.Text>
-                      {run.user && <Typography.Text type="secondary">by {run.user}</Typography.Text>}
-                    </Space>
-                  }
-                  description={
-                    <Space direction="vertical" size={0}>
-                      <Typography.Text type="secondary">
-                        Worker: {run.worker_id || "N/A"} · Exit Code: {run.returncode ?? "N/A"}
+              <ItemRow
+                actions={<Link to={`/jobs/${run.job_id}`}>View Job</Link>}
+                avatar={<StatusBadge status={run.status} />}
+                title={
+                  <Space>
+                    <Typography.Text strong>{run.job_id}</Typography.Text>
+                    {run.user && <Typography.Text type="secondary">by {run.user}</Typography.Text>}
+                  </Space>
+                }
+                description={
+                  <Space orientation="vertical" size={0}>
+                    <Typography.Text type="secondary">
+                      Worker: {run.worker_id || "N/A"} · Exit Code: {run.returncode ?? "N/A"}
+                    </Typography.Text>
+                    <Typography.Text type="secondary">
+                      {run.start_ts ? new Date(run.start_ts).toLocaleString() : "N/A"}
+                    </Typography.Text>
+                    {run.completion_reason && (
+                      <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                        {run.completion_reason}
                       </Typography.Text>
-                      <Typography.Text type="secondary">
-                        {run.start_ts ? new Date(run.start_ts).toLocaleString() : "N/A"}
-                      </Typography.Text>
-                      {run.completion_reason && (
-                        <Typography.Text type="danger" style={{ fontSize: 12 }}>
-                          {run.completion_reason}
-                        </Typography.Text>
-                      )}
-                    </Space>
-                  }
-                />
-              </List.Item>
+                    )}
+                  </Space>
+                }
+              />
             )}
           />
         ) : historyFailed ? (

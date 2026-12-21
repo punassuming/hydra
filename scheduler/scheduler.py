@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List
 
 from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from . import metrics, pipelines
 from .event_bus import event_bus
@@ -452,6 +453,10 @@ def _trigger_job(r, db, domain: str, job: dict, now: datetime) -> int:
     The planner is shared with the lite edition (``plan_ticks``/``select_ticks``). Each selected tick becomes its
     own pending run carrying the tick as ``tick_ts``, so a ``catch_up`` backlog is queued in one pass and every
     run knows which period it is for (``HYDRA_SCHEDULED_TS`` / ``HYDRA_EXECUTION_DATE``).
+
+    The tick's runs are made first, under a fixed id per tick (``run_queue.scheduled_run_id``), and only then is
+    ``next_run_at`` moved on. A stop in between leaves ``next_run_at`` where it was, so the next pass plans the same
+    ticks and finds their runs already made: no tick is lost and none runs twice.
     """
     schedule_doc = job.get("schedule") or {}
     next_run_at = schedule_doc.get("next_run_at")
@@ -460,31 +465,23 @@ def _trigger_job(r, db, domain: str, job: dict, now: datetime) -> int:
     schedule = ScheduleConfig.model_validate(schedule_doc)
     ticks, next_schedule = plan_ticks(schedule, now)
     run_ticks, dropped = select_ticks(schedule, ticks, now)
-    updated = db.job_definitions.find_one_and_update(
-        {"_id": job["_id"], "schedule.next_run_at": next_run_at},
-        {"$set": {"schedule": next_schedule.model_dump(by_alias=True)}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not updated:  # another instance (or an edit) got there first
-        return 0
-    if dropped:
-        log.info(
-            "Job %s: %d missed tick(s) dropped by misfire_policy=%s (%s .. %s)",
-            job["_id"],
-            len(dropped),
-            schedule.misfire_policy,
-            dropped[0].isoformat(),
-            dropped[-1].isoformat(),
-        )
+    if db.job_definitions.find_one({"_id": job["_id"], "schedule.next_run_at": next_run_at}, {"_id": 1}) is None:
+        return 0  # another instance (or an edit) moved the schedule since this copy was read
     queued = 0
     for tick in run_ticks:
+        run_id = run_queue.scheduled_run_id(job["_id"], tick)
+        if db.job_runs.find_one({"_id": run_id}, {"_id": 1}) is not None:
+            continue  # made by an earlier pass that stopped before moving next_run_at on
         if schedule.overlap_policy == "skip" and (
             run_queue.open_run(db, job["_id"]) is not None or r.exists(f"job_running:{domain}:{job['_id']}")
         ):
             log.info("Job %s: tick skipped by overlap_policy=skip (previous run still pending or running)", job["_id"])
             event_bus.publish("job_tick_skipped", {"job_id": job["_id"], "domain": domain, "reason": "overlap"})
             continue
-        run_id = run_queue.enqueue_run(r, db, job, reason="schedule", domain=domain, tick_ts=tick)
+        try:
+            run_queue.enqueue_run(r, db, job, reason="schedule", domain=domain, tick_ts=tick, run_id=run_id)
+        except DuplicateKeyError:  # another scheduler instance made it a moment ago
+            continue
         queued += 1
         event_bus.publish(
             "job_scheduled",
@@ -497,13 +494,28 @@ def _trigger_job(r, db, domain: str, job: dict, now: datetime) -> int:
                 "domain": domain,
             },
         )
+    updated = db.job_definitions.find_one_and_update(
+        {"_id": job["_id"], "schedule.next_run_at": next_run_at},
+        {"$set": {"schedule": next_schedule.model_dump(by_alias=True)}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated and dropped:
+        log.info(
+            "Job %s: %d missed tick(s) dropped by misfire_policy=%s (%s .. %s)",
+            job["_id"],
+            len(dropped),
+            schedule.misfire_policy,
+            dropped[0].isoformat(),
+            dropped[-1].isoformat(),
+        )
     return queued
 
 
 def _trigger_pipeline(r, db, pipeline: dict, now: datetime) -> int:
     """Create a pipeline run for each due tick of a scheduled pipeline (misfire policy as for jobs). Returns runs made.
 
-    Overlap is the pipeline's ``max_active_runs``: a run beyond it waits as ``queued``.
+    Overlap is the pipeline's ``max_active_runs``: a run beyond it waits as ``queued``. As for jobs, each tick's run
+    is made first under a fixed id and ``next_run_at`` moves on afterwards, so a stop in between loses no tick.
     """
     schedule_doc = pipeline.get("schedule") or {}
     next_run_at = schedule_doc.get("next_run_at")
@@ -512,20 +524,28 @@ def _trigger_pipeline(r, db, pipeline: dict, now: datetime) -> int:
     schedule = ScheduleConfig.model_validate(schedule_doc)
     ticks, next_schedule = plan_ticks(schedule, now)
     run_ticks, dropped = select_ticks(schedule, ticks, now)
+    if db.pipelines.find_one({"_id": pipeline["_id"], "schedule.next_run_at": next_run_at}, {"_id": 1}) is None:
+        return 0  # another instance (or an edit) moved the schedule since this copy was read
+    made = 0
+    for tick in run_ticks:
+        run_id = run_queue.scheduled_run_id(pipeline["_id"], tick)
+        if db.pipeline_runs.find_one({"_id": run_id}, {"_id": 1}) is not None:
+            continue
+        try:
+            pipelines.create_pipeline_run(r, db, pipeline, trigger="schedule", tick_ts=tick, run_id=run_id)
+        except DuplicateKeyError:
+            continue
+        made += 1
     updated = db.pipelines.find_one_and_update(
         {"_id": pipeline["_id"], "schedule.next_run_at": next_run_at},
         {"$set": {"schedule": next_schedule.model_dump(by_alias=True)}},
         return_document=ReturnDocument.AFTER,
     )
-    if not updated:
-        return 0
-    if dropped:
+    if updated and dropped:
         log.info(
             "Pipeline %s: %d missed tick(s) dropped by misfire_policy=%s", pipeline["_id"], len(dropped), schedule.misfire_policy
         )
-    for tick in run_ticks:
-        pipelines.create_pipeline_run(r, db, updated, trigger="schedule", tick_ts=tick)
-    return len(run_ticks)
+    return made
 
 
 def schedule_trigger_loop(stop_event: threading.Event):

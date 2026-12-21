@@ -17,7 +17,9 @@ from .api.logs import router as logs_router
 from .api.metrics import router as metrics_router
 from .api.pipelines import router as pipelines_router
 from .api.workers import router as workers_router
+from .event_bus import event_bus
 from .orchestrator import OrchestratorManager, create_standard_orchestrator
+from .redis_client import get_redis
 from .startup import ensure_admin_token, ensure_domains_seeded, ensure_indexes, warn_credential_encryption_key
 from .utils.auth import enforce_api_key
 from .utils.logging import setup_logging
@@ -47,6 +49,8 @@ def on_startup():
     warn_credential_encryption_key()
     ensure_indexes()
     ensure_domains_seeded()
+    # Serve the live event feed with events from every scheduler process, not only this one.
+    event_bus.connect_redis(get_redis, listen=True)
     if HYDRA_MODE == MODE_API:
         log.info(
             "HYDRA_MODE=api: API service started without orchestration loops. "
@@ -59,6 +63,7 @@ def on_startup():
 
 
 def on_shutdown():
+    event_bus.disconnect_redis()
     if _orchestrator is not None:
         log.info("Stopping orchestration loops")
         _orchestrator.stop()

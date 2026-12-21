@@ -377,3 +377,51 @@ def test_double_trigger_of_the_same_tick_fires_once(env):
     _interval_job(store, t0)
     assert tick(store, now=t0) == 1
     assert tick(store, now=t0) == 0
+
+
+def test_a_stop_between_the_terminal_write_and_the_follow_ups_is_made_good(env):
+    """finish_run commits first; if the daemon stops before the retry is queued, start-up queues it (once)."""
+    store, _, life = env
+    job = mkjob(store, max_retries=2, schedule={"mode": "cron", "cron": "0 0 1 1 *"})
+    run = store.enqueue_run(job["_id"])
+    store.claim_run("w")
+    store.start_run(run["id"])
+    store.finish_run(run["id"], "failed", 1, "boom")  # the daemon "stopped" here: no follow-ups ran
+    assert [r["id"] for r in store.runs_with_followups_pending()] == [run["id"]]
+    assert life.redo_pending_follow_ups(older_than_seconds=0) == 1
+    retries = [r for r in store.list_runs(job_id=job["_id"]) if r["trigger"] == "retry"]
+    assert len(retries) == 1 and retries[0]["retry_of"] == run["id"]
+    assert store.runs_with_followups_pending() == []
+    assert life.redo_pending_follow_ups(older_than_seconds=0) == 0
+
+
+def test_follow_ups_that_fail_are_tried_again_and_never_double_up(env, monkeypatch):
+    store, _, life = env
+    cron = {"mode": "cron", "cron": "0 0 1 1 *"}
+    up = mkjob(store, "up", schedule=cron)
+    down = mkjob(store, "down", depends_on=[up["_id"]], schedule=cron)
+    run = store.enqueue_run(up["_id"])
+    store.claim_run("w")
+    store.start_run(run["id"])
+    real = life.pipelines.on_run_changed
+    monkeypatch.setattr(life.pipelines, "on_run_changed", lambda r: (_ for _ in ()).throw(RuntimeError("disk full")))
+    life.finalize(run["id"], "success", returncode=0)
+    assert len(store.list_runs(job_id=down["_id"])) == 1  # the dependent was queued before the failure
+    assert [r["id"] for r in store.runs_with_followups_pending()] == [run["id"]]
+    monkeypatch.setattr(life.pipelines, "on_run_changed", real)
+    assert life.redo_pending_follow_ups(older_than_seconds=0) == 1
+    assert len(store.list_runs(job_id=down["_id"])) == 1  # same fixed id: not queued twice
+    assert store.runs_with_followups_pending() == []
+
+
+def test_follow_ups_stop_being_retried_after_the_cap(env, monkeypatch):
+    store, _, life = env
+    job = mkjob(store, max_retries=1, schedule={"mode": "cron", "cron": "0 0 1 1 *"})
+    run = store.enqueue_run(job["_id"])
+    store.claim_run("w")
+    store.start_run(run["id"])
+    store.finish_run(run["id"], "failed", 1, "boom")
+    monkeypatch.setattr(life, "_post_run", lambda r: (_ for _ in ()).throw(RuntimeError("bug")))
+    for _ in range(store.FOLLOWUP_MAX_TRIES + 2):
+        life.redo_pending_follow_ups(older_than_seconds=0)
+    assert store.runs_with_followups_pending() == []

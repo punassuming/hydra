@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Card, Col, Progress, Row, Space, Statistic, Table, Tag, Tooltip, Typography, Button, Popconfirm, message, List, Tabs } from "antd";
+import { Card, Col, Progress, Row, Space, Statistic, Table, Tag, Tooltip, Typography, Button, Popconfirm, message, Tabs } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { detachWorker, fetchHistory, fetchWorkerOperations, fetchWorkers } from "../api/jobs";
 import { WorkerInfo } from "../types";
@@ -10,6 +10,7 @@ import { useActiveDomain } from "../context/ActiveDomainContext";
 import { WorkerSetupDrawer } from "../components/WorkerSetupDrawer";
 import { RunInspector } from "../components/RunInspector";
 import { InfiniteScrollSentinel } from "../components/InfiniteScrollSentinel";
+import { ItemList } from "../components/ItemList";
 
 const OPERATIONS_PAGE_SIZE = 120;
 const OPERATIONS_MAX = 200;
@@ -61,7 +62,7 @@ export function WorkersPage() {
       title: "Worker",
       key: "worker",
       render: (_: unknown, record: WorkerInfo) => (
-        <Space direction="vertical" size={2}>
+        <Space orientation="vertical" size={2}>
           <Typography.Text strong>{record.worker_id}</Typography.Text>
           <Typography.Text type="secondary">
             {record.domain ?? "prod"} | {record.hostname || "-"} | {record.ip || "-"}
@@ -76,7 +77,7 @@ export function WorkersPage() {
       title: "Affinity & Capabilities",
       key: "capabilities",
       render: (_: unknown, record: WorkerInfo) => (
-        <Space direction="vertical" size={4}>
+        <Space orientation="vertical" size={4}>
           <div>{(record.tags ?? []).length ? (record.tags ?? []).map((tag) => <Tag key={tag}>{tag}</Tag>) : <Typography.Text type="secondary">No tags</Typography.Text>}</div>
           <div>{(record.shells ?? []).length ? (record.shells ?? []).map((s) => <Tag key={s} color="blue">{s}</Tag>) : <Typography.Text type="secondary">No shells</Typography.Text>}</div>
           <div>{(record.capabilities ?? []).length ? (record.capabilities ?? []).map((c) => <Tag key={c} color="cyan">{c}</Tag>) : <Typography.Text type="secondary">No capabilities</Typography.Text>}</div>
@@ -90,7 +91,7 @@ export function WorkersPage() {
       title: "Runtime",
       key: "runtime",
       render: (_: unknown, record: WorkerInfo) => (
-        <Space size={2} direction="vertical">
+        <Space size={2} orientation="vertical">
           <Typography.Text type="secondary">Python {record.python_version ?? "-"} | CPU {record.cpu_count ?? "-"} | User {record.run_user ?? "-"}</Typography.Text>
           <Typography.Text type="secondary">
             Mem {record.memory_rss_mb != null ? `${record.memory_rss_mb.toFixed(1)} MB` : "-"}
@@ -137,7 +138,7 @@ export function WorkersPage() {
       title: "Dispatch",
       key: "state",
       render: (_: unknown, record: WorkerInfo) => (
-        <Space direction="vertical" size={4}>
+        <Space orientation="vertical" size={4}>
           <Space>
             {connectivityTag(record.connectivity_status ?? record.status)}
             {dispatchTag(record.dispatch_status ?? record.state)}
@@ -265,7 +266,7 @@ export function WorkersPage() {
   const overQuotaWorkers = workers.filter((w) => (w.current_running ?? 0) > (w.max_concurrency ?? 0)).length;
 
   return (
-    <Space direction="vertical" size="large" style={{ width: "100%" }}>
+    <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div>
           <Typography.Title level={3} style={{ marginBottom: 0 }}>
@@ -331,7 +332,7 @@ export function WorkersPage() {
               key: "execution",
               label: "Execution Timeline",
               children: (
-                <Space direction="vertical" style={{ width: "100%" }} size={8}>
+                <Space orientation="vertical" style={{ width: "100%" }} size={8}>
                   <Typography.Text type="secondary">
                     Busy/idle over the last 24 hours across all workers.
                   </Typography.Text>
@@ -433,24 +434,22 @@ export function WorkersPage() {
               label: "Business Timeline",
               children: (
                 <>
-                  <List
+                  <ItemList
                     loading={operationsLoading}
-                    dataSource={businessEvents}
-                    locale={{ emptyText: "No recent worker operation events." }}
+                    items={businessEvents}
+                    rowKey={(event, idx) => `${event.ts}-${event.worker_id}-${event.type}-${idx}`}
+                    emptyText="No recent worker operation events."
+                    onItemClick={(event) => event.run_id && setInspectedRunId(event.run_id)}
+                    isClickable={(event) => Boolean(event.run_id)}
                     renderItem={(event) => (
-                      <List.Item
-                        onClick={() => event.run_id && setInspectedRunId(event.run_id)}
-                        style={{ cursor: event.run_id ? "pointer" : undefined }}
-                      >
-                        <Space wrap>
-                          <Typography.Text type="secondary">
-                            {new Date(event.ts * 1000).toLocaleString()}
-                          </Typography.Text>
-                          <Tag>{event.worker_id}</Tag>
-                          <Tag color="blue">{event.type}</Tag>
-                          <Typography.Text>{event.message}</Typography.Text>
-                        </Space>
-                      </List.Item>
+                      <Space wrap>
+                        <Typography.Text type="secondary">
+                          {new Date(event.ts * 1000).toLocaleString()}
+                        </Typography.Text>
+                        <Tag>{event.worker_id}</Tag>
+                        <Tag color="blue">{event.type}</Tag>
+                        <Typography.Text>{event.message}</Typography.Text>
+                      </Space>
                     )}
                   />
                   <InfiniteScrollSentinel

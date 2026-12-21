@@ -38,7 +38,7 @@ export function DomainSelector({ onChange }: { onChange?: (domain: string) => vo
 
   return (
     <Space>
-      <Space direction="vertical" size={0}>
+      <Space orientation="vertical" size={0}>
         <Typography.Text style={{ color: colors.textSecondary }}>Active Domain</Typography.Text>
         <Tag color={hasTokenForDomain(current) ? "green" : "volcano"} style={{ marginTop: 2 }}>
           {hasTokenForDomain(current) ? "Token saved" : "No token"}
@@ -51,7 +51,7 @@ export function DomainSelector({ onChange }: { onChange?: (domain: string) => vo
         onChange={applyDomain}
         style={{ minWidth: 160 }}
         showSearch
-        dropdownRender={(menu) => (
+        popupRender={(menu) => (
           <>
             {menu}
             <Space style={{ padding: 8, width: "100%" }}>

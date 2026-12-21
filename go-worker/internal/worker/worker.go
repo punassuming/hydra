@@ -1137,8 +1137,8 @@ func (w *workerState) getActiveRunIDs() []string {
 func (w *workerState) publishRunEvent(ctx context.Context, event map[string]interface{}) {
 	key := fmt.Sprintf("run_events:%s", w.cfg.Domain)
 	data, _ := json.Marshal(event)
+	// No expiry: an event waits for the scheduler however long it is down.
 	w.rdb.RPush(ctx, key, string(data))
-	w.rdb.Expire(ctx, key, 24*time.Hour)
 }
 
 func appendWorkerOp(ctx context.Context, rdb *redis.Client, domain, workerID, opType, message string, details map[string]interface{}) {

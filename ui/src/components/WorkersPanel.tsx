@@ -62,7 +62,7 @@ export function WorkersPanel() {
   ];
 
   return (
-    <Card title="Workers" bordered={false}>
+    <Card title="Workers" variant="borderless">
       <Table
         className="table-nowrap"
         size="small"

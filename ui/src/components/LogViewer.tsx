@@ -200,7 +200,7 @@ function LogPane({
   ];
 
   return (
-    <Space direction="vertical" style={{ width: "100%" }} size={10}>
+    <Space orientation="vertical" style={{ width: "100%" }} size={10}>
       {contextHolder}
       <Space wrap style={{ width: "100%", justifyContent: "space-between", display: "flex" }}>
         <Typography.Text strong>{title}</Typography.Text>
@@ -277,7 +277,7 @@ export function LogViewer({ stdout, stderr, maxHeight = 300, showTabs = true }: 
 
   if (!showTabs) {
     return (
-      <Space direction="vertical" style={{ width: "100%" }}>
+      <Space orientation="vertical" style={{ width: "100%" }}>
         {stdout && (
           <LogPane title="Standard Output" text={stdout || "(no output)"} maxHeight={maxHeight} background={colors.logBg} />
         )}

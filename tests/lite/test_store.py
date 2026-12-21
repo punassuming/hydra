@@ -156,3 +156,32 @@ def test_schema_version_guard(tmp_path):
     s.close()
     with pytest.raises(RuntimeError, match="newer"):
         Store(tmp_path / "x.db")
+
+
+def test_claim_looks_past_a_page_of_runs_no_worker_can_take(store):
+    """More than one page of high-priority runs this worker refuses must not hide the runs behind them."""
+    blocked = _job(store, "needs-gpu")
+    ok = _job(store, "plain")
+    for _ in range(120):
+        store.enqueue_run(blocked["_id"], priority=9)
+    wanted = store.enqueue_run(ok["_id"], priority=1)
+    claimed = store.claim_run("w1", accept=lambda run, job: job["name"] != "needs-gpu", scan=50)
+    assert claimed is not None and claimed["id"] == wanted["id"]
+
+
+def test_claim_keeps_priority_then_age_order_across_pages(store):
+    job = _job(store)
+    runs = [store.enqueue_run(job["_id"], priority=p) for p in (5, 5, 5, 3, 3)]
+    seen = []
+    claimed = store.claim_run("w1", accept=lambda run, j: seen.append(run["id"]) or run["id"] == runs[4]["id"], scan=2)
+    assert claimed["id"] == runs[4]["id"]
+    assert seen == [r["id"] for r in runs]  # every run checked once, in order
+
+
+def test_claim_gives_up_after_the_scan_cap(store, caplog):
+    job = _job(store)
+    for _ in range(30):
+        store.enqueue_run(job["_id"], priority=9)
+    with caplog.at_level("WARNING", logger="hydra_lite.store"):
+        assert store.claim_run("w1", accept=lambda run, j: False, scan=10, max_scan=20) is None
+    assert "checked 20 pending runs" in caplog.text

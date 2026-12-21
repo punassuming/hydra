@@ -21,6 +21,9 @@ import { ActiveDomainProvider, useActiveDomain } from "./context/ActiveDomainCon
 import { ThemeProvider, useTheme } from "./theme";
 
 const THEME_PREF_KEY = "hydra_theme_preference";
+// antd 6 draws tags filled with no border by default; keep antd 5's outlined tags so the UI looks the same.
+// (styles.css puts back antd 5's 8px gap after each tag.)
+const ANTD5_TAG_LOOK = { variant: "outlined" } as const;
 type ThemePreference = "system" | "light" | "dark";
 
 function getSystemDarkMode(): boolean {
@@ -88,6 +91,7 @@ function AppShell({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode: (
   if (authOpen) {
     return (
       <ConfigProvider
+        tag={ANTD5_TAG_LOOK}
         theme={{
           algorithm: darkMode ? theme.darkAlgorithm : theme.defaultAlgorithm,
           token: darkMode
@@ -112,6 +116,7 @@ function AppShell({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode: (
 
   return (
     <ConfigProvider
+      tag={ANTD5_TAG_LOOK}
       theme={{
         algorithm: darkMode ? theme.darkAlgorithm : theme.defaultAlgorithm,
         token: darkMode

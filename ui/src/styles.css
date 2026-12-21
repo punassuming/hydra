@@ -460,3 +460,8 @@ body .ant-segmented-thumb {
   background: rgba(251, 191, 36, 0.06);
   border-color: rgba(251, 191, 36, 0.2);
 }
+
+/* antd 6 dropped the 8px gap antd 5 put after every tag; keep it so rows of tags look as before. */
+.ant-tag {
+  margin-inline-end: 8px;
+}

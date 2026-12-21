@@ -173,7 +173,6 @@ def requeue_jobs_for_worker(domain_and_worker: str):
             output = recover_streamed_output(r, domain, run_id)
             event = worker_offline_run_end(domain, worker_id, job_id, running_info, output)
             r.rpush(f"run_events:{domain}", json.dumps(event))
-            r.expire(f"run_events:{domain}", 24 * 3600)
             r.srem(set_key, member)
             event_bus.publish("job_run_lost", {"job_id": job_id, "run_id": run_id, "worker_id": worker_id, "domain": domain})
             continue

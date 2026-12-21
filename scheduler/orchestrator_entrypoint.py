@@ -22,7 +22,9 @@ the orchestration loops.
 import signal
 import sys
 
+from .event_bus import event_bus
 from .orchestrator import create_standard_orchestrator
+from .redis_client import get_redis
 from .startup import ensure_admin_token, ensure_domains_seeded, ensure_indexes, warn_credential_encryption_key
 from .utils.logging import setup_logging
 
@@ -37,6 +39,8 @@ def main() -> None:
     warn_credential_encryption_key()
     ensure_indexes()
     ensure_domains_seeded()
+    # The API pods serve the live event feed; send them this process's events through Redis.
+    event_bus.connect_redis(get_redis, listen=False)
 
     mgr = create_standard_orchestrator()
     mgr.start()

@@ -24,9 +24,7 @@ export function useSchedulerEvents(limit = 50) {
         console.error("failed to parse event", err);
       }
     };
-    source.onerror = () => {
-      source.close();
-    };
+    // No onerror close: EventSource reconnects by itself after a dropped connection or a scheduler restart.
     return () => {
       source.close();
     };

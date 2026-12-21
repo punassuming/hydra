@@ -137,6 +137,7 @@ def maintenance_loop(store: Store, lifecycle: Lifecycle, router, logs, stop: thr
             enforce_timeouts(store, router)
             reap_workers(store, lifecycle, config.heartbeat_ttl, config.worker_prune_seconds)
             check_sla(store, lifecycle)
+            lifecycle.redo_pending_follow_ups()
             lifecycle.pipelines.reconcile()
             if time.monotonic() - last_purge >= config.retention_check_seconds:
                 last_purge = time.monotonic()

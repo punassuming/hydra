@@ -7,20 +7,25 @@ live Redis or MongoDB connections.
 
 import json
 import threading
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+from runqueue_fakes import FakeRedis
 
 from scheduler.models.job_run import TERMINAL_STATES
 from scheduler.run_events import (
     RETRY_BACKOFF_CAP_SECONDS,
+    RUN_EVENT_MAX_ATTEMPTS,
     _apply_retry_jitter,
     _compute_retry_backoff_delay,
     _handle_event,
     _handle_run_end,
     _handle_run_start,
+    _move_due_retries,
+    _process_one,
     _recover_staging_events,
     run_event_loop,
 )
@@ -349,57 +354,96 @@ class TestTerminalStates:
 
 class TestRecoverStagingEvents:
     """_recover_staging_events() must move events from processing queues back
-    to their source queues so they are reprocessed after a restart."""
+    to the front of their source queues so they are handled next after a restart."""
 
     def test_no_staging_queues_returns_zero(self):
-        r = MagicMock()
-        r.scan_iter.return_value = []
-        count = _recover_staging_events(r)
-        assert count == 0
+        assert _recover_staging_events(FakeRedis()) == 0
 
-    def test_single_staged_event_is_moved_back(self):
-        r = MagicMock()
-        r.scan_iter.return_value = ["run_events:prod:processing"]
-        # First call returns the staged event; second call returns None (empty)
-        r.rpoplpush.side_effect = [b'{"type":"run_start"}', None]
-        count = _recover_staging_events(r)
-        assert count == 1
-        # Must push back to the source queue (without :processing)
-        r.rpoplpush.assert_any_call(
-            "run_events:prod:processing", "run_events:prod"
-        )
-
-    def test_multiple_staged_events_are_all_recovered(self):
-        r = MagicMock()
-        r.scan_iter.return_value = ["run_events:prod:processing"]
-        # Three events in the staging queue, then empty
-        r.rpoplpush.side_effect = [
-            b'{"type":"run_start","run_id":"r1"}',
-            b'{"type":"run_end","run_id":"r2"}',
-            b'{"type":"run_start","run_id":"r3"}',
-            None,
-        ]
-        count = _recover_staging_events(r)
-        assert count == 3
+    def test_staged_events_go_back_to_the_front_in_order(self):
+        r = FakeRedis()
+        r.rpush("run_events:prod", "newer")
+        r.rpush("run_events:prod:processing", "a", "b")
+        assert _recover_staging_events(r) == 2
+        assert r.lrange("run_events:prod", 0, -1) == ["a", "b", "newer"]
+        assert not r.exists("run_events:prod:processing")
 
 
-# ---------------------------------------------------------------------------
-# run_event_loop integration (lightweight)
-# ---------------------------------------------------------------------------
+def _event(run_id):
+    return json.dumps({"type": "run_start", "run_id": run_id, "job_id": "j1"})
+
+
+class TestRunEventQueue:
+    """Events are handled oldest first; a failing handler leads to retries with backoff, then a dead list."""
+
+    def test_events_are_handled_oldest_first(self):
+        r = FakeRedis()
+        r.rpush("run_events:prod", _event("r1"), _event("r2"))
+        seen = []
+        with patch("scheduler.run_events._handle_event", side_effect=lambda p: seen.append(p["run_id"])):
+            while _process_one(r, "prod"):
+                pass
+        assert seen == ["r1", "r2"]
+        assert not r.exists("run_events:prod:processing")
+
+    def test_a_failed_event_is_kept_for_retry_not_dropped(self):
+        r = FakeRedis()
+        r.rpush("run_events:prod", _event("r1"))
+        with patch("scheduler.run_events._handle_event", side_effect=RuntimeError("mongo down")):
+            assert _process_one(r, "prod")
+        assert not r.exists("run_events:prod:processing")
+        [member] = r.zrange("run_events:prod:retry", 0, -1)
+        wrapper = json.loads(member)["__retry__"]
+        assert wrapper["attempts"] == 1 and "mongo down" in wrapper["last_error"]
+        assert wrapper["event"]["run_id"] == "r1"
+
+    def test_a_due_retry_goes_back_to_the_front_and_is_handled_unwrapped(self):
+        r = FakeRedis()
+        r.rpush("run_events:prod", _event("r1"))
+        with patch("scheduler.run_events._handle_event", side_effect=RuntimeError("blip")):
+            _process_one(r, "prod")
+        r.rpush("run_events:prod", _event("r2"))
+        assert _move_due_retries(r, "prod", now=time.time() + 3600) == 1
+        seen = []
+        with patch("scheduler.run_events._handle_event", side_effect=lambda p: seen.append(p)):
+            while _process_one(r, "prod"):
+                pass
+        assert [p["run_id"] for p in seen] == ["r1", "r2"] and "__retry__" not in seen[0]
+        assert r.zcard("run_events:prod:retry") == 0
+
+    def test_a_retry_waits_for_its_backoff(self):
+        r = FakeRedis()
+        r.rpush("run_events:prod", _event("r1"))
+        with patch("scheduler.run_events._handle_event", side_effect=RuntimeError("blip")):
+            _process_one(r, "prod")
+        assert _move_due_retries(r, "prod", now=time.time() - 10) == 0
+        assert r.zcard("run_events:prod:retry") == 1
+
+    def test_an_event_that_keeps_failing_is_parked_on_the_dead_list(self):
+        r = FakeRedis()
+        r.rpush("run_events:prod", _event("r1"))
+        with patch("scheduler.run_events._handle_event", side_effect=RuntimeError("bad data")), \
+             patch("scheduler.run_events.metrics.inc") as inc:
+            for _ in range(RUN_EVENT_MAX_ATTEMPTS):
+                _move_due_retries(r, "prod", now=time.time() + 10**6)
+                assert _process_one(r, "prod")
+        assert r.zcard("run_events:prod:retry") == 0
+        [parked] = r.lrange("run_events:prod:dead", 0, -1)
+        assert json.loads(parked)["__retry__"]["attempts"] == RUN_EVENT_MAX_ATTEMPTS
+        inc.assert_called_once()
+
+    def test_malformed_payload_is_dropped(self):
+        r = FakeRedis()
+        r.rpush("run_events:prod", "not json")
+        assert _process_one(r, "prod")
+        assert not r.exists("run_events:prod") and not r.exists("run_events:prod:processing")
+
 
 class TestRunEventLoop:
-    """Verify the event loop processes one event per tick and removes it from
-    the staging queue on completion."""
-
     def test_loop_processes_event_and_clears_staging(self):
-        raw = json.dumps({"type": "run_start", "run_id": "r1", "job_id": "j1"}).encode()
-        r = MagicMock()
-        r.smembers.return_value = ["prod"]
-        # First tick: rpoplpush returns an event; second tick: no events → stops
-        r.rpoplpush.side_effect = [raw, None]
-
+        r = FakeRedis()
+        r.sadd("hydra:domains", "prod")
+        r.rpush("run_events:prod", _event("r1"))
         stop = threading.Event()
-
         processed = []
 
         def fake_handle(payload):
@@ -407,51 +451,13 @@ class TestRunEventLoop:
             stop.set()
 
         with patch("scheduler.run_events.get_redis", return_value=r), \
-             patch("scheduler.run_events._recover_staging_events"), \
-             patch("scheduler.run_events._handle_event", side_effect=fake_handle):
-            # Run the loop in a thread so we can stop it
-            t = threading.Thread(target=run_event_loop, args=(stop,))
-            t.start()
-            t.join(timeout=3)
-
-        assert len(processed) == 1
-        assert processed[0]["run_id"] == "r1"
-        # The staging key must have been cleared
-        r.lrem.assert_called_once_with("run_events:prod:processing", 1, raw)
-
-    def test_loop_clears_staging_even_on_handler_exception(self):
-        """If _handle_event raises, the raw event must still be removed from
-        the staging queue (it will be re-delivered safe because handlers are
-        idempotent)."""
-        raw = json.dumps({"type": "run_start", "run_id": "r1", "job_id": "j1"}).encode()
-        r = MagicMock()
-        r.smembers.return_value = ["prod"]
-
-        call_count = [0]
-
-        def rpoplpush_side_effect(*args):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return raw
-            return None
-
-        r.rpoplpush.side_effect = rpoplpush_side_effect
-
-        stop = threading.Event()
-
-        def fake_handle(payload):
-            stop.set()
-            raise RuntimeError("simulated processing failure")
-
-        with patch("scheduler.run_events.get_redis", return_value=r), \
-             patch("scheduler.run_events._recover_staging_events"), \
              patch("scheduler.run_events._handle_event", side_effect=fake_handle):
             t = threading.Thread(target=run_event_loop, args=(stop,))
             t.start()
             t.join(timeout=3)
 
-        # Staging must be cleared even after an exception
-        r.lrem.assert_called_with("run_events:prod:processing", 1, raw)
+        assert [p["run_id"] for p in processed] == ["r1"]
+        assert not r.exists("run_events:prod:processing")
 
 
 def test_handle_event_logs_unknown_type():

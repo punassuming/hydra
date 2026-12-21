@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import threading
+import time
+import uuid
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -27,12 +30,22 @@ def _parse_ts(value: Optional[str]) -> Optional[datetime]:
     return datetime.fromisoformat(value) if value else None
 
 
+REDO_EVERY_SECONDS = 30.0
+_FOLLOW_UP_NAMESPACE = uuid.UUID("2b0f8f4e-3d5f-4f61-9c0a-6f4c9f1d7e55")
+
+
+def _follow_up_id(run_id: str, *parts: str) -> str:
+    """A fixed run id for one follow-up of ``run_id`` (its retry, or its run of one dependent job)."""
+    return uuid.uuid5(_FOLLOW_UP_NAMESPACE, "|".join((run_id, *parts))).hex
+
+
 class Lifecycle:
     def __init__(self, store: Store, logs: LogStore, wake: Optional[threading.Event] = None):
         self.store = store
         self.logs = logs
         self.wake = wake or threading.Event()
         self.pipelines = Pipelines(store, self.wake)
+        self._last_redo = float("-inf")
 
     def finalize(
         self,
@@ -49,16 +62,9 @@ class Lifecycle:
         # and settle its task as failed for good.
         with self.store.lock:
             run, changed = self.store.finish_run(run_id, status, returncode, reason, attempt, event_type, timings)
-            if changed:
-                try:
-                    self._post_run(run)
-                except Exception:  # a follow-up bug must never wedge the worker
-                    log.exception("post-run actions failed for run %s", run_id)
+            post_ok = changed and self._try_post_run(run)
         if changed:
-            try:
-                self.pipelines.on_run_changed(run)
-            except Exception:
-                log.exception("post-run actions failed for run %s", run_id)
+            self._finish_follow_ups(run, post_ok)
         return run
 
     def publish_artifact(self, run: dict, name: str, metadata: dict) -> list[str]:
@@ -92,11 +98,24 @@ class Lifecycle:
         """Fail runs orphaned by a crash/restart and route them through the normal follow-ups."""
         recovered = self.store.recover_orphans()
         for run in recovered:
-            try:
-                self._follow_up(run)
-            except Exception:
-                log.exception("post-run actions failed for orphaned run %s", run["id"])
+            self._run_follow_ups(run)
         return len(recovered)
+
+    def redo_pending_follow_ups(self, older_than_seconds: float = 30.0) -> int:
+        """Run the follow-ups of ended runs that still owe them (the daemon stopped mid-way, or one failed).
+
+        Runs ended in the last ``older_than_seconds`` are left to the path that is finishing them now; pass 0 at
+        start-up, when nothing else is. Returns how many runs were picked up.
+        """
+        if older_than_seconds and time.monotonic() - self._last_redo < REDO_EVERY_SECONDS:
+            return 0
+        self._last_redo = time.monotonic()
+        cutoff = now_utc() - timedelta(seconds=older_than_seconds) if older_than_seconds else None
+        runs = self.store.runs_with_followups_pending(ended_before=cutoff)
+        for run in runs:
+            log.warning("run %s ended without all its follow-ups done; doing them now", run["id"])
+            self._run_follow_ups(run)
+        return len(runs)
 
     # ------------------------------------------------------------------ internals
     def _job(self, job_id: str) -> Optional[dict]:
@@ -105,10 +124,46 @@ class Lifecycle:
         except NotFound:
             return None
 
-    def _follow_up(self, run: dict) -> None:
-        self._post_run(run)
-        # After any retry is queued, so the pipeline run sees the task still in progress.
-        self.pipelines.on_run_changed(run)
+    def _run_follow_ups(self, run: dict) -> bool:
+        """Retry or dependents or the failure alert, then the pipeline advance; mark them done when all succeeded.
+
+        ``finish_run`` set ``followups_pending`` in the terminal write, so if this fails or the daemon stops here,
+        :meth:`redo_pending_follow_ups` does it again. Each step is safe to repeat: a retry and a dependent run get
+        a fixed id per upstream run, and the pipeline advance re-reads state. A failure webhook may be sent twice.
+        """
+        with self.store.lock:  # see finalize: no pipeline advance sees the failure before its retry exists
+            post_ok = self._try_post_run(run)
+        return self._finish_follow_ups(run, post_ok)
+
+    def _try_post_run(self, run: dict) -> bool:
+        try:
+            self._post_run(run)
+            return True
+        except Exception:  # a follow-up bug must never wedge the worker; the maintenance loop tries again
+            log.exception("post-run actions failed for run %s; will try again", run["id"])
+            return False
+
+    def _finish_follow_ups(self, run: dict, post_ok: bool) -> bool:
+        try:
+            self.pipelines.on_run_changed(run)  # after any retry is queued, so the pipeline sees the task in progress
+        except Exception:
+            log.exception("pipeline advance failed for run %s; will try again", run["id"])
+            self._count_failed_try(run)
+            return False
+        if not post_ok:
+            self._count_failed_try(run)
+            return False
+        self.store.mark_followups_done(run["id"])
+        return True
+
+    def _count_failed_try(self, run: dict) -> None:
+        tries = self.store.mark_followups_failed(run["id"])
+        if tries > self.store.FOLLOWUP_MAX_TRIES:
+            log.error(
+                "gave up on the follow-ups of run %s after %d tries (retry, dependents or alert may be missing)",
+                run["id"],
+                tries - 1,
+            )
 
     def _post_run(self, run: dict) -> None:
         job = self._job(run["job_id"])
@@ -120,12 +175,21 @@ class Lifecycle:
             return
         if decision.action == TRIGGER_DEPENDENTS:
             for dep in self.store.find_dependents(run["job_id"]):
-                queued = self.store.enqueue_run(dep["_id"], trigger="dependency", priority=int(dep.get("priority", 5)))
-                self.store.add_event(queued["id"], "triggered_by", {"upstream_run": run["id"], "upstream_job": run["job_id"]})
+                queued = self._enqueue_once(
+                    _follow_up_id(run["id"], "dependent", dep["_id"]),
+                    dep["_id"],
+                    trigger="dependency",
+                    priority=int(dep.get("priority", 5)),
+                )
+                if queued:
+                    self.store.add_event(
+                        queued["id"], "triggered_by", {"upstream_run": run["id"], "upstream_job": run["job_id"]}
+                    )
             self.wake.set()
         elif decision.action == RETRY and job:
             not_before = now_utc() + timedelta(seconds=decision.delay_seconds) if decision.delay_seconds else None
-            retry = self.store.enqueue_run(
+            retry = self._enqueue_once(
+                _follow_up_id(run["id"], "retry"),
                 run["job_id"],
                 trigger="retry",
                 params=run.get("params"),
@@ -138,6 +202,8 @@ class Lifecycle:
                 pipeline_task=run.get("pipeline_task"),
                 retry_of=run["id"],
             )
+            if retry is None:  # queued by an earlier attempt at these follow-ups
+                return
             self.store.add_event(
                 run["id"],
                 "retry_scheduled",
@@ -146,6 +212,15 @@ class Lifecycle:
             self.wake.set()
         elif decision.action == FINAL_FAILURE and job:
             self.alert(job, run, self._failure_text(run))
+
+    def _enqueue_once(self, run_id: str, job_id: str, **kwargs) -> Optional[dict]:
+        """Queue a follow-up run under a fixed id; None when it was already queued (or its job is gone)."""
+        if self.store.find_run(run_id) is not None:
+            return None
+        try:
+            return self.store.enqueue_run(job_id, run_id=run_id, **kwargs)
+        except (sqlite3.IntegrityError, NotFound):  # already queued, or the job was deleted meanwhile
+            return None
 
     def alert(self, job: dict, run: dict, message: str) -> None:
         hooks = job.get("on_failure_webhooks") or []

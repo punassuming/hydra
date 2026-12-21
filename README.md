@@ -251,8 +251,10 @@ the defaults used inside the Docker container image.
 ### What a Job Inherits From the Worker
 
 A job process starts with the worker's environment, minus Hydra's own credentials
-(`API_TOKEN`, `HYDRA_TOKEN`, `REDIS_URL`, `REDIS_PASSWORD`, `MONGO_URL` and the like; full
-list in `tests/fixtures/job_env_contract.json`). The job's own `env`, its params and the
+(`API_TOKEN`, `HYDRA_TOKEN`, `REDIS_URL`, `REDIS_PASSWORD`, `MONGO_URL` and the like) and the
+other secrets the Compose files hand every worker through the shared `.env` (the scheduler's AI
+keys, the datastore passwords, the other workers' tokens). Full list in
+`tests/fixtures/job_env_contract.json`. The job's own `env`, its params and the
 `HYDRA_*` run variables are added on top as before. Private git sources get their token
 through git's environment only, so it never lands in the checkout or in a run's output.
 
