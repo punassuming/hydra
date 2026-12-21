@@ -51,7 +51,7 @@ export function JobsDashboard() {
   const historyFailed = historyQuery.isError && !historyQuery.data;
 
   return (
-    <Space direction="vertical" size="large" style={{ width: "100%" }}>
+    <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       <Row gutter={[16, 16]}>
         <Col xs={24} sm={12} md={6}>
           <MetricCard
@@ -125,7 +125,7 @@ export function JobsDashboard() {
                     </Space>
                   }
                   description={
-                    <Space direction="vertical" size={0}>
+                    <Space orientation="vertical" size={0}>
                       <Typography.Text type="secondary">
                         Worker: {run.worker_id || "N/A"} · Exit Code: {run.returncode ?? "N/A"}
                       </Typography.Text>

@@ -69,9 +69,9 @@ export function StatusPage() {
   };
 
   return (
-    <Space direction="vertical" size="large" style={{ width: "100%" }}>
+    <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       <Card title="Worker Quick Start">
-        <Space direction="vertical" size={4}>
+        <Space orientation="vertical" size={4}>
           <Typography.Text>
             Worker key is <Typography.Text code>domain + token</Typography.Text> (two separate values), not a single <Typography.Text code>domain:token</Typography.Text> string.
           </Typography.Text>
@@ -115,7 +115,7 @@ docker compose -f docker-compose.worker.yml up --build`}
               title: "Success / Failed / Total / Queued",
               key: "counts",
               render: (_: unknown, job) => (
-                <Space direction="vertical" size={4}>
+                <Space orientation="vertical" size={4}>
                   <div>
                     {job.success_runs} / {job.failed_runs} / {job.total_runs} / {job.queued_runs ?? 0}
                   </div>
@@ -144,7 +144,7 @@ docker compose -f docker-compose.worker.yml up --build`}
                 const last = job.last_run as JobRun | undefined;
                 if (!last) return "-";
                 return (
-                  <Space direction="vertical" size={2}>
+                  <Space orientation="vertical" size={2}>
                     <div>{last.start_ts ? new Date(last.start_ts).toLocaleString() : "-"}</div>
                     {typeof last.duration === "number" && <div>{last.duration.toFixed(1)}s</div>}
                   </Space>

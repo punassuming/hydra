@@ -111,7 +111,7 @@ function WorkerTimeline({ data, onInspect }: { data?: WorkerTimelineData; onInsp
   const span = Math.max(windowEnd - windowStart, 1);
 
   return (
-    <Space direction="vertical" style={{ width: "100%" }} size={8}>
+    <Space orientation="vertical" style={{ width: "100%" }} size={8}>
       <Typography.Text type="secondary">
         Lane rows 1-{data.max_concurrency} are worker quota lanes; overflow rows indicate concurrency-bypass jobs.
       </Typography.Text>
@@ -261,7 +261,7 @@ export function WorkerDetailPage() {
 
   if (!worker) {
     return (
-      <Space direction="vertical">
+      <Space orientation="vertical">
         <Typography.Text>Worker {workerId} not found.</Typography.Text>
         <Button onClick={() => navigate("/workers")}>Back to Workers</Button>
       </Space>
@@ -269,7 +269,7 @@ export function WorkerDetailPage() {
   }
 
   return (
-    <Space direction="vertical" size="large" style={{ width: "100%" }}>
+    <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       <Space align="center" wrap>
         <Typography.Title level={3} style={{ marginBottom: 0 }}>
           {worker.worker_id}
@@ -486,7 +486,7 @@ export function WorkerDetailPage() {
                 onClick={() => runId && setInspectedRunId(runId)}
                 style={{ cursor: runId ? "pointer" : undefined }}
               >
-                <Space direction="vertical" style={{ width: "100%" }} size={2}>
+                <Space orientation="vertical" style={{ width: "100%" }} size={2}>
                   <Space wrap>
                     <Tag color={opColor(event.type)}>{event.type}</Tag>
                     <Typography.Text strong>{event.message}</Typography.Text>

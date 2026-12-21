@@ -118,9 +118,9 @@ export function RunInspector({ run: providedRun, runId, open, onClose }: Props) 
   return (
     <>
       {contextHolder}
-      <Drawer title="Run inspector" width={760} open={open} onClose={onClose} destroyOnClose>
+      <Drawer title="Run inspector" size={760} open={open} onClose={onClose} destroyOnHidden>
         {run ? (
-        <Space direction="vertical" style={{ width: "100%" }}>
+        <Space orientation="vertical" style={{ width: "100%" }}>
           <Space wrap>
             <StatusBadge status={run.status} />
             <Typography.Text type="secondary">Run ID: {run._id}</Typography.Text>

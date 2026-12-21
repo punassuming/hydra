@@ -45,7 +45,7 @@ export function TemplateDrawer({ open, onClose, onSelect }: Props) {
         </Space>
       }
       placement="right"
-      width={640}
+      size={640}
       open={open}
       onClose={onClose}
     >

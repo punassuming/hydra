@@ -84,7 +84,7 @@ export function JobList({
       dataIndex: "name",
       key: "name",
       render: (_: unknown, record: JobDefinition) => (
-        <Space direction="vertical" size={0}>
+        <Space orientation="vertical" size={0}>
           <Link to={`/jobs/${record._id}`}>{record.name}</Link>
           {(record.tags ?? []).length > 0 && (
             <Space size={2} wrap>
@@ -258,7 +258,7 @@ export function JobList({
           </Space>
         </Space>
       }
-      bordered={false}
+      variant="borderless"
       loading={loading}
     >
       {(searchText || tagFilter.length > 0) && (

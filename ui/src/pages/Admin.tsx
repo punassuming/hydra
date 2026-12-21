@@ -376,7 +376,7 @@ export function AdminPage() {
   ];
 
   return (
-    <Space direction="vertical" size="large" style={{ width: "100%" }}>
+    <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       <Typography.Title level={3} style={{ marginBottom: 0 }}>
         {isAdmin ? "Admin – Domains" : `Domain Settings – ${activeDomain}`}
       </Typography.Title>
@@ -386,7 +386,7 @@ export function AdminPage() {
           : "Manage your active domain settings and credentials with your domain token."}
       </Typography.Text>
       <Card title="Worker Auth & Setup">
-        <Space direction="vertical" style={{ width: "100%" }} size={8}>
+        <Space orientation="vertical" style={{ width: "100%" }} size={8}>
           <Typography.Text>
             Worker authentication is a pair: <Typography.Text code>domain + token</Typography.Text>. Do not combine them into a single string.
           </Typography.Text>
@@ -474,7 +474,7 @@ docker compose -f docker-compose.worker.yml up -d --build`} />
       </Card>
       )}
       <Card title={`Credentials (domain: ${isAdmin ? credDomain : activeDomain})`}>
-        <Space direction="vertical" style={{ width: "100%" }}>
+        <Space orientation="vertical" style={{ width: "100%" }}>
           <Typography.Text type="secondary">
             Manage encrypted credentials for this domain. Secrets are write-only — you can create or update them, but the stored values are never displayed.
           </Typography.Text>
@@ -609,7 +609,7 @@ docker compose -f docker-compose.worker.yml up -d --build`} />
       </Modal>
       {demoMode && (
       <Card title={`Import Jobs (active domain: ${importDomain})`}>
-        <Space direction="vertical" style={{ width: "100%" }}>
+        <Space orientation="vertical" style={{ width: "100%" }}>
           <Typography.Text type="secondary">Paste a job JSON (single object or array) or use the sample set.</Typography.Text>
           <Select
             style={{ minWidth: 200 }}
@@ -735,7 +735,7 @@ docker compose -f docker-compose.worker.yml up -d --build`} />
         title={`Domain Token – ${tokenModal.domain}`}
         width={560}
       >
-        <Space direction="vertical" style={{ width: "100%" }} size={12}>
+        <Space orientation="vertical" style={{ width: "100%" }} size={12}>
           <Typography.Text strong>
             Copy this token. It will not be shown again.
           </Typography.Text>
@@ -775,7 +775,7 @@ docker compose -f docker-compose.worker.yml up -d --build`} />
         title={`Worker Redis ACL – ${redisAclModal.domain ?? activeDomain}`}
         width={580}
       >
-        <Space direction="vertical" style={{ width: "100%" }} size={12}>
+        <Space orientation="vertical" style={{ width: "100%" }} size={12}>
           <Typography.Text strong>
             Use these credentials for workers in this domain. They will not be shown again.
           </Typography.Text>
@@ -838,7 +838,7 @@ docker compose -f docker-compose.worker.yml up -d --build`} />
         }}
         title={`Activate domain ${switchModal.domain ?? ""}`}
       >
-        <Space direction="vertical" style={{ width: "100%" }}>
+        <Space orientation="vertical" style={{ width: "100%" }}>
           <Typography.Text strong>
             Enter the domain token (workers use this token too). The UI will start using this token immediately.
           </Typography.Text>

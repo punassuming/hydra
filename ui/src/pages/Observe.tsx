@@ -163,7 +163,7 @@ function StatusTab() {
             title: "Success / Failed / Total / Queued",
             key: "counts",
             render: (_: unknown, job) => (
-              <Space direction="vertical" size={4}>
+              <Space orientation="vertical" size={4}>
                 <div>
                   {job.success_runs} / {job.failed_runs} / {job.total_runs} / {job.queued_runs ?? 0}
                 </div>
@@ -192,7 +192,7 @@ function StatusTab() {
               const last = job.last_run as JobRun | undefined;
               if (!last) return "-";
               return (
-                <Space direction="vertical" size={2}>
+                <Space orientation="vertical" size={2}>
                   <div>{last.start_ts ? new Date(last.start_ts).toLocaleString() : "-"}</div>
                   {typeof last.duration === "number" && <div>{last.duration.toFixed(1)}s</div>}
                 </Space>
@@ -298,7 +298,7 @@ function HistoryTab() {
       dataIndex: "job_id",
       key: "job_id",
       render: (jobId: string) => (
-        <Space direction="vertical" size={0}>
+        <Space orientation="vertical" size={0}>
           <Typography.Text strong>{jobsById.get(jobId) ?? jobId}</Typography.Text>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>{jobId}</Typography.Text>
         </Space>
@@ -323,7 +323,7 @@ function HistoryTab() {
           return <Typography.Text>{workerId}</Typography.Text>;
         }
         return (
-          <Space direction="vertical" size={0}>
+          <Space orientation="vertical" size={0}>
             <Typography.Text strong>{worker.worker_id}</Typography.Text>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               {worker.hostname ?? "unknown-host"} · {worker.ip ?? "n/a"}
@@ -495,7 +495,7 @@ function GridTab() {
 
 export function ObservePage() {
   return (
-    <Space direction="vertical" size="large" style={{ width: "100%" }}>
+    <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       <Tabs
         defaultActiveKey="status"
         items={[

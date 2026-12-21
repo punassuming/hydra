@@ -206,7 +206,7 @@ export function HomePage() {
   };
 
   return (
-    <Space direction="vertical" size="large" style={{ width: "100%" }}>
+    <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       <Card>
         <Row justify="space-between" align="middle" gutter={[16, 16]}>
           <Col xs={24} md={16}>
@@ -355,7 +355,7 @@ export function HomePage() {
         }}
         footer={null}
         width={980}
-        destroyOnClose
+        destroyOnHidden
       >
         <JobForm
           selectedJob={selectedJob}

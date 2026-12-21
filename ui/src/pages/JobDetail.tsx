@@ -231,7 +231,7 @@ export function JobDetailPage() {
         key: "runs",
         label: "Runs",
         children: (
-          <Space direction="vertical" style={{ width: "100%" }}>
+          <Space orientation="vertical" style={{ width: "100%" }}>
             {runningRuns.length > 0 && (
               <Space wrap>
                 {runningRuns.map((run) => (
@@ -286,10 +286,10 @@ export function JobDetailPage() {
   }
 
   return (
-    <Space direction="vertical" style={{ width: "100%" }} size="large">
+    <Space orientation="vertical" style={{ width: "100%" }} size="large">
       {contextHolder}
       <Card>
-        <Space direction="vertical" style={{ width: "100%" }}>
+        <Space orientation="vertical" style={{ width: "100%" }}>
           <Space align="center" wrap>
             <Typography.Title level={3} style={{ marginBottom: 0 }}>
               {job.name}
@@ -343,7 +343,7 @@ export function JobDetailPage() {
         }}
         footer={null}
         width={980}
-        destroyOnClose
+        destroyOnHidden
       >
         <JobForm
           selectedJob={job}

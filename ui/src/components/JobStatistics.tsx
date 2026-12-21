@@ -23,14 +23,14 @@ export function JobStatistics() {
   });
 
   if (isLoading || !data) {
-    return <Card title="Statistics" loading={isLoading} bordered={false} />;
+    return <Card title="Statistics" loading={isLoading} variant="borderless" />;
   }
 
   const successRate = data.success_rate.toFixed(1);
   const failureRate = data.total_runs > 0 ? ((data.failed_runs / data.total_runs) * 100).toFixed(1) : "0.0";
 
   return (
-    <Card title="System Statistics" bordered={false}>
+    <Card title="System Statistics" variant="borderless">
       <Row gutter={[16, 16]}>
         <Col xs={24} sm={12} md={6}>
           <Statistic
@@ -44,7 +44,7 @@ export function JobStatistics() {
             title="Enabled Jobs"
             value={data.enabled_jobs}
             prefix={<PlayCircleOutlined style={{ color: colors.success }} />}
-            valueStyle={{ color: colors.success }}
+            styles={{ content: { color: colors.success } }}
           />
         </Col>
         <Col xs={24} sm={12} md={6}>
@@ -52,7 +52,7 @@ export function JobStatistics() {
             title="Disabled Jobs"
             value={data.disabled_jobs}
             prefix={<PauseCircleOutlined />}
-            valueStyle={{ color: colors.textSecondary }}
+            styles={{ content: { color: colors.textSecondary } }}
           />
         </Col>
         <Col xs={24} sm={12} md={6}>
@@ -60,7 +60,7 @@ export function JobStatistics() {
             title="Running Now"
             value={data.running_runs}
             prefix={<SyncOutlined spin={data.running_runs > 0} />}
-            valueStyle={{ color: colors.info }}
+            styles={{ content: { color: colors.info } }}
           />
         </Col>
       </Row>
@@ -96,17 +96,17 @@ export function JobStatistics() {
             <Statistic
               title="Cron Jobs"
               value={data.schedule_breakdown.cron}
-              valueStyle={{ fontSize: 20 }}
+              styles={{ content: { fontSize: 20 } }}
             />
             <Statistic
               title="Interval Jobs"
               value={data.schedule_breakdown.interval}
-              valueStyle={{ fontSize: 20 }}
+              styles={{ content: { fontSize: 20 } }}
             />
             <Statistic
               title="Immediate Jobs"
               value={data.schedule_breakdown.immediate}
-              valueStyle={{ fontSize: 20 }}
+              styles={{ content: { fontSize: 20 } }}
             />
           </Card>
         </Col>

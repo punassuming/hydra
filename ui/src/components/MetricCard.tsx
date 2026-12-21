@@ -31,7 +31,7 @@ export function MetricCard({
   
   return (
     <Card loading={loading} hoverable style={{ height: "100%" }}>
-      <Space direction="vertical" size="small" style={{ width: "100%" }}>
+      <Space orientation="vertical" size="small" style={{ width: "100%" }}>
         <Space>
           {title}
           {tooltip && (
@@ -44,7 +44,7 @@ export function MetricCard({
           value={value}
           prefix={prefix}
           suffix={suffix}
-          valueStyle={valueStyle}
+          styles={{ content: valueStyle }}
         />
         {trend && (
           <div style={{ fontSize: "12px", color: trend.isPositive ? colors.success : colors.error }}>

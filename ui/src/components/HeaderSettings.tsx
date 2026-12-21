@@ -60,22 +60,22 @@ export function HeaderSettings() {
         title="Workspace Settings"
         open={open}
         onClose={() => setOpen(false)}
-        width={420}
+        size={420}
         destroyOnHidden
       >
-        <Space direction="vertical" style={{ width: "100%" }} size="middle">
+        <Space orientation="vertical" style={{ width: "100%" }} size="middle">
           <Typography.Text type="secondary">
             Worker auth key is a pair: <Typography.Text code>domain + token</Typography.Text>. Do not use a single{" "}
             <Typography.Text code>domain:token</Typography.Text> string.
           </Typography.Text>
-          <Space direction="vertical" size={4}>
+          <Space orientation="vertical" size={4}>
             <Typography.Text strong>Active domain</Typography.Text>
             <Select
               value={currentDomain}
               options={domainSelectOptions}
               onChange={applyDomain}
               showSearch
-              dropdownRender={(menu) => (
+              popupRender={(menu) => (
                 <>
                   {menu}
                   <Space style={{ padding: 8, width: "100%" }}>
@@ -98,7 +98,7 @@ export function HeaderSettings() {
             </Tag>
           </Space>
 
-          <Space direction="vertical" size={8} style={{ width: "100%" }}>
+          <Space orientation="vertical" size={8} style={{ width: "100%" }}>
             <Typography.Text strong>Token management</Typography.Text>
             <Input.Password
               value={tokenInput}
@@ -157,7 +157,7 @@ export function HeaderSettings() {
           {adminToken && (
             <>
               <Divider style={{ margin: "8px 0" }} />
-              <Space direction="vertical" size={8} style={{ width: "100%" }}>
+              <Space orientation="vertical" size={8} style={{ width: "100%" }}>
                 <Typography.Text strong>Domain admin</Typography.Text>
                 <Typography.Text type="secondary">
                   Use the Admin tab to create domains, rotate tokens, and manage credentials.
@@ -168,7 +168,7 @@ export function HeaderSettings() {
 
           <Divider style={{ margin: "8px 0" }} />
 
-          <Space direction="vertical" size={8} style={{ width: "100%" }}>
+          <Space orientation="vertical" size={8} style={{ width: "100%" }}>
             <Button
               danger
               onClick={() => {

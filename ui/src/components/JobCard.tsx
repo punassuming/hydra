@@ -36,7 +36,7 @@ export function JobCard({ job, onRun, onEdit, onClone, selected, compact = false
         borderColor: selected ? colors.info : undefined,
         borderWidth: selected ? 2 : 1,
       }}
-      bodyStyle={{ padding: compact ? 16 : 24 }}
+      styles={{ body: { padding: compact ? 16 : 24 } }}
       actions={
         compact
           ? undefined
@@ -57,7 +57,7 @@ export function JobCard({ job, onRun, onEdit, onClone, selected, compact = false
             ]
       }
     >
-      <Space direction="vertical" size="small" style={{ width: "100%" }}>
+      <Space orientation="vertical" size="small" style={{ width: "100%" }}>
         <Space style={{ justifyContent: "space-between", width: "100%" }}>
           <Link to={`/jobs/${job._id}`}>
             <Typography.Text strong style={{ fontSize: 16 }}>
@@ -81,7 +81,7 @@ export function JobCard({ job, onRun, onEdit, onClone, selected, compact = false
               )}
             </Space>
 
-            <Space direction="vertical" size={4} style={{ width: "100%" }}>
+            <Space orientation="vertical" size={4} style={{ width: "100%" }}>
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 <ClockCircleOutlined /> Schedule: {job.schedule?.mode === "immediate" ? "manual" : job.schedule?.mode}
               </Typography.Text>

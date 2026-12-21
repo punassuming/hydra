@@ -111,7 +111,7 @@ export function JobOverview() {
 
   return (
     <>
-      <Card title="Job Overview" bordered={false}>
+      <Card title="Job Overview" variant="borderless">
         <Table dataSource={rows} columns={columns} loading={isLoading} pagination={{ pageSize: 10 }} size="small" />
       </Card>
       <Modal
@@ -122,7 +122,7 @@ export function JobOverview() {
         width={800}
       >
         {logModal.run ? (
-          <Space direction="vertical" style={{ width: "100%" }}>
+          <Space orientation="vertical" style={{ width: "100%" }}>
             <Typography.Text strong>Status: {logModal.run.status}</Typography.Text>
             <LogViewer
               stdout={logModal.run.stdout_tail ?? logModal.run.stdout ?? ""}
