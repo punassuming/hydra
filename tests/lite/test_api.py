@@ -78,7 +78,9 @@ def test_validation_and_duplicate_names(client):
 
 
 def test_update_keeps_schedule_and_records_versions(client):
-    job = client.post("/jobs/", json=py_job("sched", "pass", schedule={"mode": "interval", "interval_seconds": 3600})).json()
+    # A cron job that isn't due for months: an interval job is due the moment it's made, so the daemon's trigger
+    # loop could move next_run_at between the create and the update and make this check race.
+    job = client.post("/jobs/", json=py_job("sched", "pass", schedule={"mode": "cron", "cron": "0 0 1 7 *"})).json()
     first_next = job["schedule"]["next_run_at"]
     updated = client.put(f"/jobs/{job['_id']}", json={"priority": 9}).json()
     assert updated["priority"] == 9 and updated["schedule"]["next_run_at"] == first_next

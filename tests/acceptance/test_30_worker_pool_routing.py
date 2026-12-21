@@ -39,7 +39,7 @@ def test_job_lands_on_the_tagged_pool(domain_factory, infra, config):
         tags="go-only", flavor="go", max_concurrency=config.docker_max_concurrency,
     )
     domain.worker_names.extend([python_worker, go_worker])
-    wait_for_worker_online(domain.client, timeout=config.timeout_seconds)
+    wait_for_worker_online(domain.client, timeout=config.timeout_seconds, count=2)
 
     workers = domain.client.get("/workers/")
     assert len(workers) == 2, f"expected both pools registered, got: {workers}"

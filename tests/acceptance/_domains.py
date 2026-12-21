@@ -44,7 +44,8 @@ def delete_domain(admin: Client, name: str) -> None:
         pass  # already gone, or never fully created — fine for cleanup
 
 
-def wait_for_worker_online(client: Client, timeout: float = 30.0, poll_interval: float = 1.0) -> List[dict]:
+def wait_for_worker_online(client: Client, timeout: float = 30.0, poll_interval: float = 1.0, count: int = 1) -> List[dict]:
+    """Wait until at least ``count`` workers in the domain are online, and return the online ones."""
     from ._infra import wait_until
 
     result: List[dict] = []
@@ -52,10 +53,11 @@ def wait_for_worker_online(client: Client, timeout: float = 30.0, poll_interval:
     def _check() -> bool:
         workers = client.get("/workers/") or []
         online = [w for w in workers if w.get("connectivity_status") == "online"]
-        if online:
-            result.extend(online)
+        if len(online) >= count:
+            result[:] = online
             return True
         return False
 
-    wait_until(_check, timeout=timeout, interval=poll_interval, description="a worker to come online")
+    what = "a worker" if count == 1 else f"{count} workers"
+    wait_until(_check, timeout=timeout, interval=poll_interval, description=f"{what} to come online")
     return result
