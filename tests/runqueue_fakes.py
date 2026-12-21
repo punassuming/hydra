@@ -112,6 +112,33 @@ class FakeRedis:
     def llen(self, key):
         return len(self.data.get(key) or [])
 
+    def lmove(self, src, dst, wherefrom="LEFT", whereto="RIGHT"):
+        lst = self.data.get(src) or []
+        if not lst:
+            return None
+        value = lst.pop(0 if wherefrom == "LEFT" else -1)
+        if not lst:
+            self.data.pop(src, None)
+        target = self.data.setdefault(dst, [])
+        target.insert(0, value) if whereto == "LEFT" else target.append(value)
+        return value
+
+    def lrem(self, key, count, value):
+        lst = self.data.get(key) or []
+        removed = 0
+        while value in lst and (count == 0 or removed < abs(count)):
+            lst.remove(value)
+            removed += 1
+        if key in self.data and not lst:
+            self.data.pop(key, None)
+        return removed
+
+    def ltrim(self, key, start, end):
+        lst = self.data.get(key) or []
+        end = len(lst) if end == -1 else end + 1
+        self.data[key] = lst[start:end] if start >= 0 else lst[max(0, len(lst) + start) : end]
+        return True
+
     # -- hashes ---------------------------------------------------------------
     def hset(self, key, field=None, value=None, mapping=None):
         h = self.data.setdefault(key, {})

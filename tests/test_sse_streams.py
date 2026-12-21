@@ -109,14 +109,15 @@ def wait_for(predicate, timeout=5.0):
     return False
 
 
-def test_events_stream_delivers_published_events_as_named_sse_events(live):
+def test_events_stream_delivers_published_events_as_unnamed_sse_events(live):
+    """Unnamed, so the UI's EventSource onmessage fires; the type travels in the JSON."""
     with httpx.stream("GET", f"{live.url}/events/stream", headers=HEADERS, timeout=10) as response:
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
         assert wait_for(lambda: subscriber_count() >= 1)
         event_bus.publish("job_submitted", {"job_id": "j1", "domain": "prod"})
         [message] = read_messages(response, 1)
-    assert message["event"] == "job_submitted"
+    assert "event" not in message
     body = json.loads(message["data"])
     assert body["type"] == "job_submitted" and body["payload"]["job_id"] == "j1"
 

@@ -22,6 +22,11 @@ class FakeJobs:
         self.doc = doc
         self.updates = 0
 
+    def find_one(self, query, projection=None):
+        if query["_id"] != self.doc["_id"] or self.doc["schedule"]["next_run_at"] != query["schedule.next_run_at"]:
+            return None
+        return self.doc
+
     def find_one_and_update(self, query, update, return_document=None):
         if query["_id"] != self.doc["_id"] or self.doc["schedule"]["next_run_at"] != query["schedule.next_run_at"]:
             return None
@@ -125,6 +130,33 @@ def test_a_lost_compare_and_set_queues_nothing():
     db.job_definitions = coll
     r = TriggerRedis()
     assert _trigger_job(r, db, "prod", doc, NOW) == 0 and r.added == []
+
+
+def test_a_stop_between_making_the_runs_and_moving_on_loses_no_tick_and_runs_none_twice():
+    """The runs are made first; if next_run_at never moved on, the next pass finds them and adds nothing."""
+    doc = job(misfire_policy="catch_up", catch_up_limit=3)
+    db = MagicMock()
+    db.job_definitions = FakeJobs(doc)
+    db.job_runs = FakeCollection(None)
+    r = TriggerRedis()
+
+    def crash(*_a, **_k):
+        raise RuntimeError("scheduler stopped")
+
+    with patch.object(db.job_definitions, "find_one_and_update", side_effect=crash):
+        with pytest.raises(RuntimeError):
+            _trigger_job(r, db, "prod", doc, NOW)
+    assert len(list(db.job_runs.find({"job_id": "j1"}))) == 3 and db.job_definitions.doc["schedule"] == doc["schedule"]
+    assert _trigger_job(r, db, "prod", doc, NOW) == 0  # same ticks, same ids: nothing new
+    assert len(list(db.job_runs.find({"job_id": "j1"}))) == 3 and next_run(db.job_definitions) > NOW
+
+
+def test_scheduled_run_ids_are_fixed_per_tick():
+    from scheduler.utils.run_queue import scheduled_run_id
+
+    tick = NOW - timedelta(minutes=1)
+    assert scheduled_run_id("j1", tick) == scheduled_run_id("j1", tick.astimezone(timezone(timedelta(hours=2))))
+    assert scheduled_run_id("j1", tick) != scheduled_run_id("j2", tick) != scheduled_run_id("j1", NOW)
 
 
 def test_the_shared_planner_gives_the_same_answer_the_lite_edition_uses():

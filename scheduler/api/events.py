@@ -37,12 +37,11 @@ async def event_stream(request: Request):
                 if event is None:
                     continue
                 ev_domain = (event.get("payload") or {}).get("domain") if isinstance(event, dict) else None
-                if req_domain and not is_admin and ev_domain and ev_domain != req_domain:
+                # A domain token sees only its own domain's events; one that names no domain is admin-only.
+                if not is_admin and ev_domain != (req_domain or "prod"):
                     continue
-                yield {
-                    "event": event.get("type", "message"),
-                    "data": json.dumps(event),
-                }
+                # Sent unnamed, so the browser's EventSource ``onmessage`` gets it; the type is in the JSON.
+                yield {"data": json.dumps(event, default=str)}
         finally:
             event_bus.unsubscribe(identifier)
 

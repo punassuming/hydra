@@ -267,8 +267,8 @@ def worker_main(shutdown_event: threading.Event | None = None):
     executor = ThreadPoolExecutor(max_workers=max_concurrency)
 
     def publish_run_event(event: dict):
+        # No expiry: an event waits for the scheduler however long it is down.
         r.rpush(f"run_events:{domain}", json.dumps(event))
-        r.expire(f"run_events:{domain}", 24 * 3600)
 
     def _kill_listener():
         """Subscribe to job_kill:{domain} and set the kill event for matching run_ids.
