@@ -367,9 +367,11 @@ jobs:
 
       - name: Install the chart with its default security settings
         run: |
-          helm install hydra deploy/helm/hydra --wait --timeout 10m \
-            --set scheduler.image.tag=ci --set ui.image.tag=ci --set domainSeed.image.tag=ci \
-            --set 'workers[0].image.tag=ci' --set 'workers[1].image.tag=ci'
+          # Point every Hydra image at this commit's build. A copy of the chart's values keeps the worker list intact
+          # (--set on a list index replaces the whole entry).
+          sed -E 's/^( +tag: )[0-9]+\.[0-9]+\.[0-9]+$/\1ci/' deploy/helm/hydra/values.yaml > /tmp/kind-values.yaml
+          grep -c 'tag: ci$' /tmp/kind-values.yaml
+          helm install hydra deploy/helm/hydra --wait --timeout 10m -f /tmp/kind-values.yaml
 
       - name: Every Hydra pod is running, as the non-root user
         run: |
