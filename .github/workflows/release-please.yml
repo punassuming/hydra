@@ -24,12 +24,10 @@ jobs:
       - id: release
         uses: googleapis/release-please-action@v5
         with:
-          # Prefer a PAT/GitHub App token (RELEASE_PLEASE_TOKEN) if the repo
-          # has one configured: the default GITHUB_TOKEN cannot trigger other
-          # workflows, so a release PR opened with it would not get the
-          # normal python-ci.yml checks run against it before merge. Falls
-          # back to GITHUB_TOKEN so this works with zero setup either way —
-          # see CONTRIBUTING.md for how to add the PAT.
+          # GitHub requires a maintainer's approval for PR workflows created
+          # with GITHUB_TOKEN. Prefer a scoped GitHub App/PAT when configured;
+          # otherwise approve the release PR checks before merging.
+          # See CONTRIBUTING.md.
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
 
   # A release created with the default GITHUB_TOKEN does not fire tag/release-triggered workflows, so the release
