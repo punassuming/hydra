@@ -25,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Optional
 
-from worker.utils.execution_mode import TRUSTED
+from hydra_common.execution_mode import TRUSTED
 
 from .logging import setup_logging
 

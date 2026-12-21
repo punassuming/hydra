@@ -10,7 +10,7 @@ from typing import Any, Dict
 
 from pymongo.errors import DuplicateKeyError
 
-from worker.utils.execution_mode import SANDBOXED
+from hydra_common.execution_mode import SANDBOXED
 
 from . import metrics, pipelines
 from .models.job_run import TERMINAL_STATES

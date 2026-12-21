@@ -1,6 +1,6 @@
+from hydra_common.execution_mode import SANDBOX_CAPABILITY, SANDBOX_ONLY_CAPABILITY
 from scheduler.utils.affinity import normalize_affinity, passes_affinity
 from scheduler.utils.run_queue import build_run_doc
-from worker.utils.execution_mode import SANDBOX_CAPABILITY, SANDBOX_ONLY_CAPABILITY
 
 
 def test_scheduler_keeps_pending_mode_and_requires_capable_worker():

@@ -116,7 +116,7 @@ def _detect_shells() -> list[str]:
 
 def _detect_capabilities() -> list[str]:
     """Return executor types proven usable on this host."""
-    from worker.utils.execution_mode import SANDBOX_ONLY_CAPABILITY, sandbox_only_worker
+    from hydra_common.execution_mode import SANDBOX_ONLY_CAPABILITY, sandbox_only_worker
 
     from .utils.sandbox import sandbox_capability
 

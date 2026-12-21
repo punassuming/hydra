@@ -13,7 +13,7 @@ import uuid
 from functools import lru_cache
 from pathlib import Path
 
-from worker.utils.execution_mode import SANDBOX_CAPABILITY, sandbox_job_errors
+from hydra_common.execution_mode import SANDBOX_CAPABILITY, sandbox_job_errors
 
 from .job_env import base_job_env
 from .os_exec import _run_with_callbacks

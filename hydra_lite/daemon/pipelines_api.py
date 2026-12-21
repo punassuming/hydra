@@ -8,11 +8,11 @@ from typing import Any, Dict, List, Optional
 from fastapi import Body, FastAPI, HTTPException
 from pydantic import BaseModel, ValidationError
 
+from hydra_common.execution_mode import SANDBOX_PIPELINE_ERROR, SANDBOXED
 from scheduler.models.job_definition import ScheduleConfig
 from scheduler.models.pipeline import PipelineRerunRequest, PipelineRunRequest, PipelineSpec
 from scheduler.utils import pipeline_engine as engine
 from scheduler.utils.schedule import initialize_schedule, ticks_between
-from worker.utils.execution_mode import SANDBOX_PIPELINE_ERROR, SANDBOXED
 
 from ..pipelines import PipelineRunConflict
 from ..store import DuplicateJobName, NotFound

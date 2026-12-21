@@ -8,7 +8,7 @@ from typing import Dict, List
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
-from worker.utils.execution_mode import SANDBOXED, TRUSTED
+from hydra_common.execution_mode import SANDBOXED, TRUSTED
 
 from . import metrics, pipelines
 from .event_bus import event_bus

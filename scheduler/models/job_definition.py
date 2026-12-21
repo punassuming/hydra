@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from croniter import croniter
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from worker.utils.execution_mode import TRUSTED, ExecutionMode
+from hydra_common.execution_mode import TRUSTED, ExecutionMode
 
 from .executor import ExecutorConfig, ShellExecutor
 

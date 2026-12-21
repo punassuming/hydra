@@ -14,9 +14,9 @@ from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 
+from hydra_common.execution_mode import SANDBOXED, TRUSTED
 from scheduler.models.run_params import RunJobRequest
 from scheduler.models.worker_info import WORKER_STATES
-from worker.utils.execution_mode import SANDBOXED, TRUSTED
 
 from .. import __version__
 from ..jobs import JobValidationError, build_job, merge_update, to_api, validate_payload, with_schedule_enabled

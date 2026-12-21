@@ -12,7 +12,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 from pymongo.errors import DuplicateKeyError
 
-from worker.utils.execution_mode import SANDBOX_PIPELINE_ERROR, SANDBOXED
+from hydra_common.execution_mode import SANDBOX_PIPELINE_ERROR, SANDBOXED
 
 from .. import pipelines
 from ..event_bus import event_bus

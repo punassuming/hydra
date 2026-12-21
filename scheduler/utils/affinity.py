@@ -1,6 +1,6 @@
 from typing import Dict, List
 
-from worker.utils.execution_mode import SANDBOX_CAPABILITY, SANDBOX_ONLY_CAPABILITY, SANDBOXED, TRUSTED
+from hydra_common.execution_mode import SANDBOX_CAPABILITY, SANDBOX_ONLY_CAPABILITY, SANDBOXED, TRUSTED
 
 
 def user_allowed(job_user: str, allowed_users: List[str]) -> bool:

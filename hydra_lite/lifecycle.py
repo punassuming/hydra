@@ -15,9 +15,9 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Optional
 
+from hydra_common.execution_mode import SANDBOXED
 from scheduler.utils.notifications import WEBHOOK_MAX_ERROR_LEN, fire_webhooks_async
 from scheduler.utils.post_run import FINAL_FAILURE, RETRY, TRIGGER_DEPENDENTS, decide_post_run
-from worker.utils.execution_mode import SANDBOXED
 
 from .logs import LogStore
 from .pipelines import Pipelines

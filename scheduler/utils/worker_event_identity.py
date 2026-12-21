@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
-from worker.utils.execution_mode import SANDBOXED
+from hydra_common.execution_mode import SANDBOXED
 
 from ..models.job_run import TERMINAL_STATES
 

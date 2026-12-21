@@ -8,7 +8,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel
 from pymongo.errors import DuplicateKeyError
 
-from worker.utils.execution_mode import SANDBOXED
+from hydra_common.execution_mode import SANDBOXED
 
 from ..event_bus import event_bus
 from ..models.job_definition import (

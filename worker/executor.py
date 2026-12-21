@@ -7,13 +7,14 @@ import tempfile
 import time
 from typing import Callable, Dict, Optional, Tuple
 
+from hydra_common.execution_mode import sandbox_only_worker
+
 from .runtime import (
     _get_temp_dir,
     _resolve_shell,
     _sql_python,
 )
 from .utils.copy import fetch_copy_source
-from .utils.execution_mode import sandbox_only_worker
 from .utils.git import fetch_git_source, redact_token
 from .utils.os_exec import _run_with_callbacks, resolve_output_encoding, run_external
 from .utils.python_env import prepare_python_command

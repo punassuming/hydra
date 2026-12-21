@@ -3,9 +3,9 @@
 import pytest
 from conftest import wait_for
 
+from hydra_common.execution_mode import SANDBOX_CAPABILITY, SANDBOX_ONLY_CAPABILITY
 from worker import executor
 from worker.utils import sandbox
-from worker.utils.execution_mode import SANDBOX_CAPABILITY, SANDBOX_ONLY_CAPABILITY
 
 
 def _sandboxed():

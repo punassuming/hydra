@@ -6,7 +6,7 @@ Imports only pydantic models, so it is safe without Redis/MongoDB installed.
 
 from datetime import datetime, timezone
 
-from worker.utils.execution_mode import MODE_UPDATE_ERROR, SANDBOXED, TRUSTED, sandbox_job_errors
+from hydra_common.execution_mode import MODE_UPDATE_ERROR, SANDBOXED, TRUSTED, sandbox_job_errors
 
 from ..models.job_definition import JobDefinition, JobValidationResult
 from .schedule import initialize_schedule

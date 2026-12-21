@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from redis.exceptions import RedisError
 
 # Capture process start time before any significant work occurs so that
-from worker.utils.execution_mode import TRUSTED, sandbox_only_worker
+from hydra_common.execution_mode import TRUSTED, sandbox_only_worker
 
 # worker_startup_duration_ms can be accurately recorded at registration.
 _PROCESS_START_TS: float = time.time()

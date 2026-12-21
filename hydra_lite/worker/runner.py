@@ -11,10 +11,10 @@ import threading
 import time
 from typing import Optional, Protocol
 
+from hydra_common.execution_mode import TRUSTED, sandbox_only_worker
 from worker.executor import execute_job
 from worker.utils.artifacts import parse_artifact_marker
 from worker.utils.completion import completion_matchers, evaluate_completion, evaluate_file_criteria
-from worker.utils.execution_mode import TRUSTED, sandbox_only_worker
 from worker.utils.params import inject_params
 
 from ..lifecycle import Lifecycle

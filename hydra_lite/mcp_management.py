@@ -15,8 +15,8 @@ from typing import Annotated, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from hydra_common.execution_mode import TRUSTED, ExecutionMode
 from scheduler.models.job_definition import ScheduleConfig
-from worker.utils.execution_mode import TRUSTED, ExecutionMode
 
 from .observability import RunID
 
