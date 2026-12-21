@@ -1,4 +1,5 @@
 import json
+import os
 import smtplib
 import threading
 import time
@@ -614,20 +615,102 @@ def _handle_event(payload: Dict[str, Any]):
         log.warning("Unknown run event type: %s", etype)
 
 
+# A run event whose handler fails is retried with backoff, then parked. Keys per domain:
+#   run_events:{d}             the queue workers RPUSH to (oldest at the left)
+#   run_events:{d}:processing  the one event being handled (recovered to the queue's front on restart)
+#   run_events:{d}:retry       sorted set of failed events, score = when to try again
+#   run_events:{d}:dead        events that failed RUN_EVENT_MAX_ATTEMPTS times (newest RUN_EVENT_DEAD_KEEP kept)
+# A retried event goes back on the queue wrapped as {"__retry__": {"attempts", "last_error", "event"}} so its
+# attempt count travels with it. Handlers are idempotent, so handling an event twice is safe.
+RUN_EVENT_MAX_ATTEMPTS = max(1, int(os.getenv("RUN_EVENT_MAX_ATTEMPTS", "10")))
+RUN_EVENT_RETRY_BASE_SECONDS = 1.0
+RUN_EVENT_RETRY_CAP_SECONDS = 300.0
+RUN_EVENT_DEAD_KEEP = 1000
+_RETRY_WRAPPER = "__retry__"
+
+
+def processing_key(domain: str) -> str:
+    return f"run_events:{domain}:processing"
+
+
+def retry_key(domain: str) -> str:
+    return f"run_events:{domain}:retry"
+
+
+def dead_key(domain: str) -> str:
+    return f"run_events:{domain}:dead"
+
+
+def _unwrap(payload: Any) -> tuple[Any, int]:
+    """``(event, attempts so far)`` from a queued payload, which may be a retry wrapper."""
+    if isinstance(payload, dict) and isinstance(payload.get(_RETRY_WRAPPER), dict):
+        wrapper = payload[_RETRY_WRAPPER]
+        return wrapper.get("event"), int(wrapper.get("attempts") or 0)
+    return payload, 0
+
+
+def _retry_delay(attempts: int) -> float:
+    return min(RUN_EVENT_RETRY_CAP_SECONDS, RUN_EVENT_RETRY_BASE_SECONDS * (2 ** max(0, attempts - 1)))
+
+
+def _park_failed_event(r, domain: str, raw: Any, event: Any, attempts: int, error: Exception) -> None:
+    """Take a failed event off the processing list and schedule a retry, or park it after the last attempt.
+
+    Both happen in one MULTI, so the event is never in neither place.
+    """
+    wrapper = json.dumps(
+        {_RETRY_WRAPPER: {"attempts": attempts, "last_error": str(error)[:500], "event": event, "failed_ts": time.time()}}
+    )
+    pipe = r.pipeline(transaction=True)
+    if attempts >= RUN_EVENT_MAX_ATTEMPTS:
+        pipe.rpush(dead_key(domain), wrapper)
+        pipe.ltrim(dead_key(domain), -RUN_EVENT_DEAD_KEEP, -1)
+    else:
+        pipe.zadd(retry_key(domain), {wrapper: time.time() + _retry_delay(attempts)})
+    pipe.lrem(processing_key(domain), 1, raw)
+    pipe.execute()
+    if attempts >= RUN_EVENT_MAX_ATTEMPTS:
+        log.error(
+            "Run event for run %s (%s) failed %d times and was parked in %s: %s",
+            (event or {}).get("run_id") if isinstance(event, dict) else None,
+            (event or {}).get("type") if isinstance(event, dict) else None,
+            attempts,
+            dead_key(domain),
+            error,
+        )
+        metrics.inc("hydra_run_events_dead_total", {"domain": domain}, r=r)
+
+
+def _move_due_retries(r, domain: str, now: float | None = None, limit: int = 100) -> int:
+    """Put failed events whose retry time has come back at the front of their queue. Returns events moved."""
+    now = time.time() if now is None else now
+    moved = 0
+    for member in r.zrangebyscore(retry_key(domain), "-inf", now, start=0, num=limit) or []:
+        pipe = r.pipeline(transaction=True)
+        pipe.zrem(retry_key(domain), member)
+        pipe.lpush(f"run_events:{domain}", member)
+        removed, _ = pipe.execute()
+        if not removed:  # another instance took it; undo our push
+            r.lrem(f"run_events:{domain}", 1, member)
+            continue
+        moved += 1
+    return moved
+
+
 def _recover_staging_events(r) -> int:
-    """Move any events left in processing queues back to their source queues.
+    """Move any events left in processing queues back to the front of their source queues.
 
     Called once on scheduler startup to recover events that were popped but
-    not fully processed before a previous crash.  Each recovered event is
-    pushed to the tail of its source queue so normal ordering is preserved.
-    Returns the number of events recovered.
+    not fully processed before a previous crash. They go back at the front
+    (the side events are read from), in the order they were in, so they are
+    handled next. Returns the number of events recovered.
     """
     recovered = 0
     for staging_key in list(r.scan_iter("run_events:*:processing")):
         domain = staging_key.split(":")[1]
         src_key = f"run_events:{domain}"
         while True:
-            raw = r.rpoplpush(staging_key, src_key)
+            raw = r.lmove(staging_key, src_key, "RIGHT", "LEFT")
             if raw is None:
                 break
             log.info(
@@ -641,45 +724,52 @@ def _recover_staging_events(r) -> int:
     return recovered
 
 
+def _process_one(r, domain: str) -> bool:
+    """Handle the oldest event of ``domain``'s queue. Returns False when the queue was empty."""
+    src_key = f"run_events:{domain}"
+    staging_key = processing_key(domain)
+    # Atomically move the oldest event (workers RPUSH, so the left end) to the per-domain staging list. If the
+    # scheduler stops before the event is handled, it stays there and _recover_staging_events() puts it back.
+    raw = r.lmove(src_key, staging_key, "LEFT", "RIGHT")
+    if raw is None:
+        return False
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        log.warning("Skipping malformed run event payload from %s", src_key)
+        r.lrem(staging_key, 1, raw)
+        return True
+    event, attempts = _unwrap(payload)
+    try:
+        _handle_event(event)
+    except Exception as exc:
+        log.exception("Error processing run event from %s (attempt %d): %s", src_key, attempts + 1, exc)
+        _park_failed_event(r, domain, raw, event, attempts + 1, exc)
+        return True
+    # Handled: remove it from the staging list.
+    r.lrem(staging_key, 1, raw)
+    return True
+
+
 def run_event_loop(stop_event: threading.Event):
     r = get_redis()
     # Recover any events that were in processing queues when the scheduler
     # last stopped or crashed.  This prevents silent event loss on restart.
     _recover_staging_events(r)
     log.info("Run event loop started")
+    last_retry_check = 0.0
     while not stop_event.is_set():
         try:
             domains = list(r.smembers("hydra:domains") or []) or ["prod"]
+            if time.time() - last_retry_check >= 1.0:
+                last_retry_check = time.time()
+                for domain in domains:
+                    _move_due_retries(r, domain)
             dispatched = False
             for domain in domains:
-                src_key = f"run_events:{domain}"
-                staging_key = f"run_events:{domain}:processing"
-                # Atomically move one event from the source queue to the
-                # per-domain staging queue.  If the scheduler crashes after
-                # this point but before the LREM below, the event remains in
-                # the staging queue and will be recovered on the next startup
-                # by _recover_staging_events().
-                raw = r.rpoplpush(src_key, staging_key)
-                if raw is None:
-                    continue
-                try:
-                    payload = json.loads(raw)
-                except Exception:
-                    log.warning("Skipping malformed run event payload from %s", src_key)
-                    r.lrem(staging_key, 1, raw)
+                if _process_one(r, domain):
                     dispatched = True
-                    continue
-                try:
-                    _handle_event(payload)
-                except Exception as exc:
-                    log.exception("Error processing run event from %s: %s", src_key, exc)
-                finally:
-                    # Remove the successfully-consumed (or unprocessable) raw
-                    # event from the staging queue.  Event handlers are
-                    # idempotent, so a duplicate delivery on restart is safe.
-                    r.lrem(staging_key, 1, raw)
-                dispatched = True
-                break  # Process one event per loop tick; re-check all domains next tick
+                    break  # Process one event per loop tick; re-check all domains next tick
             if not dispatched:
                 # No events across any domain — sleep briefly to avoid spin.
                 time.sleep(0.1)

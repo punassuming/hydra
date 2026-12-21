@@ -38,6 +38,7 @@ _HELP: Dict[str, Tuple[str, str]] = {
     "hydra_runs_finished_total": ("counter", "Runs that ended, by final status of that attempt."),
     "hydra_run_retries_total": ("counter", "Retries queued after a failed or timed-out run."),
     "hydra_sla_misses_total": ("counter", "Runs that went past their job's SLA."),
+    "hydra_run_events_dead_total": ("counter", "Run events parked after failing every retry (their runs need a look)."),
     "hydra_run_duration_seconds": ("histogram", "How long runs took, start to end."),
     "hydra_run_queue_wait_seconds": ("histogram", "Time from a run being queued to a worker starting it."),
     "hydra_queue_pending": ("gauge", "Runs waiting for a worker."),
@@ -48,6 +49,8 @@ _HELP: Dict[str, Tuple[str, str]] = {
     "hydra_worker_slots": ("gauge", "Job slots (max_concurrency) of online workers."),
     "hydra_worker_slots_busy": ("gauge", "Slots of online workers in use."),
     "hydra_pipeline_runs_active": ("gauge", "Pipeline runs queued or running."),
+    "hydra_run_events_retrying": ("gauge", "Run events whose handling failed and that wait to be tried again."),
+    "hydra_run_events_dead": ("gauge", "Run events parked after failing every retry."),
     "hydra_orchestrator_heartbeat_age_seconds": ("gauge", "Seconds since the leader orchestrator's last heartbeat."),
     "hydra_orchestrator_leader": ("gauge", "1 when an orchestrator holds the lease (or runs without one), else 0."),
     "hydra_orchestrator_standbys": ("gauge", "Orchestrators waiting as hot standbys."),
@@ -222,6 +225,14 @@ def _gauge_lines(r, db) -> Tuple[List[str], int]:
         except Exception as exc:
             errors += 1
             log.warning("metrics: worker numbers for %s unavailable: %s", domain, exc)
+        try:
+            retrying = int(r.zcard(f"run_events:{domain}:retry") or 0)
+            dead = int(r.llen(f"run_events:{domain}:dead") or 0)
+            lines.append(f"{series('hydra_run_events_retrying', {'domain': domain})} {retrying}")
+            lines.append(f"{series('hydra_run_events_dead', {'domain': domain})} {dead}")
+        except Exception as exc:
+            errors += 1
+            log.warning("metrics: run event numbers for %s unavailable: %s", domain, exc)
         try:
             for status in ("queued", "running"):
                 n = db.pipeline_runs.count_documents({"domain": domain, "status": status})

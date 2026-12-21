@@ -35,6 +35,7 @@ Counters and histograms are added up where run events are handled and kept in on
 | `hydra_runs_finished_total` | counter | domain, status | Runs that ended, by that attempt's status |
 | `hydra_run_retries_total` | counter | domain | Retries queued after a failed or timed-out run |
 | `hydra_sla_misses_total` | counter | domain | Runs that went past their job's SLA |
+| `hydra_run_events_dead_total` | counter | domain | Run events parked after failing every retry |
 | `hydra_run_duration_seconds` | histogram | domain | Start to end of each run |
 | `hydra_run_queue_wait_seconds` | histogram | domain | Queued to started |
 | `hydra_queue_pending` | gauge | domain | Runs waiting for a worker |
@@ -45,6 +46,8 @@ Counters and histograms are added up where run events are handled and kept in on
 | `hydra_worker_slots` | gauge | domain | Slots (`max_concurrency`) of online workers |
 | `hydra_worker_slots_busy` | gauge | domain | Slots in use on online workers |
 | `hydra_pipeline_runs_active` | gauge | domain, status | Pipeline runs `queued` or `running` |
+| `hydra_run_events_retrying` | gauge | domain | Run events whose handling failed, waiting to be tried again |
+| `hydra_run_events_dead` | gauge | domain | Run events parked in `run_events:<domain>:dead` after `RUN_EVENT_MAX_ATTEMPTS` (default 10) failures |
 | `hydra_orchestrator_heartbeat_age_seconds` | gauge | | Seconds since the leader orchestrator's heartbeat |
 | `hydra_orchestrator_leader` | gauge | | 1 when an orchestrator holds the lease |
 | `hydra_orchestrator_standbys` | gauge | | Orchestrators waiting as hot standbys |
@@ -56,6 +59,8 @@ Alerts worth starting with:
 - alert: HydraSchedulingStopped
   expr: max(hydra_orchestrator_heartbeat_age_seconds) > 60 or absent(hydra_orchestrator_heartbeat_age_seconds)
   for: 2m
+- alert: HydraRunEventsParked
+  expr: sum by (domain) (hydra_run_events_dead) > 0
 - alert: HydraQueueBackedUp
   expr: sum by (domain) (hydra_queue_pending) > 0 and sum by (domain) (hydra_worker_slots) == 0
   for: 10m
