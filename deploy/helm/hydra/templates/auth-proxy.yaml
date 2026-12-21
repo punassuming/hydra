@@ -60,6 +60,8 @@ spec:
       annotations:
         checksum/config: {{ include "hydra.authProxy.alphaConfig" . | sha256sum | trunc 16 }}
     spec:
+      serviceAccountName: {{ include "hydra.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

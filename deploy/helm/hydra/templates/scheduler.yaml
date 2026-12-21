@@ -36,6 +36,7 @@ spec:
       labels:
         {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "scheduler") | nindent 8 }}
     spec:
+      {{- include "hydra.podSecurity" (dict "root" . "token" false) | nindent 6 }}
       terminationGracePeriodSeconds: {{ .Values.scheduler.terminationGracePeriodSeconds | default 30 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -57,6 +58,7 @@ spec:
         - name: scheduler
           image: {{ include "hydra.image" .Values.scheduler.image }}
           imagePullPolicy: {{ .Values.imagePullPolicy }}
+          {{- include "hydra.containerSecurity" . | nindent 10 }}
           ports:
             - name: http
               containerPort: 8000
@@ -126,6 +128,7 @@ spec:
       labels:
         {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "orchestrator") | nindent 8 }}
     spec:
+      {{- include "hydra.podSecurity" (dict "root" . "token" false) | nindent 6 }}
       terminationGracePeriodSeconds: {{ .Values.orchestrator.terminationGracePeriodSeconds | default 30 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -147,6 +150,7 @@ spec:
         - name: orchestrator
           image: {{ include "hydra.image" .Values.scheduler.image }}
           imagePullPolicy: {{ .Values.imagePullPolicy }}
+          {{- include "hydra.containerSecurity" . | nindent 10 }}
           command: ["python", "-m", "scheduler.orchestrator_entrypoint"]
           envFrom:
             - configMapRef:

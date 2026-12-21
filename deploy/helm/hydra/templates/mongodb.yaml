@@ -31,6 +31,8 @@ spec:
       labels:
         {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "mongodb") | nindent 8 }}
     spec:
+      serviceAccountName: {{ include "hydra.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

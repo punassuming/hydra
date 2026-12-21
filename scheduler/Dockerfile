@@ -2,6 +2,13 @@ FROM python:3.13-slim
 
 WORKDIR /app
 
+# Runs as a fixed non-root identity (the chart's podSecurityContext uses the same UID, and runAsNonRoot needs a
+# numeric USER to check). The same UID/GID as the worker images.
+ARG HYDRA_UID=10001
+ARG HYDRA_GID=10001
+RUN groupadd --gid "${HYDRA_GID}" hydra \
+    && useradd --uid "${HYDRA_UID}" --gid "${HYDRA_GID}" --no-create-home --shell /usr/sbin/nologin hydra
+
 RUN pip install --no-cache-dir uv==0.5.13
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --extra full
@@ -18,5 +25,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 # actually serve requests — not just "the process started".
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=3).status == 200 else 1)"
+
+USER ${HYDRA_UID}:${HYDRA_GID}
 
 CMD ["uvicorn", "scheduler.main:app", "--host", "0.0.0.0", "--port", "8000"]

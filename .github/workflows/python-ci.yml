@@ -334,6 +334,68 @@ jobs:
           print("OK: metrics, login proxy and KEDA render as expected")
           PY
 
+  helm-kind:
+    name: Helm install on kind (non-root pods)
+    runs-on: ubuntu-latest
+    needs: helm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: "v3.16.3"
+
+      - name: Create a kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: hydra
+
+      - name: Build this commit's images and load them into the cluster
+        run: |
+          docker build -q -t hydra-scheduler:ci -f scheduler/Dockerfile .
+          docker build -q -t hydra-worker:ci -f worker/Dockerfile .
+          docker build -q -t hydra-go-worker:ci -f go-worker/Dockerfile go-worker
+          docker build -q -t hydra-ui:ci -f ui/Dockerfile ui
+          for image in hydra-scheduler hydra-worker hydra-go-worker hydra-ui; do
+            kind load docker-image "$image:ci" --name hydra
+          done
+
+      - name: Install the chart with its default security settings
+        run: |
+          # Point every Hydra image at this commit's build. A copy of the chart's values keeps the worker list intact
+          # (--set on a list index replaces the whole entry).
+          sed -E 's/^( +tag: )[0-9]+\.[0-9]+\.[0-9]+$/\1ci/' deploy/helm/hydra/values.yaml > /tmp/kind-values.yaml
+          grep -c 'tag: ci$' /tmp/kind-values.yaml
+          helm install hydra deploy/helm/hydra --wait --timeout 10m -f /tmp/kind-values.yaml
+
+      - name: Every Hydra pod is running, as the non-root user
+        run: |
+          kubectl get pods -o wide
+          kubectl wait --for=condition=Ready pod -l app.kubernetes.io/instance=hydra --field-selector=status.phase!=Succeeded --timeout=5m
+          for deploy in $(kubectl get deploy -o name | grep -E 'scheduler|worker'); do
+            uid=$(kubectl exec "$deploy" -- id -u)
+            echo "$deploy runs as uid $uid"
+            test "$uid" = "10001"
+          done
+          # No service account token is mounted in Hydra's own pods.
+          for deploy in $(kubectl get deploy -o name | grep -E 'scheduler|worker'); do
+            if kubectl exec "$deploy" -- test -e /var/run/secrets/kubernetes.io/serviceaccount/token; then
+              echo "$deploy has a service account token mounted"; exit 1
+            fi
+          done
+
+      - name: Show pod logs on failure
+        if: failure()
+        run: |
+          kubectl get pods -o wide || true
+          kubectl get events --sort-by=.lastTimestamp | tail -50 || true
+          for pod in $(kubectl get pods -o name); do echo "=== $pod"; kubectl logs "$pod" --all-containers --tail=80 || true; done
+
   ui:
     runs-on: ubuntu-latest
     permissions:

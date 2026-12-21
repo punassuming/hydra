@@ -54,6 +54,7 @@ JOB_META: dict[str, JobMeta] = {
     "test": JobMeta(tools=("uv",)),
     "lint": JobMeta(tools=("uv",)),
     "helm": JobMeta(tools=("helm",)),
+    "helm-kind": JobMeta(tools=("helm", "kind", "kubectl"), docker=True),
     "ui": JobMeta(tools=("node", "npm")),
     "docker-build": JobMeta(docker=True, synth="docker_build"),
     "go-test": JobMeta(tools=("go",)),

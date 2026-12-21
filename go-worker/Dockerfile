@@ -34,4 +34,7 @@ COPY --from=build /out/hydra-go-worker /usr/local/bin/hydra-go-worker
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
   CMD ["/bin/sh", "-c", "p=\"${WORKER_HEARTBEAT_FILE:-/tmp/hydra_worker_heartbeat}\"; [ -f \"$p\" ] && [ $(( $(date +%s) - $(stat -c %Y \"$p\") )) -lt 30 ]"]
 
+# Non-root by default too (Compose also sets user:, the chart sets runAsUser). Jobs run as this user.
+USER ${HYDRA_WORKER_UID}:${HYDRA_WORKER_GID}
+
 ENTRYPOINT ["hydra-go-worker"]

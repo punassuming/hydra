@@ -236,3 +236,42 @@ providers:
       audienceClaims: ["aud"]
       insecureSkipNonce: true
 {{- end -}}
+
+{{/*
+Service account the Hydra pods run as. Nothing in Hydra calls the Kubernetes API (the domain seed job has its own
+account), so its token is not mounted.
+*/}}
+{{- define "hydra.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "hydra.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+{{- default "default" .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Pod-level settings for Hydra's own pods (scheduler, orchestrator, workers, domain seed): non-root, seccomp
+RuntimeDefault, and no service account token unless "token" is true.
+Usage: include "hydra.podSecurity" (dict "root" $ "token" false)
+*/}}
+{{- define "hydra.podSecurity" -}}
+{{- $root := .root -}}
+{{- if not .token }}
+serviceAccountName: {{ include "hydra.serviceAccountName" $root }}
+automountServiceAccountToken: {{ $root.Values.serviceAccount.automountServiceAccountToken }}
+{{- end }}
+{{- with $root.Values.podSecurityContext }}
+securityContext:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Container-level settings for Hydra's own containers: no privilege escalation, all capabilities dropped.
+*/}}
+{{- define "hydra.containerSecurity" -}}
+{{- with .Values.containerSecurityContext }}
+securityContext:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}

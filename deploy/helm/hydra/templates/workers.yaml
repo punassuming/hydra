@@ -29,6 +29,7 @@ spec:
       labels:
         {{- include "hydra.componentSelectorLabels" (dict "root" $root "component" (printf "worker-%s" $pool.name)) | nindent 8 }}
     spec:
+      {{- include "hydra.podSecurity" (dict "root" $root "token" false) | nindent 6 }}
       terminationGracePeriodSeconds: {{ $grace }}
       {{- with $root.Values.imagePullSecrets }}
       imagePullSecrets:
@@ -50,6 +51,7 @@ spec:
         - name: worker
           image: {{ include "hydra.image" $pool.image }}
           imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          {{- include "hydra.containerSecurity" $root | nindent 10 }}
           env:
             - name: WORKER_ID
               valueFrom:
