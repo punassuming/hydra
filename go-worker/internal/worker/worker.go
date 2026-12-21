@@ -33,7 +33,7 @@ import (
 // protocol both worker flavors (Python and Go) speak, so a human can see
 // version skew at a glance on the workers list — not a dispatch-time gate.
 // Keep in sync with worker/worker.py's WORKER_PROTOCOL_VERSION.
-const workerProtocolVersion = "1.1"
+const workerProtocolVersion = "1.2"
 
 // execJob is executor.Execute by default; overridable in tests so a panic
 // deep in job execution can be simulated deterministically without needing
@@ -110,10 +110,10 @@ func shutdownGrace() time.Duration {
 	return defaultShutdownGrace
 }
 
-const defaultMaxLogBytes = 64 * 1024 * 1024
+const defaultMaxLogBytes = 4 * 1024 * 1024
 
 // maxLogBytes is the most bytes of each output stream a run_end carries
-// (HYDRA_MAX_LOG_BYTES, default 64 MiB); the scheduler stores the rest of a
+// (HYDRA_MAX_LOG_BYTES, default 4 MiB); the scheduler stores the rest of a
 // long log outside the run document.
 func maxLogBytes() int {
 	if v := strings.TrimSpace(os.Getenv("HYDRA_MAX_LOG_BYTES")); v != "" {
@@ -599,6 +599,7 @@ func unreadableEnvelopeRunEnd(raw string, decodeErr error, domain, workerID stri
 		return nil, false
 	}
 	jobID, _ := loose["job_id"].(string)
+	dispatchGeneration, _ := loose["dispatch_generation"].(string)
 	user := ""
 	if job, ok := loose["job"].(map[string]interface{}); ok {
 		if jobID == "" {
@@ -613,22 +614,23 @@ func unreadableEnvelopeRunEnd(raw string, decodeErr error, domain, workerID stri
 	reason := fmt.Sprintf("worker could not read the job envelope: %v", decodeErr)
 	ts := float64(now.UnixMilli()) / 1000.0
 	return map[string]interface{}{
-		"type":              "run_end",
-		"run_id":            runID,
-		"job_id":            jobID,
-		"user":              user,
-		"domain":            domain,
-		"worker_id":         workerID,
-		"status":            "failed",
-		"returncode":        1,
-		"stdout":            "",
-		"stderr":            "[hydra] " + reason + "\n",
-		"output_truncated":  false,
-		"attempt":           0,
-		"completion_reason": reason,
-		"start_ts":          ts,
-		"end_ts":            ts,
-		"retry_attempt":     retryAttempt,
+		"type":                "run_end",
+		"run_id":              runID,
+		"dispatch_generation": dispatchGeneration,
+		"job_id":              jobID,
+		"user":                user,
+		"domain":              domain,
+		"worker_id":           workerID,
+		"status":              "failed",
+		"returncode":          1,
+		"stdout":              "",
+		"stderr":              "[hydra] " + reason + "\n",
+		"output_truncated":    false,
+		"attempt":             0,
+		"completion_reason":   reason,
+		"start_ts":            ts,
+		"end_ts":              ts,
+		"retry_attempt":       retryAttempt,
 	}, true
 }
 
@@ -659,6 +661,16 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 	}
 	if jobID == "" {
 		log.Printf("[worker] skipping envelope with no job_id")
+		return
+	}
+
+	if env.Job.ExecutionMode != "" && env.Job.ExecutionMode != "trusted" {
+		w.publishRunEvent(ctx, map[string]interface{}{
+			"type": "run_end", "dispatch_generation": env.DispatchGeneration,
+			"run_id": env.RunID, "job_id": jobID, "worker_id": w.cfg.WorkerID, "domain": w.cfg.Domain,
+			"status": "failed", "returncode": 126, "completion_reason": "unsupported execution mode on Go worker",
+			"end_ts": float64(time.Now().UnixMilli()) / 1000.0,
+		})
 		return
 	}
 
@@ -713,26 +725,27 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		log.Printf("[worker] job %s (run %s) panicked: %v\n%s", jobID, runID, r, debug.Stack())
 		endTS := float64(time.Now().UnixMilli()) / 1000.0
 		w.publishRunEvent(ctx, map[string]interface{}{
-			"type":               "run_end",
-			"run_id":             runID,
-			"job_id":             jobID,
-			"user":               env.Job.User,
-			"domain":             w.cfg.Domain,
-			"worker_id":          w.cfg.WorkerID,
-			"status":             "failed",
-			"returncode":         1,
-			"stderr":             fmt.Sprintf("worker panic: %v", r),
-			"attempt":            1,
-			"completion_reason":  "worker panicked during execution",
-			"slot":               slot,
-			"retries_remaining":  retriesRemaining,
-			"retry_attempt":      retryAttempt,
-			"queue_latency_ms":   queueLatencyMs,
-			"bypass_concurrency": env.Job.BypassConcurrency,
-			"start_ts":           startedTS,
-			"scheduled_ts":       orDefault(env.DispatchTS, startedTS),
-			"end_ts":             endTS,
-			"total_run_ms":       round2((endTS - startedTS) * 1000),
+			"type":                "run_end",
+			"dispatch_generation": env.DispatchGeneration,
+			"run_id":              runID,
+			"job_id":              jobID,
+			"user":                env.Job.User,
+			"domain":              w.cfg.Domain,
+			"worker_id":           w.cfg.WorkerID,
+			"status":              "failed",
+			"returncode":          1,
+			"stderr":              fmt.Sprintf("worker panic: %v", r),
+			"attempt":             1,
+			"completion_reason":   "worker panicked during execution",
+			"slot":                slot,
+			"retries_remaining":   retriesRemaining,
+			"retry_attempt":       retryAttempt,
+			"queue_latency_ms":    queueLatencyMs,
+			"bypass_concurrency":  env.Job.BypassConcurrency,
+			"start_ts":            startedTS,
+			"scheduled_ts":        orDefault(env.DispatchTS, startedTS),
+			"end_ts":              endTS,
+			"total_run_ms":        round2((endTS - startedTS) * 1000),
 		})
 		appendWorkerOp(ctx, w.rdb, w.cfg.Domain, w.cfg.WorkerID, "run_result",
 			fmt.Sprintf("Job %s panicked during execution", jobID),
@@ -774,22 +787,23 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 
 	// Publish run_start event.
 	w.publishRunEvent(ctx, map[string]interface{}{
-		"type":               "run_start",
-		"run_id":             runID,
-		"job_id":             jobID,
-		"user":               env.Job.User,
-		"domain":             w.cfg.Domain,
-		"worker_id":          w.cfg.WorkerID,
-		"start_ts":           startedTS,
-		"scheduled_ts":       orDefault(env.DispatchTS, startedTS),
-		"slot":               slot,
-		"attempt":            1,
-		"retries_remaining":  retriesRemaining,
-		"schedule_tick":      scheduleTick,
-		"schedule_mode":      scheduleMode,
-		"executor_type":      execType,
-		"queue_latency_ms":   queueLatencyMs,
-		"bypass_concurrency": env.Job.BypassConcurrency,
+		"type":                "run_start",
+		"dispatch_generation": env.DispatchGeneration,
+		"run_id":              runID,
+		"job_id":              jobID,
+		"user":                env.Job.User,
+		"domain":              w.cfg.Domain,
+		"worker_id":           w.cfg.WorkerID,
+		"start_ts":            startedTS,
+		"scheduled_ts":        orDefault(env.DispatchTS, startedTS),
+		"slot":                slot,
+		"attempt":             1,
+		"retries_remaining":   retriesRemaining,
+		"schedule_tick":       scheduleTick,
+		"schedule_mode":       scheduleMode,
+		"executor_type":       execType,
+		"queue_latency_ms":    queueLatencyMs,
+		"bypass_concurrency":  env.Job.BypassConcurrency,
 	})
 
 	appendWorkerOp(ctx, w.rdb, w.cfg.Domain, w.cfg.WorkerID, "run_exec",
@@ -837,12 +851,14 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 						metadata = map[string]interface{}{}
 					}
 					w.publishRunEvent(ctx, map[string]interface{}{
-						"type":          "artifact_emitted",
-						"run_id":        runID,
-						"job_id":        jobID,
-						"domain":        w.cfg.Domain,
-						"artifact_name": artifactName,
-						"metadata":      metadata,
+						"type":                "artifact_emitted",
+						"worker_id":           w.cfg.WorkerID,
+						"dispatch_generation": env.DispatchGeneration,
+						"run_id":              runID,
+						"job_id":              jobID,
+						"domain":              w.cfg.Domain,
+						"artifact_name":       artifactName,
+						"metadata":            metadata,
 					})
 					return
 				}
@@ -931,33 +947,34 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 
 	// Publish run_end event.
 	w.publishRunEvent(ctx, map[string]interface{}{
-		"type":               "run_end",
-		"run_id":             runID,
-		"job_id":             jobID,
-		"user":               env.Job.User,
-		"domain":             w.cfg.Domain,
-		"worker_id":          w.cfg.WorkerID,
-		"status":             status,
-		"returncode":         result.ReturnCode,
-		"stdout":             stdoutSent,
-		"stderr":             stderrSent,
-		"output_truncated":   stdoutClipped || stderrClipped,
-		"attempt":            attemptsUsed,
-		"completion_reason":  lastReason,
-		"end_ts":             endTS,
-		"slot":               slot,
-		"retries_remaining":  retriesRemaining,
-		"retry_attempt":      retryAttempt,
-		"schedule_tick":      scheduleTick,
-		"schedule_mode":      scheduleMode,
-		"executor_type":      execType,
-		"queue_latency_ms":   queueLatencyMs,
-		"bypass_concurrency": env.Job.BypassConcurrency,
-		"start_ts":           startedTS,
-		"scheduled_ts":       orDefault(env.DispatchTS, startedTS),
-		"total_run_ms":       round2((endTS - startedTS) * 1000),
-		"source_fetch_ms":    sourceFetchMs,
-		"env_prep_ms":        envPrepMs,
+		"type":                "run_end",
+		"dispatch_generation": env.DispatchGeneration,
+		"run_id":              runID,
+		"job_id":              jobID,
+		"user":                env.Job.User,
+		"domain":              w.cfg.Domain,
+		"worker_id":           w.cfg.WorkerID,
+		"status":              status,
+		"returncode":          result.ReturnCode,
+		"stdout":              stdoutSent,
+		"stderr":              stderrSent,
+		"output_truncated":    stdoutClipped || stderrClipped,
+		"attempt":             attemptsUsed,
+		"completion_reason":   lastReason,
+		"end_ts":              endTS,
+		"slot":                slot,
+		"retries_remaining":   retriesRemaining,
+		"retry_attempt":       retryAttempt,
+		"schedule_tick":       scheduleTick,
+		"schedule_mode":       scheduleMode,
+		"executor_type":       execType,
+		"queue_latency_ms":    queueLatencyMs,
+		"bypass_concurrency":  env.Job.BypassConcurrency,
+		"start_ts":            startedTS,
+		"scheduled_ts":        orDefault(env.DispatchTS, startedTS),
+		"total_run_ms":        round2((endTS - startedTS) * 1000),
+		"source_fetch_ms":     sourceFetchMs,
+		"env_prep_ms":         envPrepMs,
 	})
 
 	appendWorkerOp(ctx, w.rdb, w.cfg.Domain, w.cfg.WorkerID, "run_result",

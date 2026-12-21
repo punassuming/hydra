@@ -8,13 +8,14 @@ live Redis or MongoDB connections.
 import json
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
-from runqueue_fakes import FakeRedis
+from runqueue_fakes import FakeMongo, FakeRedis
 
+from scheduler import pipelines, run_events
 from scheduler.models.job_run import TERMINAL_STATES
 from scheduler.run_events import (
     RETRY_BACKOFF_CAP_SECONDS,
@@ -202,8 +203,10 @@ class TestHandleRunEndIdempotency:
              patch("scheduler.run_events._trigger_dependents"):
             _handle_run_end(_run_end_payload(status="success"))
 
-        db.job_runs.update_one.assert_called_once()
-        update_filter = db.job_runs.update_one.call_args[0][0]
+        transition, completion = db.job_runs.update_one.call_args_list
+        update_filter, update = transition.args
+        assert update["$set"]["completion_followup"]["phase"] == "post"
+        assert completion.args[1] == {"$unset": {"completion_followup": ""}}
         # Must guard against updating a run already in a terminal state
         assert "$nin" in update_filter.get("status", {})
 
@@ -375,11 +378,16 @@ def _event(run_id):
 class TestRunEventQueue:
     """Events are handled oldest first; a failing handler leads to retries with backoff, then a dead list."""
 
+    @pytest.fixture(autouse=True)
+    def assigned_identity(self, monkeypatch):
+        monkeypatch.setattr(run_events, "get_db", lambda: None)
+        monkeypatch.setattr(run_events, "validate_worker_event", lambda _db, _domain, event: {"_id": event["run_id"]})
+
     def test_events_are_handled_oldest_first(self):
         r = FakeRedis()
         r.rpush("run_events:prod", _event("r1"), _event("r2"))
         seen = []
-        with patch("scheduler.run_events._handle_event", side_effect=lambda p: seen.append(p["run_id"])):
+        with patch("scheduler.run_events._handle_event", side_effect=lambda p, **_: seen.append(p["run_id"])):
             while _process_one(r, "prod"):
                 pass
         assert seen == ["r1", "r2"]
@@ -404,7 +412,7 @@ class TestRunEventQueue:
         r.rpush("run_events:prod", _event("r2"))
         assert _move_due_retries(r, "prod", now=time.time() + 3600) == 1
         seen = []
-        with patch("scheduler.run_events._handle_event", side_effect=lambda p: seen.append(p)):
+        with patch("scheduler.run_events._handle_event", side_effect=lambda p, **_: seen.append(p)):
             while _process_one(r, "prod"):
                 pass
         assert [p["run_id"] for p in seen] == ["r1", "r2"] and "__retry__" not in seen[0]
@@ -446,11 +454,13 @@ class TestRunEventLoop:
         stop = threading.Event()
         processed = []
 
-        def fake_handle(payload):
+        def fake_handle(payload, **_):
             processed.append(payload)
             stop.set()
 
         with patch("scheduler.run_events.get_redis", return_value=r), \
+             patch("scheduler.run_events.get_db", return_value=FakeMongo()), \
+             patch("scheduler.run_events.validate_worker_event", return_value={"_id": "r1"}), \
              patch("scheduler.run_events._handle_event", side_effect=fake_handle):
             t = threading.Thread(target=run_event_loop, args=(stop,))
             t.start()
@@ -468,3 +478,150 @@ def test_handle_event_logs_unknown_type():
         _handle_event({"type": "totally_unknown"})
         mock_log.warning.assert_called_once()
         assert "Unknown run event type" in mock_log.warning.call_args[0][0]
+
+
+
+def _due_followup(db, run_id="r1"):
+    db.job_runs.update_one(
+        {"_id": run_id}, {"$set": {"completion_followup.next_at": datetime.now(timezone.utc) - timedelta(seconds=1)}}
+    )
+
+
+def test_pipeline_followup_is_recovered_even_if_original_redis_event_is_gone(monkeypatch):
+    generation = "78ff482050e64f80b826ea7b425a64c54"
+    db = FakeMongo(runs=[{
+        "_id": "r1", "job_id": "j1", "domain": "prod", "worker_id": "w1", "dispatch_generation": generation,
+        "status": "running", "pipeline_run_id": "pipeline-r1",
+    }])
+    r = FakeRedis()
+    monkeypatch.setattr(run_events, "get_db", lambda: db)
+    monkeypatch.setattr(run_events, "get_redis", lambda: r)
+    monkeypatch.setattr(run_events, "append_worker_op", lambda **kwargs: None)
+    payload = {**_run_end_payload(), "dispatch_generation": generation}
+    r.rpush("run_events:prod", json.dumps(payload))
+    with patch.object(pipelines, "advance", side_effect=[RuntimeError("transient"), "success"]) as advance:
+        assert _process_one(r, "prod")
+        stored = db.job_runs.find_one({"_id": "r1"})
+        assert stored["status"] == "success"
+        assert stored["completion_followup"]["phase"] == "pipeline"
+        assert not r.llen("run_events:prod") and not r.llen("run_events:prod:processing")
+        _due_followup(db)
+        run_events._reconcile_run_followups(db)
+        assert "completion_followup" not in db.job_runs.find_one({"_id": "r1"})
+        _handle_run_end(payload)
+        assert advance.call_args_list == [call(r, db, "pipeline-r1"), call(r, db, "pipeline-r1")]
+
+
+def test_partial_dependents_fanout_is_recovered_without_duplicate_runs(monkeypatch):
+    db = FakeMongo(
+        jobs=[{"_id": x, "domain": "prod", "depends_on": ["j1"], "schedule": {"enabled": True}} for x in ("first", "second")],
+        runs=[{"_id": "r1", "job_id": "j1", "domain": "prod", "status": "running"}],
+    )
+    r = FakeRedis()
+    monkeypatch.setattr(run_events, "get_db", lambda: db)
+    monkeypatch.setattr(run_events, "get_redis", lambda: r)
+    monkeypatch.setattr(run_events, "append_worker_op", lambda **kwargs: None)
+    insert = db.job_runs.insert_one
+    failed = False
+
+    def flaky_insert(doc):
+        nonlocal failed
+        if doc["job_id"] == "second" and not failed:
+            failed = True
+            raise RuntimeError("transient")
+        return insert(doc)
+
+    monkeypatch.setattr(db.job_runs, "insert_one", flaky_insert)
+    _handle_run_end(_run_end_payload())
+    assert [d["job_id"] for d in db.job_runs.find({"upstream_run_id": "r1"})] == ["first"]
+    _due_followup(db)
+    run_events._reconcile_run_followups(db)
+    rows = db.job_runs.find({"upstream_run_id": "r1"})
+    assert [d["job_id"] for d in rows] == ["first", "second"]
+    assert set(r.zrange("job_queue:prod:pending", 0, -1)) == {d["_id"] for d in rows}
+
+
+def test_pipeline_does_not_settle_a_failed_task_while_its_retry_is_owed(monkeypatch):
+    db = FakeMongo(
+        jobs=[{"_id": "j1", "domain": "prod", "max_retries": 1}],
+        runs=[{"_id": "r1", "job_id": "j1", "domain": "prod", "status": "running",
+               "pipeline_run_id": "pipeline-r1", "pipeline_task": "flaky"}],
+    )
+    r = FakeRedis()
+    monkeypatch.setattr(run_events, "get_db", lambda: db)
+    monkeypatch.setattr(run_events, "get_redis", lambda: r)
+    monkeypatch.setattr(run_events, "append_worker_op", lambda **kwargs: None)
+
+    with patch.object(run_events, "_enqueue_job_for_retry", side_effect=RuntimeError("not yet possible")):
+        _handle_run_end(_run_end_payload(status="failed"))
+    assert db.job_runs.find_one({"_id": "r1"})["status"] == "failed"
+    assert pipelines._latest_run(db, "r1")["status"] == "running"
+    assert not db.job_runs.find({"retry_of": "r1"})
+
+    _due_followup(db)
+    with patch.object(run_events.metrics, "record_retry", side_effect=RuntimeError("interrupted after enqueue")):
+        run_events._reconcile_run_followups(db)
+    retries = db.job_runs.find({"retry_of": "r1"})
+    assert len(retries) == 1
+    assert pipelines._latest_run(db, "r1")["_id"] == retries[0]["_id"]
+
+    _due_followup(db)
+    with patch.object(pipelines, "advance") as advance:
+        run_events._reconcile_run_followups(db)
+    assert len(db.job_runs.find({"retry_of": "r1"})) == 1
+    advance.assert_called_once_with(r, db, "pipeline-r1")
+    assert "completion_followup" not in db.job_runs.find_one({"_id": "r1"})
+
+
+
+def test_assigned_event_losing_its_generation_before_processing_never_falls_back(monkeypatch):
+    originally_assigned = {"_id": "r1", "job_id": "j1", "domain": "prod", "worker_id": "w1", "dispatch_generation": "old"}
+    db = FakeMongo(runs=[{**originally_assigned, "dispatch_generation": "new", "status": "dispatched"}])
+    monkeypatch.setattr(run_events, "get_db", lambda: db)
+
+    _handle_run_start(_run_start_payload(), originally_assigned)
+    _handle_run_end(_run_end_payload(), originally_assigned)
+    assert db.job_runs.find_one({"_id": "r1"})["status"] == "dispatched"
+    assert len(db.job_runs.find()) == 1
+
+
+def test_busy_event_domain_does_not_starve_another(monkeypatch):
+    r = FakeRedis()
+    r.sadd("hydra:domains", "busy", "quiet")
+    stop = threading.Event()
+    served = []
+
+    def process(_r, domain):
+        served.append(domain)
+        if len(served) == 4:
+            stop.set()
+        return True
+
+    monkeypatch.setattr(run_events, "get_redis", lambda: r)
+    monkeypatch.setattr(run_events, "get_db", FakeMongo)
+    monkeypatch.setattr(run_events, "_process_one", process)
+    run_event_loop(stop)
+    assert served == ["busy", "quiet", "busy", "quiet"]
+
+
+def test_exhausted_completion_stays_visible_but_stops_automatic_followups(monkeypatch):
+    db = FakeMongo(
+        jobs=[{"_id": "j1", "domain": "prod", "max_retries": 1}],
+        runs=[{"_id": "r1", "job_id": "j1", "domain": "prod", "status": "running",
+               "pipeline_run_id": "pipeline-r1", "pipeline_task": "flaky"}],
+    )
+    r = FakeRedis()
+    monkeypatch.setattr(run_events, "get_db", lambda: db)
+    monkeypatch.setattr(run_events, "get_redis", lambda: r)
+    monkeypatch.setattr(run_events, "append_worker_op", lambda **kwargs: None)
+    monkeypatch.setattr(run_events, "_FOLLOWUP_MAX_ATTEMPTS", 2)
+    with patch.object(run_events, "_enqueue_job_for_retry", side_effect=RuntimeError("persistent failure")) as retry:
+        _handle_run_end(_run_end_payload(status="failed"))
+        _due_followup(db)
+        run_events._reconcile_run_followups(db)
+        run_events._reconcile_run_followups(db)
+        _handle_run_end(_run_end_payload(status="failed"))
+    assert retry.call_count == 2
+    plan = db.job_runs.find_one({"_id": "r1"})["completion_followup"]
+    assert plan["attempts"] == 2 and plan["phase"] == "post" and "next_at" not in plan
+    assert pipelines._latest_run(db, "r1")["status"] == "failed"

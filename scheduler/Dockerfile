@@ -14,6 +14,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --extra full
 
 COPY scheduler /app/scheduler
+COPY hydra_common /app/hydra_common
 
 EXPOSE 8000
 

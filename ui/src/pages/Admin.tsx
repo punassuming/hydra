@@ -29,8 +29,8 @@ import {
   rotateMyDomainToken,
   rotateMyDomainWorkerRedisAcl,
 } from "../api/domain";
-import { setTokenForDomain, getEffectiveToken, withTempToken, hasTokenForDomain, getAdminToken } from "../api/client";
-import { createJob } from "../api/jobs";
+import { setTokenForDomain, getEffectiveToken, setTokenPreference, hasTokenForDomain, getAdminToken } from "../api/client";
+import { createJobWithToken } from "../api/jobs";
 import { useEffect, useState } from "react";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 import { useDemoMode } from "../hooks/useDemoMode";
@@ -354,7 +354,7 @@ export function AdminPage() {
             type="link"
             onClick={() => {
               if (adminToken) {
-                setTokenForDomain(record.domain, adminToken);
+                setTokenPreference("admin");
                 setDomain(record.domain);
                 message.success(`Using admin token for domain ${record.domain}`);
               } else if (hasTokenForDomain(record.domain)) {
@@ -697,10 +697,13 @@ docker compose -f docker-compose.worker.yml up -d --build`} />
                 setImporting(true);
                 const originalToken = getEffectiveToken();
                 try {
+                  const token = importToken || originalToken;
+                  if (!token) {
+                    message.error("A token is required to import jobs");
+                    return;
+                  }
                   const results = await Promise.allSettled(
-                    jobs.map((j) =>
-                      withTempToken(importToken || originalToken, () => createJob({ ...(j as any), domain: importDomain })),
-                    ),
+                    jobs.map((j) => createJobWithToken(j, { token, domain: importDomain })),
                   );
                   const ok = results.filter((r) => r.status === "fulfilled").length;
                   const fail = results.length - ok;
@@ -708,7 +711,6 @@ docker compose -f docker-compose.worker.yml up -d --build`} />
                   if (fail) message.error(`${fail} job(s) failed`);
                   queryClient.invalidateQueries({ queryKey: ["jobs", activeDomain] });
                 } finally {
-                  if (originalToken) setTokenForDomain(localStorage.getItem("hydra_domain") || "prod", originalToken);
                   setImporting(false);
                 }
               }}
@@ -832,6 +834,7 @@ docker compose -f docker-compose.worker.yml up -d --build`} />
             return;
           }
           setTokenForDomain(switchModal.domain, switchModal.token);
+          setTokenPreference("domain");
           setDomain(switchModal.domain);
           message.success(`Switched to domain ${switchModal.domain}`);
           setSwitchModal({ open: false });

@@ -15,7 +15,7 @@ export function BrowsePage() {
     queryFn: ({ pageParam }) => fetchHistory(pageParam),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => (lastPage.has_more ? (lastPage.next_cursor ?? undefined) : undefined),
-    refetchInterval: 5000,
+    refetchInterval: (query) => (query.state.data?.pages.length ?? 0) <= 1 ? 10000 : false,
   });
   const runs = useMemo(() => (historyQuery.data?.pages ?? []).flatMap((page) => page.items), [historyQuery.data]);
 

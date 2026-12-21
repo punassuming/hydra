@@ -1,13 +1,16 @@
 import json
 import os
-import smtplib
 import threading
 import time
-from datetime import datetime, timezone
+import uuid
+from bisect import bisect_right
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Dict
 
 from pymongo.errors import DuplicateKeyError
+
+from hydra_common.execution_mode import SANDBOXED
 
 from . import metrics, pipelines
 from .models.job_run import TERMINAL_STATES
@@ -16,7 +19,7 @@ from .redis_client import get_redis
 from .utils import run_queue
 from .utils.encryption import decrypt_payload
 from .utils.logging import setup_logging
-from .utils.notifications import WEBHOOK_MAX_ERROR_LEN, fire_webhooks, fire_webhooks_async
+from .utils.notifications import fire_webhooks, fire_webhooks_async, send_smtp_alert, submit_notification
 from .utils.post_run import FINAL_FAILURE, RETRY, TRIGGER_DEPENDENTS, decide_post_run
 from .utils.retry import (  # noqa: F401 - RETRY_* re-exported for tests
     RETRY_BACKOFF_CAP_SECONDS,
@@ -25,12 +28,12 @@ from .utils.retry import (  # noqa: F401 - RETRY_* re-exported for tests
     compute_retry_backoff_delay,
 )
 from .utils.run_logs import prepare_output, store_full_output
+from .utils.worker_event_identity import InvalidWorkerEvent, validate_worker_event
 from .utils.worker_ops import append_worker_op
 
 log = setup_logging("scheduler.run_events")
 # Retry backoff, webhooks and the post-run decision are shared with the lite edition; the private
 # names below are kept so existing callers and tests keep working.
-_WEBHOOK_MAX_ERROR_LEN = WEBHOOK_MAX_ERROR_LEN
 _compute_retry_backoff_delay = compute_retry_backoff_delay
 _apply_retry_jitter = apply_retry_jitter
 
@@ -63,6 +66,7 @@ def _enqueue_job_for_retry(
     failed_run: dict | None = None,
     db=None,
     r=None,
+    not_before: datetime | None = None,
 ):
     """Queue a scheduler-level retry of a failed run as a new pending run.
 
@@ -71,12 +75,12 @@ def _enqueue_job_for_retry(
     """
     db = db if db is not None else get_db()
     r = r if r is not None else get_redis()
-    job = db.job_definitions.find_one({"_id": job_id})
+    job = db.job_definitions.find_one({"_id": job_id, "domain": domain})
     if not job:
         log.warning("Not retrying job %s: its definition is gone", job_id)
         return None
     failed_run = failed_run or {}
-    run_id = run_queue.enqueue_run(
+    run_id = _enqueue_followup(
         r,
         db,
         job,
@@ -84,7 +88,8 @@ def _enqueue_job_for_retry(
         domain=domain,
         params=failed_run.get("params") or {},
         retry_attempt=retry_attempt,
-        not_before=time.time() + max(0, int(delay_seconds or 0)),
+        not_before=not_before or time.time() + max(0, int(delay_seconds or 0)),
+        run_id=_followup_id(failed_run["_id"], "retry") if failed_run.get("_id") else None,
         tick_ts=failed_run.get("tick_ts"),
         execution_date=failed_run.get("execution_date"),
         extra=_retry_extra(failed_run),
@@ -104,6 +109,28 @@ def _retry_extra(failed_run: dict) -> dict | None:
 _PIPELINE_RUN_FIELDS = ("pipeline_id", "pipeline_run_id", "pipeline_task")
 
 
+_FOLLOWUP_NAMESPACE = uuid.UUID("eb270146-da33-4286-8208-70907bf38b12")
+_FOLLOWUP_RECONCILE_SECONDS = 15
+_FOLLOWUP_MAX_ATTEMPTS = 10
+
+
+def _followup_id(run_id: str, *parts: str) -> str:
+    return uuid.uuid5(_FOLLOWUP_NAMESPACE, json.dumps([run_id, *parts])).hex
+
+
+def _enqueue_followup(r, db, job: dict, *, run_id: str | None, **kwargs):
+    """Stable effect ID: retry a partially completed fan-out without repeating its committed inserts."""
+    try:
+        return run_queue.enqueue_run(r, db, job, run_id=run_id, **kwargs)
+    except DuplicateKeyError:
+        # Only this exact effect, not another unique-key failure. A pending row whose push was
+        # missed will be recovered by the existing Mongo-to-Redis queue reconciler.
+        if run_id and db.job_runs.find_one({"_id": run_id, "job_id": job["_id"], "domain": kwargs["domain"]}, {"_id": 1}):
+            return run_id
+        raise
+
+
+
 def _trigger_dependents(job_id: str, domain: str, db, upstream_run_id: str | None = None):
     """Enqueue any jobs whose depends_on includes the just-completed job_id."""
     dependents = list(db.job_definitions.find({"domain": domain, "depends_on": job_id, "schedule.enabled": True}))
@@ -111,10 +138,11 @@ def _trigger_dependents(job_id: str, domain: str, db, upstream_run_id: str | Non
         return
     r = get_redis()
     for dep_job in dependents:
-        run_queue.enqueue_run(
+        _enqueue_followup(
             r,
             db,
             dep_job,
+            run_id=_followup_id(upstream_run_id, "dependent", dep_job["_id"]) if upstream_run_id else None,
             reason=f"dependency_of_{job_id}",
             domain=domain,
             extra={"upstream_job_id": job_id, "upstream_run_id": upstream_run_id},
@@ -188,21 +216,7 @@ def _fire_email_alert(db, domain: str, credential_ref: str, recipients: list[str
         )
     )
 
-    try:
-        if use_ssl:
-            with smtplib.SMTP_SSL(host=host, port=port, timeout=timeout) as client:
-                if username:
-                    client.login(username, password)
-                client.send_message(msg)
-        else:
-            with smtplib.SMTP(host=host, port=port, timeout=timeout) as client:
-                if use_tls:
-                    client.starttls()
-                if username:
-                    client.login(username, password)
-                client.send_message(msg)
-    except Exception as exc:
-        log.warning("Email alert send failed for job %s: %s", job_id, exc)
+    send_smtp_alert(host, port, use_ssl, use_tls, timeout, username, password, msg)
 
 
 def _fire_email_alert_async(
@@ -210,15 +224,10 @@ def _fire_email_alert_async(
 ):
     if not recipients or not credential_ref:
         return
-    t = threading.Thread(
-        target=_fire_email_alert,
-        args=(db, domain, credential_ref, recipients, job_id, run_id, error_message),
-        daemon=True,
-    )
-    t.start()
+    submit_notification(_fire_email_alert, db, domain, credential_ref, recipients[:16], job_id, run_id, error_message)
 
 
-def _handle_run_start(payload: Dict[str, Any]):
+def _handle_run_start(payload: Dict[str, Any], identity: dict | None = None):
     db = get_db()
     run_id = str(payload.get("run_id") or "").strip()
     job_id = str(payload.get("job_id") or "").strip()
@@ -251,21 +260,28 @@ def _handle_run_start(payload: Dict[str, Any]):
         "bypass_concurrency": bool(payload.get("bypass_concurrency", False)),
     }
 
+    run_filter = identity if identity is not None else {"_id": run_id}
     existing = db.job_runs.find_one(
-        {"_id": run_id}, {"status": 1, "scheduled_ts": 1, "enqueued_ts": 1, "pipeline_run_id": 1, "pipeline_task": 1}
+        run_filter, {"status": 1, "scheduled_ts": 1, "enqueued_ts": 1, "pipeline_run_id": 1, "pipeline_task": 1}
     )
+    if identity is not None and existing is None:
+        return  # the assigned dispatch changed after validation
     pipeline_run = None
     if existing is not None and existing.get("status") in (run_queue.PENDING, run_queue.DISPATCHED):
         # The normal path: the run was recorded when it was queued; the worker has now started it.
         # A run that reconcile had put back to pending is taken too, so it is not dispatched a second time.
-        started = {k: v for k, v in doc.items() if k not in ("_id", "stdout", "stderr", "scheduled_ts")}
+        preserved = {"_id", "stdout", "stderr", "scheduled_ts"}
+        if identity is not None:
+            preserved |= {"domain", "job_id", "worker_id", "user"}
+        started = {k: v for k, v in doc.items() if k not in preserved}
         started["scheduled_ts"] = _to_datetime(existing.get("scheduled_ts")) or scheduled_ts
         if started.get("queue_latency_ms") is None and existing.get("enqueued_ts") is not None:
             enqueued = _to_datetime(existing.get("enqueued_ts"))
             if enqueued is not None:
                 started["queue_latency_ms"] = max(0.0, (start_ts - enqueued).total_seconds() * 1000.0)
+        allowed = [run_queue.DISPATCHED] if identity is not None else [run_queue.PENDING, run_queue.DISPATCHED]
         result = db.job_runs.update_one(
-            {"_id": run_id, "status": {"$in": [run_queue.PENDING, run_queue.DISPATCHED]}},
+            {**run_filter, "status": {"$in": allowed}},
             {"$set": started},
         )
         if result.matched_count == 0:
@@ -343,15 +359,16 @@ def _handle_run_start(payload: Dict[str, Any]):
         pipelines.on_task_run_changed(get_redis(), db, pipeline_run)
 
 
-def _handle_run_end(payload: Dict[str, Any]):
+def _handle_run_end(payload: Dict[str, Any], identity: dict | None = None):
     db = get_db()
     run_id = str(payload.get("run_id") or "").strip()
     if not run_id:
         return
 
     end_ts = _to_datetime(payload.get("end_ts")) or datetime.now(timezone.utc)
+    run_filter = identity if identity is not None else {"_id": run_id}
     existing = db.job_runs.find_one(
-        {"_id": run_id},
+        run_filter,
         {
             "start_ts": 1,
             "status": 1,
@@ -363,11 +380,22 @@ def _handle_run_end(payload: Dict[str, Any]):
             "pipeline_id": 1,
             "pipeline_run_id": 1,
             "pipeline_task": 1,
+            "job_id": 1,
+            "domain": 1,
+            "completion_followup": 1,
+            "execution_mode": 1,
         },
     )
+    if identity is not None and existing is None:
+        return  # the assigned dispatch changed after validation
+    if (existing or {}).get("status") in TERMINAL_STATES:
+        _finish_run_followup(db, existing)
+        return
     start_ts = _to_datetime((existing or {}).get("start_ts")) or _to_datetime(payload.get("start_ts"))
     duration = (end_ts - start_ts).total_seconds() if start_ts else None
     status = payload.get("status", "failed")
+    retry_source = (existing or {}) if identity is not None else payload
+    retry_attempt = int(retry_source.get("retry_attempt") or 0)
     # The run document keeps a capped copy of the output; a longer stream is
     # kept whole in run_logs (written below, once this run_end is accepted).
     output_fields, full_output = prepare_output(run_id, payload)
@@ -379,34 +407,27 @@ def _handle_run_end(payload: Dict[str, Any]):
         "attempt": payload.get("attempt", 1),
         "completion_reason": payload.get("completion_reason"),
         "duration": duration,
-        # Both worker flavors send this in run_end (how many scheduler-level
-        # retries preceded this attempt), but it was previously dropped here
-        # instead of being persisted — the retry_storm investigation needs it
-        # on the run doc itself, not just as ephemeral Redis dispatch metadata.
-        "retry_attempt": payload.get("retry_attempt", 0),
+        # An authenticated worker reports the outcome, not the scheduler's retry counter.
+        "retry_attempt": retry_attempt,
     }
 
     worker_id = payload.get("worker_id")
     domain = payload.get("domain", "prod")
     job_id = payload.get("job_id", "")
 
-    if existing is not None:
-        existing_status = existing.get("status", "unknown")
-        if existing_status in TERMINAL_STATES:
-            # Run is already terminal — this is a duplicate or replayed event.
-            # Do not re-apply the update or re-trigger post-run actions.
-            log.warning(
-                "Duplicate run_end for already-terminal run %s (status=%s → %s, job=%s); ignoring",
-                run_id,
-                existing_status,
-                status,
-                job_id,
-            )
-            return
+    # The plan and the terminal transition share the same Mongo write. A subsequent event
+    # replay or the periodic Mongo scan can finish it even if the original event is lost.
+    followup = _plan_run_followup(db, existing, status, job_id, domain, retry_attempt)
+    if followup:
+        update_doc["completion_followup"] = followup
 
+    if existing is not None:
         # Normal path: update a running/dispatched/pending run to terminal.
+        transition_state = (
+            {"$in": [run_queue.DISPATCHED, run_queue.RUNNING]} if identity is not None else {"$nin": list(TERMINAL_STATES)}
+        )
         res = db.job_runs.update_one(
-            {"_id": run_id, "status": {"$nin": list(TERMINAL_STATES)}},
+            {**run_filter, "status": transition_state},
             {"$set": update_doc},
         )
         if res.matched_count == 0:
@@ -450,7 +471,7 @@ def _handle_run_end(payload: Dict[str, Any]):
         except DuplicateKeyError:
             # Concurrent insert (e.g. run_start arrived on another thread).
             # Re-check terminal status before proceeding to post-run actions.
-            concurrent = db.job_runs.find_one({"_id": run_id}, {"status": 1})
+            concurrent = db.job_runs.find_one({"_id": run_id})
             if (concurrent or {}).get("status") in TERMINAL_STATES:
                 log.warning(
                     "run_end fallback insert lost race for run %s (job=%s); skipping post-run actions",
@@ -458,10 +479,13 @@ def _handle_run_end(payload: Dict[str, Any]):
                     job_id,
                 )
                 return
-            db.job_runs.update_one(
+            result = db.job_runs.update_one(
                 {"_id": run_id, "status": {"$nin": list(TERMINAL_STATES)}},
                 {"$set": update_doc},
             )
+            if not result.matched_count:
+                return
+            existing = concurrent
 
     metrics.record_run_finished(domain, status, duration, r=get_redis())
 
@@ -488,54 +512,119 @@ def _handle_run_end(payload: Dict[str, Any]):
             ts=end_ts.timestamp(),
         )
 
-    # --- Post-run actions (policy shared with the lite edition) ---
-    job_doc = None
+    _finish_run_followup(
+        db, {**(existing or {}), **update_doc, "_id": run_id, "job_id": job_id, "domain": domain},
+    )
+
+
+def _plan_run_followup(db, existing: dict | None, status: str, job_id: str, domain: str, retry_attempt: int) -> dict | None:
+    job = None
     if status in {"failed", "timed_out"}:
-        job_doc = db.job_definitions.find_one(
-            {"_id": job_id},
-            {
-                "max_retries": 1,
-                "retry_delay_seconds": 1,
-                "priority": 1,
-                "on_failure_webhooks": 1,
-                "on_failure_email_to": 1,
-                "on_failure_email_credential_ref": 1,
-            },
-        )
-    decision = decide_post_run(status, job_doc, int(payload.get("retry_attempt", 0)))
-    in_pipeline = isinstance((existing or {}).get("pipeline_run_id"), str)
-    if decision.action == TRIGGER_DEPENDENTS and not in_pipeline:
-        # A task run inside a pipeline doesn't start its job's own depends_on dependents: the pipeline decides
-        # what runs next.
+        job = db.job_definitions.find_one({"_id": job_id, "domain": domain}, {"max_retries": 1, "retry_delay_seconds": 1})
+    decision = decide_post_run(status, job, retry_attempt)
+    pipeline = isinstance((existing or {}).get("pipeline_run_id"), str)
+    action = decision.action
+    sandboxed = (existing or {}).get("execution_mode") == SANDBOXED
+    if (action == TRIGGER_DEPENDENTS and pipeline) or (sandboxed and action in {TRIGGER_DEPENDENTS, FINAL_FAILURE}):
+        action = None  # a standalone sandbox cannot create cross-mode work or send notifications
+    if action not in {TRIGGER_DEPENDENTS, RETRY, FINAL_FAILURE} and not pipeline:
+        return None
+    now = datetime.now(timezone.utc)
+    plan = {"action": action, "phase": "post", "next_at": now, "attempts": 0}
+    if action == RETRY:
+        plan["retry_attempt"] = decision.retry_attempt
+        plan["delay_seconds"] = decision.delay_seconds
+        plan["not_before"] = now + timedelta(seconds=decision.delay_seconds)
+    return plan
+
+
+def _run_post_action(db, run: dict, plan: dict) -> None:
+    run_id, job_id, domain = run["_id"], run["job_id"], run["domain"]
+    action = plan.get("action")
+    if action == TRIGGER_DEPENDENTS:
         _trigger_dependents(job_id, domain, db, upstream_run_id=run_id)
-    elif decision.action == RETRY:
-        metrics.record_retry(domain, r=get_redis())
+    elif action == RETRY:
         _enqueue_job_for_retry(
             job_id=job_id,
             domain=domain,
-            retry_attempt=decision.retry_attempt,
-            delay_seconds=decision.delay_seconds,
-            failed_run={**(existing or {}), "_id": run_id},
+            retry_attempt=plan["retry_attempt"],
+            delay_seconds=plan["delay_seconds"],
+            not_before=plan["not_before"],
+            failed_run=run,
             db=db,
         )
-    elif decision.action == FINAL_FAILURE:
-        webhooks = job_doc.get("on_failure_webhooks") or []
-        stderr_text = payload.get("stderr", "") or payload.get("completion_reason", "")
-        _fire_webhooks_async(webhooks, job_id, run_id, stderr_text[:_WEBHOOK_MAX_ERROR_LEN])
-        email_to = job_doc.get("on_failure_email_to") or []
-        email_cred_ref = str(job_doc.get("on_failure_email_credential_ref") or "").strip()
+        metrics.record_retry(domain, r=get_redis())
+    elif action == FINAL_FAILURE:
+        job = db.job_definitions.find_one(
+            {"_id": job_id, "domain": domain},
+            {"on_failure_webhooks": 1, "on_failure_email_to": 1, "on_failure_email_credential_ref": 1},
+        ) or {}
+        # This only records launching the existing best-effort notifications. It is not an
+        # exactly-once delivery protocol; a crash between launch and phase update can repeat them.
+        _fire_webhooks_async(job.get("on_failure_webhooks") or [], job_id, run_id, "")
         _fire_email_alert_async(
             db,
             domain,
-            email_cred_ref,
-            email_to,
+            str(job.get("on_failure_email_credential_ref") or "").strip(),
+            job.get("on_failure_email_to") or [],
             job_id,
             run_id,
-            stderr_text[:_WEBHOOK_MAX_ERROR_LEN],
+            "See the authenticated Hydra run page for details.",
         )
-    if in_pipeline:
-        # After the retry (if any) is queued, so the pipeline run sees the task still in progress.
-        pipelines.on_task_run_changed(get_redis(), db, existing)
+
+
+def _finish_run_followup(db, run: dict) -> None:
+    plan = run.get("completion_followup")
+    if not isinstance(plan, dict) or not plan.get("next_at"):
+        return  # older terminal runs, completed followups, or exhausted attempts
+    expected_due = _to_datetime(plan["next_at"])
+    now = datetime.now(timezone.utc)
+    if expected_due and expected_due.tzinfo is None:
+        expected_due = expected_due.replace(tzinfo=timezone.utc)
+    if expected_due and expected_due > now:
+        return
+    attempt = int(plan.get("attempts", 0))
+    phase = plan["phase"]
+    key = {"_id": run["_id"], "completion_followup.attempts": attempt, "completion_followup.phase": phase}
+    try:
+        if phase == "post":
+            _run_post_action(db, run, plan)
+            if not isinstance(run.get("pipeline_run_id"), str):
+                db.job_runs.update_one(key, {"$unset": {"completion_followup": ""}})
+                return
+            # Reconciliation may observe the completed task as soon as this update is visible.
+            # A planned retry must be durable in Mongo before the pipeline sees the failed task.
+            result = db.job_runs.update_one(key, {"$set": {"completion_followup.phase": "pipeline"}})
+            if not result.matched_count:
+                return
+            key["completion_followup.phase"] = "pipeline"
+        pipelines.on_task_run_changed(get_redis(), db, run, raise_on_error=True)
+        db.job_runs.update_one(key, {"$unset": {"completion_followup": ""}})
+    except Exception:
+        if attempt + 1 >= _FOLLOWUP_MAX_ATTEMPTS:
+            db.job_runs.update_one(
+                key, {"$unset": {"completion_followup.next_at": ""}, "$inc": {"completion_followup.attempts": 1}}
+            )
+            log.exception("Exhausted completion follow-up attempts for run %s", run["_id"])
+        else:
+            delay = min(300, 2**attempt)
+            db.job_runs.update_one(
+                key,
+                {"$inc": {"completion_followup.attempts": 1},
+                 "$set": {"completion_followup.next_at": now + timedelta(seconds=delay)}},
+            )
+            log.exception("Completion follow-up failed for run %s; retry scheduled", run["_id"])
+
+
+def _reconcile_run_followups(db, limit: int = 100) -> None:
+    # Stay on the run-event thread: no in-process race with the immediate handler.
+    due = db.job_runs.find(
+        {"completion_followup.next_at": {"$lte": datetime.now(timezone.utc)}},
+        {"completion_followup": 1, "job_id": 1, "domain": 1, "params": 1, "tick_ts": 1, "execution_date": 1,
+         "pipeline_id": 1, "pipeline_run_id": 1, "pipeline_task": 1},
+    ).sort("completion_followup.next_at", 1).limit(limit)
+    for run in due:
+        _finish_run_followup(db, run)
 
 
 def _handle_artifact_emitted(payload: Dict[str, Any]):
@@ -603,12 +692,12 @@ def _handle_artifact_emitted(payload: Dict[str, Any]):
         )
 
 
-def _handle_event(payload: Dict[str, Any]):
+def _handle_event(payload: Dict[str, Any], identity: dict | None = None):
     etype = str(payload.get("type") or "").strip()
     if etype == "run_start":
-        _handle_run_start(payload)
+        _handle_run_start(payload, identity)
     elif etype == "run_end":
-        _handle_run_end(payload)
+        _handle_run_end(payload, identity)
     elif etype == "artifact_emitted":
         _handle_artifact_emitted(payload)
     else:
@@ -645,7 +734,10 @@ def _unwrap(payload: Any) -> tuple[Any, int]:
     """``(event, attempts so far)`` from a queued payload, which may be a retry wrapper."""
     if isinstance(payload, dict) and isinstance(payload.get(_RETRY_WRAPPER), dict):
         wrapper = payload[_RETRY_WRAPPER]
-        return wrapper.get("event"), int(wrapper.get("attempts") or 0)
+        attempts = wrapper.get("attempts", 0)
+        if type(attempts) is not int:
+            raise ValueError("invalid attempt counter")
+        return wrapper.get("event"), max(0, min(attempts, RUN_EVENT_MAX_ATTEMPTS))
     return payload, 0
 
 
@@ -734,14 +826,20 @@ def _process_one(r, domain: str) -> bool:
     if raw is None:
         return False
     try:
-        payload = json.loads(raw)
-    except Exception:
+        event, attempts = _unwrap(json.loads(raw))
+        if not isinstance(event, dict):
+            raise ValueError("run event must be an object")
+    except (ValueError, TypeError, RecursionError):
         log.warning("Skipping malformed run event payload from %s", src_key)
         r.lrem(staging_key, 1, raw)
         return True
-    event, attempts = _unwrap(payload)
     try:
-        _handle_event(event)
+        identity = validate_worker_event(get_db(), domain, event)
+        _handle_event(event, identity=identity)
+    except InvalidWorkerEvent:
+        log.warning("Rejected event without a valid worker assignment in %s", src_key)
+        r.lrem(staging_key, 1, raw)
+        return True
     except Exception as exc:
         log.exception("Error processing run event from %s (attempt %d): %s", src_key, attempts + 1, exc)
         _park_failed_event(r, domain, raw, event, attempts + 1, exc)
@@ -758,18 +856,28 @@ def run_event_loop(stop_event: threading.Event):
     _recover_staging_events(r)
     log.info("Run event loop started")
     last_retry_check = 0.0
+    last_followup_check = 0.0
+    last_served_domain = ""
     while not stop_event.is_set():
         try:
-            domains = list(r.smembers("hydra:domains") or []) or ["prod"]
+            if time.monotonic() - last_followup_check >= _FOLLOWUP_RECONCILE_SECONDS:
+                last_followup_check = time.monotonic()
+                try:
+                    _reconcile_run_followups(get_db())
+                except Exception:
+                    log.exception("Could not reconcile durable run completion follow-ups")
+            domains = sorted(r.smembers("hydra:domains") or ["prod"])
             if time.time() - last_retry_check >= 1.0:
                 last_retry_check = time.time()
                 for domain in domains:
                     _move_due_retries(r, domain)
             dispatched = False
-            for domain in domains:
+            start = bisect_right(domains, last_served_domain)
+            for domain in domains[start:] + domains[:start]:
                 if _process_one(r, domain):
                     dispatched = True
-                    break  # Process one event per loop tick; re-check all domains next tick
+                    last_served_domain = domain
+                    break  # Start after this domain next tick, even if its queue is always busy.
             if not dispatched:
                 # No events across any domain — sleep briefly to avoid spin.
                 time.sleep(0.1)

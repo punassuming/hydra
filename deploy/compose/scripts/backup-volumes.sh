@@ -32,6 +32,20 @@ set +a
 install -d -m 700 "$destination"
 test -z "$(find "$destination" -mindepth 1 -maxdepth 1 -print -quit)"
 
+# A raw-volume restore needs the datastore binaries that wrote those files.
+# Read Docker configuration as data; only image references are retained.
+datastore_image() {
+  local container
+  container=$(cd "$repo" && docker compose -p hydra ps -a -q "$1")
+  if [ -z "$container" ]; then
+    printf 'no Compose container for %s; refusing a raw-volume backup without its image version\n' "$1" >&2
+    return 1
+  fi
+  docker inspect --format '{{.Config.Image}}' "$container"
+}
+mongo_image=$(datastore_image mongo)
+redis_image=$(datastore_image redis)
+
 # Raw Mongo files are copied only while quiesced; never use down -v here.
 (cd "$repo" && docker compose -p hydra stop)
 was_stopped=1
@@ -56,6 +70,7 @@ done
   printf 'source_commit=%s\n' "$(git -C "$repo" rev-parse HEAD)"
   printf 'format=encrypted-raw-volume-v1\n'
   printf 'mongo_volume=hydra_mongo-data\nredis_volume=hydra_redis-data\n'
+  printf 'mongo_image=%s\nredis_image=%s\n' "$mongo_image" "$redis_image"
 } > "${destination}/MANIFEST"
 
 echo "backup_dir=${destination}"

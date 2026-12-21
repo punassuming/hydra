@@ -1,3 +1,6 @@
+{{- if and .Values.scheduler.enabled .Values.authProxy.enabled (ne .Values.scheduler.service.type "ClusterIP") -}}
+{{- fail "authProxy.enabled requires scheduler.service.type=ClusterIP; exposing the scheduler directly bypasses trusted identity" -}}
+{{- end -}}
 {{- if .Values.scheduler.enabled }}
 apiVersion: v1
 kind: Service

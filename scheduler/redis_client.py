@@ -70,3 +70,34 @@ def get_redis() -> redis.Redis:
                 kwargs["password"] = redis_password
             _redis_client = redis.from_url(url, **kwargs)
     return _redis_client
+
+
+def create_async_redis():
+    """Connect a streaming consumer without parking a worker thread."""
+    from redis import asyncio
+    from redis.asyncio.sentinel import Sentinel as AsyncSentinel
+
+    nodes = _parse_sentinel_nodes(os.getenv("REDIS_SENTINELS", ""))
+    master = (os.getenv("REDIS_SENTINEL_MASTER", "") or "").strip()
+    kwargs = {"decode_responses": True}
+    username = os.getenv("REDIS_USERNAME")
+    password = os.getenv("REDIS_PASSWORD")
+    if username:
+        kwargs["username"] = username
+    if password:
+        kwargs["password"] = password
+    if not nodes or not master:
+        return asyncio.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"), **kwargs), ()
+
+    sentinel_kwargs = {
+        key: value for key, value in (
+            ("username", os.getenv("REDIS_SENTINEL_USERNAME")),
+            ("password", os.getenv("REDIS_SENTINEL_PASSWORD")),
+        ) if value
+    }
+    timeout = float(os.getenv("REDIS_SOCKET_TIMEOUT", "2"))
+    sentinel = AsyncSentinel(nodes, socket_timeout=timeout, sentinel_kwargs=sentinel_kwargs or None)
+    client = sentinel.master_for(
+        master, db=int(os.getenv("REDIS_DB", "0")), socket_timeout=timeout, **kwargs
+    )
+    return client, tuple(sentinel.sentinels)

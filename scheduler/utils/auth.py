@@ -4,10 +4,12 @@ import os
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from ..mongo_client import get_db
 from ..redis_client import get_redis
 from .logging import setup_logging
+from .scoped_principals import authorize, identify_scoped_principal
 
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN")
 ADMIN_DOMAIN = os.getenv("ADMIN_DOMAIN", "admin")
@@ -16,7 +18,7 @@ logger = setup_logging(__name__)
 
 
 def _is_allowed_path(path: str) -> bool:
-    return path.startswith("/health")
+    return path in {"/health", "/health/orchestration"}
 
 
 def _is_metrics_path(path: str) -> bool:
@@ -28,7 +30,7 @@ def _metrics_access(token: str | None) -> bool:
     if os.getenv("HYDRA_METRICS_PUBLIC", "").strip().lower() in ("1", "true", "yes", "on"):
         return True
     expected = os.getenv("HYDRA_METRICS_TOKEN", "").strip()
-    return bool(expected and token and hmac.compare_digest(token, expected))
+    return bool(expected and token and hmac.compare_digest(token.encode(), expected.encode()))
 
 
 # The header a login proxy in front of Hydra (oauth2-proxy, see docs/login-proxy.md) sets to the signed-in user.
@@ -42,8 +44,15 @@ def _request_user_from_header(request: Request) -> str | None:
     header = _user_header()
     if not header:
         return None
-    value = (request.headers.get(header) or "").strip()
-    return value[:256] or None
+    values = request.headers.getlist(header)
+    if len(values) != 1:
+        return None
+    # This is an audit label (not an auth credential). Do not record injected,
+    # combined or control-character-bearing values as if a proxy had vouched for them.
+    value = values[0].strip()
+    if not value or len(value) > 256 or "," in value or not value.isprintable():
+        return None
+    return value
 
 
 def request_user(request: Request) -> str | None:
@@ -66,13 +75,11 @@ def _audit_change(request: Request) -> None:
 
 
 def _extract_token(request: Request) -> str | None:
-    header = request.headers.get("x-api-key") or request.headers.get("authorization", "").replace("Bearer ", "").strip()
+    header = (request.headers.get("x-api-key") or "").strip()
     if header:
         return header
-    token_qs = request.query_params.get("token")
-    if token_qs:
-        return token_qs
-    return None
+    scheme, _, credentials = request.headers.get("authorization", "").partition(" ")
+    return (credentials.strip() or None) if scheme.lower() == "bearer" else None
 
 
 def _extract_domain(request: Request) -> str | None:
@@ -129,8 +136,31 @@ async def enforce_api_key(request: Request, call_next):
     admin_token = ADMIN_TOKEN or os.getenv("ADMIN_TOKEN")
     request.state.user = _request_user_from_header(request)
 
+    principal = identify_scoped_principal(token) if token else None
+    if principal is not None and not _is_allowed_path(request.url.path):
+        header_domains = request.headers.getlist("x-domain")
+        query_domains = request.query_params.getlist("domain")
+        conflicting_domain = len(header_domains) > 1 or len(query_domains) > 1 or any(
+            value.strip() != principal.domain for value in header_domains + query_domains
+        )
+        if conflicting_domain or not authorize(principal, request.method, request.url.path, req_domain):
+            logger.warning(
+                "audit scoped_access_denied principal=%s domain=%s role=%s method=%s",
+                principal.name, principal.domain, principal.role, request.method,
+            )
+            return JSONResponse(status_code=403, content={"detail": "not permitted for scoped credential"})
+        request.state.domain = principal.domain
+        request.state.is_admin = False
+        request.state.scoped_principal = principal
+        request.state.user = f"principal:{principal.name}"
+        logger.info(
+            "audit scoped_access principal=%s domain=%s role=%s method=%s path=%s",
+            principal.name, principal.domain, principal.role, request.method, request.url.path,
+        )
+        return await call_next(request)
+
     # Admin token short-circuit (respect ?domain override for observation)
-    if admin_token and hmac.compare_digest(token or "", admin_token):
+    if admin_token and hmac.compare_digest((token or "").encode(), admin_token.encode()):
         # Audit trail: cross-domain overrides and every state-changing admin
         # call. Routine admin reads (UI polling) stay silent to avoid log spam.
         method = request.method.upper()
@@ -164,7 +194,7 @@ async def enforce_api_key(request: Request, call_next):
     if not req_domain:
         return _unauthorized_response("domain required")
 
-    token_hash = _validate_domain_token(req_domain, token)
+    token_hash = await run_in_threadpool(_validate_domain_token, req_domain, token)
     if not token_hash:
         return _unauthorized_response()
 

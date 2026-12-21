@@ -39,19 +39,21 @@ services:
   # instead (managed Atlas, a shared cluster, etc.) and skip this service the
   # same way as redis above.
   #
-  # Stays on mongo:6.0 (requires an AVX-capable CPU — not every home-lab box
+  # Defaults to mongo:7.0.50 (requires an AVX-capable CPU — not every home-lab box
   # has one, but that's a pre-existing constraint of this file, not a new
   # one). Do NOT drop this to an older major to dodge the AVX requirement on
   # an existing deployment: Mongo doesn't support starting an older binary
   # against a newer version's on-disk data — that's a downgrade requiring an
   # explicit dump/restore migration, not just an image tag change, and doing
   # it in place here would leave an existing mongo-data volume unable to
-  # start at all. Auth is opt-in, same pattern as redis: set
+  # start at all. See deploy/compose/README.md before upgrading an existing
+  # volume; MONGO_IMAGE_TAG lets you hold its existing major during staging.
+  # Auth is opt-in for the development stack, same pattern as redis: set
   # MONGO_INITDB_ROOT_USERNAME/PASSWORD in .env to require it (and update
   # MONGO_URL below to include them), leave unset for a zero-config local
   # run.
   mongo:
-    image: mongo:6.0
+    image: mongo:${MONGO_IMAGE_TAG:-7.0.50}
     restart: unless-stopped
     # A plain, static list — argv[0] stays "mongod", which the official
     # image's entrypoint checks for before running its own init logic. That
@@ -66,7 +68,7 @@ services:
     volumes:
       - mongo-data:/data/db
     healthcheck:
-      # mongo:6.0's image bundles mongosh, not the legacy `mongo` shell
+      # The image bundles mongosh, not the legacy `mongo` shell
       # (dropped as of Mongo 6) — using `mongo` here would fail every
       # attempt with "command not found" and eventually report unhealthy
       # even though mongod itself started up fine.
@@ -116,7 +118,7 @@ services:
       mongo:
         condition: service_healthy
     ports:
-      - "${BIND_IP:-0.0.0.0}:${SCHEDULER_PORT:-8000}:8000"
+      - "${BIND_IP:-127.0.0.1}:${SCHEDULER_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; raise SystemExit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=3).status == 200 else 1)"]
       interval: 10s
@@ -146,7 +148,7 @@ services:
       scheduler:
         condition: service_healthy
     ports:
-      - "${BIND_IP:-0.0.0.0}:${UI_PORT:-5173}:8080"
+      - "${BIND_IP:-127.0.0.1}:${UI_PORT:-5173}:8080"
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/"]
       interval: 10s

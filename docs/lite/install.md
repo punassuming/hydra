@@ -24,7 +24,7 @@ test suite).
 
 ```bash
 hydra-ctl lite doctor            # checks Python/SQLite, the data folder, the service, ...
-hydra-ctl lite daemon start      # background; `lite daemon run` keeps it in this terminal
+hydra-ctl lite daemon start      # background; waits until this daemon answers on its configured loopback port
 cat > hello.yaml <<'YAML'
 name: hello
 executor: {type: shell, script: "echo hello from hydra"}
@@ -32,7 +32,7 @@ schedule: {mode: interval, interval_seconds: 60}
 YAML
 hydra-ctl apply -f hello.yaml
 hydra-ctl get runs
-hydra-ctl lite daemon stop
+hydra-ctl lite daemon stop       # waits for the daemon to release its data directory lock
 ```
 
 ## 3. Keep it running: install as a service
@@ -72,10 +72,23 @@ hydra-ctl lite config path            # where config, data and logs live
 ```
 
 **Restore:** `hydra-ctl lite service stop` (or `daemon stop`), replace `hydra.db` in the data directory with the
-backup, start again. Upgrades that change the database schema copy `hydra.db` to `hydra.db.pre-vN.bak` first.
+backup, start again. `lite backup` is SQLite-only: it does not capture job log files, configuration, or the local
+token. If you need a complete offline backup, stop the daemon and wait for it to exit, then back up its data and
+config directories (including any separately configured paths), with private access controls. Upgrades that change the
+database schema copy `hydra.db` to `hydra.db.pre-vN.bak` first.
+
+`lite daemon start` / `stop` wait by default; set the CLI's `--timeout` before the subcommand, or use `--no-wait`
+if a service manager supervises readiness and exit. On a custom location, pass the same port and data directory to
+both commands. The stopped daemon will no longer answer the API; wait for process exit before replacing files.
 
 **Uninstall:** `hydra-ctl lite service remove`, then `uv tool uninstall hydra-jobs`; delete the data directory
 (`hydra-ctl lite config path` shows it) if you also want the history gone.
+
+## Optional: connect a local MCP client
+
+[Hydra Lite's MCP sidecar](mcp.md) lets a local agent inspect health, run status, recent history,
+and queue pressure. It is a separate optional install, defaults to read-only, and can optionally prepare job changes
+for separate interactive approval. It does not expose job execution.
 
 ## Troubleshooting
 

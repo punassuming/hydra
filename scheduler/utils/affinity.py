@@ -1,5 +1,7 @@
 from typing import Dict, List
 
+from hydra_common.execution_mode import SANDBOX_CAPABILITY, SANDBOX_ONLY_CAPABILITY, SANDBOXED, TRUSTED
+
 
 def user_allowed(job_user: str, allowed_users: List[str]) -> bool:
     return not allowed_users or job_user in allowed_users
@@ -64,6 +66,13 @@ def normalize_affinity(job: Dict) -> Dict:
 
 
 def passes_affinity(job: Dict, worker: Dict) -> bool:
+    mode = job.get("execution_mode", TRUSTED)
+    advertised = {c.lower() for c in worker.get("capabilities", [])}
+    if mode == SANDBOXED:
+        if SANDBOX_CAPABILITY not in advertised:
+            return False
+    elif mode != TRUSTED or SANDBOX_ONLY_CAPABILITY in advertised:
+        return False
     affinity = job.get("affinity", {})
     executor = job.get("executor", {})
     # If job requires impersonation, only allow Linux/macOS workers

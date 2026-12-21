@@ -25,6 +25,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Optional
 
+from hydra_common.execution_mode import TRUSTED
+
 from .logging import setup_logging
 
 log = setup_logging("scheduler.run_queue")
@@ -150,6 +152,7 @@ def build_run_doc(
         "job_id": job["_id"],
         "user": job.get("user", ""),
         "domain": domain or job.get("domain", "prod"),
+        "execution_mode": job.get("execution_mode", TRUSTED),
         "status": PENDING,
         "priority": job_priority(job),
         "enqueued_ts": to_datetime(enqueued_ts) or now,
@@ -222,7 +225,14 @@ def claim_run(db, run_id: str, worker_id: str) -> Optional[dict]:
 
     return db.job_runs.find_one_and_update(
         {"_id": run_id, "status": PENDING},
-        {"$set": {"status": DISPATCHED, "worker_id": worker_id, "dispatched_ts": datetime.now(timezone.utc)}},
+        {
+            "$set": {
+                "status": DISPATCHED,
+                "worker_id": worker_id,
+                "dispatched_ts": datetime.now(timezone.utc),
+                "dispatch_generation": uuid.uuid4().hex,
+            }
+        },
         return_document=ReturnDocument.AFTER,
     )
 
@@ -235,6 +245,7 @@ def return_to_pending(r, db, run_id: str, reason: str, *, from_states: Iterable[
         {"_id": run_id, "status": {"$in": list(from_states)}},
         {
             "$set": {"status": PENDING, "worker_id": None, "dispatched_ts": None, "requeue_reason": reason},
+            "$unset": {"dispatch_generation": ""},
         },
         return_document=ReturnDocument.AFTER,
     )

@@ -20,14 +20,23 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-verify.yml
+    with:
+      candidate: ${{ format('refs/tags/{0}', inputs.tag) }}
+
   wheel:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -45,6 +54,11 @@ jobs:
               assert needed in names, f"{needed} is missing from {wheel}"
           print("ok:", wheel)
           PY
+      - name: Smoke test the exact lean wheel before upload
+        env:
+          HYDRA_SMOKE_WHEEL: ${{ github.workspace }}/dist
+        run: uv run --frozen python scripts/lite_install_smoke.py
+
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

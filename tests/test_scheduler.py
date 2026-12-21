@@ -137,21 +137,29 @@ def test_build_dependency_graph_includes_missing_dependency_node():
 
 
 def test_list_online_workers_recovers_expected_token_hash_from_persistence():
-    import time
     from unittest.mock import MagicMock, patch
 
     from scheduler.scheduler import list_online_workers
+    from scheduler.utils.worker_event_identity import EXPECTED_WORKER_PROTOCOL_VERSION
 
     mock_r = MagicMock()
-    mock_r.scan_iter.return_value = ["workers:prod:worker-a"]
-    mock_r.hgetall.return_value = {
+    mock_r.zrangebyscore.return_value = ["worker-a", "gone", "wrong", "old", "full"]
+    batch = mock_r.pipeline.return_value.__enter__.return_value
+    meta = {
         "os": "linux",
         "max_concurrency": "2",
         "current_running": "0",
         "state": "online",
+        "worker_protocol_version": EXPECTED_WORKER_PROTOCOL_VERSION,
         "domain_token_hash": "persisted-hash",
     }
-    mock_r.zscore.return_value = time.time()
+    batch.execute.return_value = [
+        meta, 1,
+        {}, 0,
+        {**meta, "domain_token_hash": "other-hash"}, 0,
+        {**meta, "worker_protocol_version": "1.1"}, 0,
+        meta, 2,
+    ]
 
     with patch("scheduler.scheduler.get_redis", return_value=mock_r), patch(
         "scheduler.scheduler.get_domain_token_hash", return_value="persisted-hash"
@@ -159,6 +167,21 @@ def test_list_online_workers_recovers_expected_token_hash_from_persistence():
         workers = list_online_workers(ttl_seconds=10, domain="prod")
 
     assert [w["worker_id"] for w in workers] == ["worker-a"]
+    assert (workers[0]["current_running"], workers[0]["reported_running"], workers[0]["queued"]) == (1, 0, 1)
+    mock_r.zrangebyscore.assert_called_once()
+    mock_r.pipeline.assert_called_once_with(transaction=False)
+    mock_r.scan_iter.assert_not_called()
+    assert batch.hgetall.call_count == batch.llen.call_count == 5
+
+
+def test_dispatch_domain_order_rotates_and_handles_removals():
+    from scheduler.scheduler import _dispatch_domain_order
+
+    assert _dispatch_domain_order({"b", "a", "c"}, None) == ["a", "b", "c"]
+    assert _dispatch_domain_order({"b", "a", "c"}, "b") == ["c", "a", "b"]
+    assert _dispatch_domain_order({"a", "c"}, "b") == ["a", "c"]
+    assert _dispatch_domain_order(set(), None) == ["prod"]
+
 
 
 def test_source_config_model_fields():

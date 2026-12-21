@@ -149,13 +149,15 @@ class _Hook(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def test_failure_webhook_fires_only_after_retries_are_exhausted(env):
+def test_failure_webhook_fires_only_after_retries_are_exhausted(env, monkeypatch):
     store, logs, life = env
     _Hook.bodies.clear()
     srv = http.server.HTTPServer(("127.0.0.1", 0), _Hook)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        url = f"http://127.0.0.1:{srv.server_port}/hook"
+        origin = f"http://127.0.0.1:{srv.server_port}"
+        monkeypatch.setenv("HYDRA_WEBHOOK_ALLOWED_ORIGINS", origin)
+        url = origin + "/hook"
         job = mkjob(store, max_retries=1, on_failure_webhooks=[url], schedule={"mode": "cron", "cron": "0 0 1 1 *"})
         first = store.enqueue_run(job["_id"])
         fail(store, life, first)
@@ -173,7 +175,7 @@ def test_failure_webhook_fires_only_after_retries_are_exhausted(env):
         deadline = time.time() + 5
         while not _Hook.bodies and time.time() < deadline:
             time.sleep(0.05)
-        assert _Hook.bodies and _Hook.bodies[0]["job_id"] == job["_id"] and "kaboom" in _Hook.bodies[0]["error_message"]
+        assert _Hook.bodies and _Hook.bodies[0]["job_id"] == job["_id"] and _Hook.bodies[0]["error_message"] == ""
     finally:
         srv.shutdown()
 

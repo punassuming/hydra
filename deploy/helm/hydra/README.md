@@ -380,3 +380,80 @@ intentional — StatefulSet PVCs survive by default so an accidental
 ```bash
 kubectl delete pvc -n hydra -l app.kubernetes.io/instance=hydra
 ```
+
+## Shared-cluster deployment checklist
+
+The chart enables inbound NetworkPolicies on bundled Redis and MongoDB. Redis
+accepts this release's scheduler, orchestrator and worker pools; MongoDB
+accepts only the scheduler and orchestrator. With `authProxy.enabled: true`,
+direct scheduler ingress is suppressed even if `ingress.scheduler.enabled` is
+true, and the API Service must be ClusterIP. The scheduler accepts the same
+release's proxy and domain seed by default. If Prometheus or KEDA needs direct
+access in proxy mode, list only your trusted monitoring pod/namespace selectors
+in `networkPolicy.schedulerExtraIngress`. NetworkPolicy needs a CNI that
+enforces it, rules are additive, and users who can create privileged pods or
+port-forward are outside this protection. Test from both allowed and
+disallowed peer pods before trusting proxy audit attribution.
+
+For production worker pools and outbound webhooks, use deployment egress
+policy. `networkPolicy.workerEgress` accepts standard egress rules
+(`null` leaves existing policy alone; an empty list denies all worker egress).
+Allow the selected Redis endpoint, cluster DNS and the specific job
+destinations only. Set separate policy for scheduler/provider/notification
+egress as appropriate. Do not mistake per-run working directories or
+non-root containers for an untrusted-job sandbox.
+
+### Stable credentials for Helm template/GitOps
+
+Helm's default generated credentials are suitable only where the chart can
+`lookup` the live Secret every upgrade. Template-only GitOps must set a stable,
+externally managed Secret name:
+
+```yaml
+secrets:
+  requireExisting: true
+  existingSecret: hydra-managed
+```
+
+Provision that Secret in the release namespace first. Include `ADMIN_TOKEN`,
+`CREDENTIAL_ENCRYPTION_KEY`, `SEED_DOMAIN` (matching the configured default),
+`SEED_DOMAIN_TOKEN`, `SEED_DOMAIN_REDIS_PASSWORD`, and, when enabled,
+`HYDRA_METRICS_TOKEN`. Include `REDIS_PASSWORD` for the bundled authenticated
+Redis. Use `MONGO_URL` where a separate application URI reference is not
+configured. For other layouts, use the same required connection keys shown by
+the chart's Secret or the external datastore Secret references. An externally
+managed Secret is never created or deleted by this chart. Keep its keys
+stable during deployments and back it up securely, especially before moving
+a running installation to this mode. Credentials do not rotate safely just
+because a new ciphertext or Secret version was applied.
+
+### Least-privilege MongoDB and supported image
+
+The short demo install configures one root Mongo account. **Do not use that
+account as the scheduler identity in a shared or production cluster.** Use a
+supported external MongoDB and a database-scoped application URI Secret, or
+provision and test a separate application user for the bundled instance:
+
+```yaml
+mongodb:
+  auth:
+    enabled: true
+    rootExistingSecret: hydra-mongo-root
+    appUriSecret: hydra-mongo-app
+    appUriSecretKey: mongo-url
+```
+
+The root Secret has `MONGO_ROOT_USERNAME` and `MONGO_ROOT_PASSWORD`; never
+share it with the scheduler. The application Secret stores a `mongodb` URI
+authenticating as an account limited to the configured Hydra database with
+permissions to read, write and build its indexes. Provision that account
+before the scheduler rollout (bootstrap the database first if using a new
+volume). On an existing volume the bootstrap root Secret must match the
+already-initialized user. Use your normal secured database provisioning process.
+
+The default new image is MongoDB `7.0.50`. Before an upgrade from the previous
+6.0 default, leave `mongodb.image.tag` pinned to the currently running
+version until you have a tested backup, migration and rollback plan. Upgrade
+one major version at a time and verify the feature compatibility version
+using [MongoDB's standalone upgrade guide](https://www.mongodb.com/docs/v7.0/release-notes/7.0-upgrade-standalone/).
+The chart does not edit feature compatibility or perform data migration.

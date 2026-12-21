@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HEAVY = ["redis", "pymongo", "openai", "google.genai", "cryptography", "sqlalchemy", "sse_starlette", "dotenv"]
+HEAVY = ["mcp", "redis", "pymongo", "openai", "google.genai", "cryptography", "sqlalchemy", "sse_starlette", "dotenv"]
 
 
 def run(cmd, **kw):

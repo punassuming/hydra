@@ -140,7 +140,8 @@ Workers (`docker-compose.worker.yml` and friends) run as a dedicated
 non-root user with a read-only root filesystem (writes only under `/tmp` or
 `HYDRA_TEMP_DIR`). For backup/restore, live-deployment verification, and
 worker-boundary checks beyond what compose itself provides, see
-[`deploy/compose/README.md`](deploy/compose/README.md).
+[`deploy/compose/README.md`](deploy/compose/README.md). See the
+[operator trust boundaries](docs/operator-trust-boundaries.md) for coordinated worker upgrades, webhook allowlists, and optional AI log export.
 
 ---
 
@@ -260,8 +261,8 @@ through git's environment only, so it never lands in the checkout or in a run's 
 
 | Variable | Default | Description |
 |---|---|---|
-| `WORKER_JOB_ENV` | `scrub` | `scrub`: everything but Hydra's credentials. `minimal`: only `PATH`, `HOME`, locale, temp dirs, proxies and the Windows system variables. `inherit`: everything (only where every job author may hold the worker's credentials) |
-| `WORKER_JOB_ENV_PASSTHROUGH` | empty | Comma-separated names to keep in any mode |
+| `WORKER_JOB_ENV` | `minimal` | `scrub`: trusted compatibility mode; everything but Hydra's credentials. `minimal`: only `PATH`, `HOME`, locale, temp dirs, proxies and the Windows system variables. `inherit`: everything (only where every job author may hold the worker's credentials) |
+| `WORKER_JOB_ENV_PASSTHROUGH` | empty | Comma-separated non-Hydra names to pass through |
 | `WORKER_WORKSPACE_ISOLATION` | `copy` | `copy`: each run gets its own copy of a cached source workspace, removed after the run. `shared`: runs use the cache entry itself (pre-0.6 behaviour), for very large sources |
 
 Both workers and the lite daemon apply these. Private git sources need git 2.31 or newer.

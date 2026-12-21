@@ -4,23 +4,26 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import time
 from contextlib import asynccontextmanager
 from importlib import resources
-from typing import Any, Dict, Optional
+from typing import Annotated, Any, Dict, Optional
 
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 
+from hydra_common.execution_mode import SANDBOXED, TRUSTED
 from scheduler.models.run_params import RunJobRequest
 from scheduler.models.worker_info import WORKER_STATES
 
 from .. import __version__
 from ..jobs import JobValidationError, build_job, merge_update, to_api, validate_payload, with_schedule_enabled
+from ..observability import RecentRuns, RunSummary
 from ..serialize import run_to_api, worker_to_api
 from ..store import DuplicateJobName, NotFound
-from ..store.store import TERMINAL_STATUSES
+from ..store.store import TERMINAL_STATUSES, JobInPipeline, JobRemovalBlocked, JobRevisionConflict
 from .internal import register_internal
 from .pipelines_api import register_pipelines
 from .runtime import Daemon
@@ -87,9 +90,20 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
         lifecycle.wake.set()
         return run
 
+    def check_sandbox_dependencies(doc: dict) -> None:
+        for source_id in doc.get("depends_on") or []:
+            try:
+                source = store.get_job(source_id)
+            except NotFound:
+                continue  # existing policy permits forward references
+            if source.get("execution_mode") == SANDBOXED:
+                raise JobValidationError(["sandboxed jobs cannot be dependency sources"])
+
     def build_or_422(payload: dict) -> dict:
         try:
-            return build_job(payload)
+            doc = build_job(payload)
+            check_sandbox_dependencies(doc)
+            return doc
         except ValidationError as exc:
             raise HTTPException(422, json.loads(exc.json())) from exc
         except JobValidationError as exc:
@@ -137,7 +151,12 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
     @app.post("/jobs/validate")
     def validate_new(payload: Dict[str, Any] = Body(...)):
         try:
-            return validate_payload(payload)
+            result = validate_payload(payload)
+            if result["valid"]:
+                check_sandbox_dependencies(payload)
+            return result
+        except JobValidationError as exc:
+            return {"valid": False, "errors": exc.errors, "next_run_at": None}
         except ValidationError as exc:
             return {
                 "valid": False,
@@ -152,7 +171,7 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
             job = store.create_job(doc, changed_by="api")
         except DuplicateJobName:
             raise HTTPException(409, f"a job named {doc['name']!r} already exists") from None
-        if job["schedule"]["mode"] == "immediate" and not job.get("depends_on"):
+        if job["schedule"]["mode"] == "immediate" and not job.get("depends_on") and job.get("execution_mode") != SANDBOXED:
             queue_run(job, "immediate_submit")
         return to_api(job)
 
@@ -160,27 +179,65 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
     def get_job(job_id: str):
         return to_api(job_or_404(job_id))
 
+    @app.get("/jobs/{job_id}/review")
+    def get_job_review(job_id: str):
+        try:
+            job, impact = store.get_job_for_review(job_id)
+        except NotFound:
+            raise HTTPException(404, "job not found") from None
+        schedule = {key: value for key, value in (job.get("schedule") or {}).items() if key != "next_run_at"}
+        return {
+            "job_id": job_id,
+            "name": job["name"],
+            "schedule": schedule,
+            "execution_mode": job.get("execution_mode", TRUSTED),
+            **impact,
+        }
+
+    def expected_job_version(if_match: str | None) -> int | None:
+        if if_match is None:
+            return None
+        if len(if_match) < 3 or len(if_match) > 18 or not if_match.startswith('"') or not if_match.endswith('"'):
+            raise HTTPException(400, "If-Match must contain a quoted job revision")
+        digits = if_match[1:-1]
+        if not digits.isascii() or not digits.isdecimal() or int(digits) == 0:
+            raise HTTPException(400, "If-Match must contain a quoted job revision")
+        return int(digits)
+
     @app.put("/jobs/{job_id}")
-    def update_job(job_id: str, patch: Dict[str, Any] = Body(...)):
+    def update_job(job_id: str, patch: Dict[str, Any] = Body(...), if_match: str | None = Header(None)):
+        revision = expected_job_version(if_match)
         existing = job_or_404(job_id)
         try:
             doc = merge_update(existing, patch)
+            check_sandbox_dependencies(doc)
         except ValidationError as exc:
             raise HTTPException(422, json.loads(exc.json())) from exc
         except JobValidationError as exc:
             raise HTTPException(422, exc.errors) from exc
         try:
-            return to_api(store.update_job(job_id, doc, changed_by="api"))
+            return to_api(store.update_job(job_id, doc, changed_by="api", expected_version=revision))
         except DuplicateJobName:
             raise HTTPException(409, "a job with that name already exists") from None
+        except JobRevisionConflict:
+            raise HTTPException(412, "job revision changed") from None
+        except NotFound:
+            raise HTTPException(404, "job not found") from None
 
     @app.delete("/jobs/{job_id}")
-    def delete_job(job_id: str):
-        job_or_404(job_id)
-        used_by = store.pipelines_using_job(job_id)
-        if used_by:
-            raise HTTPException(409, f"job is a task of pipeline(s) {', '.join(used_by)}; remove it from them first")
-        store.delete_job(job_id)
+    def delete_job(job_id: str, if_match: str | None = Header(None)):
+        revision = expected_job_version(if_match)
+        try:
+            store.delete_job(job_id, expected_version=revision)
+        except JobInPipeline as exc:
+            detail = f"job is a task of pipeline(s) {', '.join(exc.names)}; remove it from them first"
+            raise HTTPException(409, detail) from None
+        except JobRemovalBlocked:
+            raise HTTPException(409, "job has active work or dependent jobs; wait or remove those references first") from None
+        except JobRevisionConflict:
+            raise HTTPException(412, "job revision changed") from None
+        except NotFound:
+            raise HTTPException(404, "job not found") from None
         return {"job_id": job_id, "deleted": True}
 
     @app.post("/jobs/{job_id}/validate")
@@ -191,6 +248,8 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
     @app.post("/jobs/{job_id}/run")
     def run_now(job_id: str, body: RunJobRequest = Body(default=RunJobRequest())):
         job = job_or_404(job_id)
+        if job.get("execution_mode") == SANDBOXED and body.params:
+            raise HTTPException(422, "sandboxed jobs do not accept runtime parameters")
         run = queue_run(job, "manual", body.params or None)
         return {"job_id": job_id, "queued": True, "run_id": run["id"]}
 
@@ -234,6 +293,14 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
     def get_run(run_id: str):
         run = run_or_404(run_id)
         return run_to_api(run, job_for(run), logs)
+
+    @app.get("/runs/{run_id}/summary")
+    def get_run_summary(run_id: str) -> RunSummary:
+        # Unlike get_run, do not open log files or serialize parameters.
+        try:
+            return RunSummary.from_store(store.get_run_summary(run_id))
+        except NotFound:
+            raise HTTPException(404, "run not found") from None
 
     @app.get("/runs/{run_id}/logs")
     def run_logs(run_id: str, out_offset: int = 0, err_offset: int = 0):
@@ -384,6 +451,10 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
     def overview_statistics():
         return {"jobs": store.count_jobs(), "runs_by_status": store.count_by_status()}
 
+    @app.get("/overview/recent-runs")
+    def recent_run_summaries(limit: Annotated[int, Query(ge=1, le=50)] = 10) -> RecentRuns:
+        return RecentRuns(runs=[RunSummary.from_store(run) for run in store.recent_run_summaries(limit)])
+
     @app.get("/overview/queue")
     def overview_queue(pending_limit: int = 50, upcoming_limit: int = 50):
         pending = store.list_runs(status="pending", limit=pending_limit)
@@ -410,6 +481,7 @@ def create_app(daemon: Daemon, manage_lifecycle: bool = True) -> FastAPI:
     def system_status():
         return {
             "edition": "lite",
+            "pid": os.getpid() if getattr(app.state, "server", None) is not None else None,
             "version": __version__,
             "workers": len(store.list_workers()),
             "running": store.count_runs("running"),

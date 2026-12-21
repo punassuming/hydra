@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -6,6 +7,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel
 from pymongo.errors import DuplicateKeyError
+
+from hydra_common.execution_mode import SANDBOXED
 
 from ..event_bus import event_bus
 from ..models.job_definition import (
@@ -30,6 +33,8 @@ from ..utils.job_secrets import (  # noqa: F401 - MASKED_SECRET re-exported
 )
 from ..utils.job_validation import unsupported_field_errors, validate_job_definition
 from ..utils.schedule import initialize_schedule, ticks_between
+from .collection_pages import response as page_response
+from .collection_pages import window as page_window
 
 router = APIRouter()
 
@@ -148,8 +153,8 @@ def _normalize_run_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
         normalized["_id"] = str(normalized["_id"])
     stdout = (normalized.get("stdout") or "")[:]
     stderr = (normalized.get("stderr") or "")[:]
-    normalized["stdout_tail"] = stdout[-4096:]
-    normalized["stderr_tail"] = stderr[-4096:]
+    normalized.setdefault("stdout_tail", stdout[-4096:])
+    normalized.setdefault("stderr_tail", stderr[-4096:])
     duration = None
     if normalized.get("start_ts") and normalized.get("end_ts"):
         try:
@@ -235,21 +240,31 @@ def list_jobs(request: Request):
     else:
         query = {"domain": domain}
 
-    # Add search filter
-    if search:
-        query["$or"] = [
-            {"name": {"$regex": search, "$options": "i"}},
-            {"_id": {"$regex": search, "$options": "i"}},
-        ]
+    name = request.query_params.get("name")
+    if name:
+        query["name"] = name
+    elif search:
+        if len(search) > 256:
+            raise HTTPException(400, "search must be at most 256 characters")
+        pattern = {"$regex": re.escape(search), "$options": "i"}
+        query["$or"] = [{field: pattern} for field in ("name", "_id", "user", "tags")]
 
     # Add tag filter
     if tags_param:
         tags = [t.strip() for t in tags_param.split(",") if t.strip()]
         if tags:
-            query["tags"] = {"$in": tags}
+            query["tags"] = {"$all" if request.query_params.get("all_tags") == "true" else "$in": tags}
 
-    docs = list(db.job_definitions.find(query).sort("created_at", -1))
-    return [_sanitize_job_response(JobDefinition.model_validate(doc)) for doc in docs]
+    docs, paged, cursor = page_window(db.job_definitions, request, query, "created_at")
+    return page_response([_sanitize_job_response(JobDefinition.model_validate(doc)) for doc in docs], paged, cursor)
+
+
+def _sandbox_dependency_errors(db, job: JobDefinition) -> list[str]:
+    if job.depends_on and db.job_definitions.find_one(
+        {"_id": {"$in": job.depends_on}, "domain": job.domain, "execution_mode": SANDBOXED}, {"_id": 1}
+    ):
+        return ["sandboxed jobs cannot be dependency sources"]
+    return []
 
 
 @router.post("/jobs/", response_model=JobDefinition)
@@ -263,15 +278,16 @@ def submit_job(job: JobCreate, request: Request):
         raise HTTPException(status_code=422, detail=unsupported)
     job_def = JobDefinition(**payload)
     validation = _validate_job_definition(job_def)
-    if not validation.valid:
-        raise HTTPException(status_code=422, detail=validation.errors)
+    errors = [*validation.errors, *_sandbox_dependency_errors(db, job_def)]
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
     job_def = _attach_schedule(job_def, force=True)
     _insert_job_definition(db, job_def)
     # A job with depends_on waits for its upstream(s) to succeed (see
     # run_events._trigger_dependents); the UI's "dependency" mode submits as
     # mode=immediate, so don't also run it once at creation. It can still be
     # started manually with POST /jobs/{id}/run.
-    if job_def.schedule.mode == "immediate" and not job_def.depends_on:
+    if job_def.schedule.mode == "immediate" and not job_def.depends_on and job_def.execution_mode != SANDBOXED:
         _enqueue_job(
             job_def.id,
             reason="immediate_submit",
@@ -306,7 +322,13 @@ def get_job(job_id: str, request: Request):
     return _sanitize_job_response(JobDefinition.model_validate(doc))
 
 
-@router.get("/jobs/{job_id}/runs", response_model=List[JobRun])
+class JobRunPage(BaseModel):
+    items: list[JobRun]
+    next_cursor: str | None
+    has_more: bool
+
+
+@router.get("/jobs/{job_id}/runs", response_model=list[JobRun] | JobRunPage)
 def get_job_runs(job_id: str, request: Request):
     db = get_db()
     job = db.job_definitions.find_one({"_id": job_id})
@@ -317,9 +339,18 @@ def get_job_runs(job_id: str, request: Request):
     is_admin = getattr(request.state, "is_admin", False)
     if not is_admin and job.get("domain", "prod") != domain:
         raise HTTPException(status_code=403, detail="forbidden")
-    domain_filter = None if (is_admin and not force_domain) else (force_domain or domain)
-    runs = _fetch_job_runs(job_id, domain_filter=domain_filter)
-    return [JobRun.model_validate(r) for r in runs]
+    query = {"job_id": job_id}
+    if not is_admin or force_domain:
+        query["domain"] = force_domain if is_admin else domain
+    summary = request.query_params.get("summary", "").lower() == "true"
+    include_logs = not summary and request.query_params.get("include_logs", "").lower() == "true"
+    projection = None if include_logs else _RUN_SUMMARY_PROJECTION if summary else _RUN_TAILS_PROJECTION
+    runs, paged, cursor = page_window(
+        db.job_runs, request, query, "start_ts", projection,
+        legacy_limit=20 if include_logs else 100,
+        page_limit=20 if include_logs else 200,
+    )
+    return page_response([JobRun.model_validate(_normalize_run_doc(run)) for run in runs], paged, cursor)
 
 
 @router.put("/jobs/{job_id}", response_model=JobDefinition)
@@ -351,8 +382,9 @@ def update_job(job_id: str, updates: JobUpdate, request: Request):
     merged["updated_at"] = datetime.now(timezone.utc)
     job_def = JobDefinition.model_validate(merged)
     validation = _validate_job_definition(job_def)
-    if not validation.valid:
-        raise HTTPException(status_code=422, detail=validation.errors)
+    errors = [*validation.errors, *_sandbox_dependency_errors(db, job_def)]
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
     job_def = _attach_schedule(job_def, force="schedule" in update_doc)
     _replace_job_definition(db, job_id, job_def)
     _record_job_version(db, job_id, existing, job_def, domain=job_def.domain, is_admin=is_admin, user=request_user(request))
@@ -459,7 +491,10 @@ def validate_job(job_id: str, request: Request):
     if not is_admin and doc.get("domain", "prod") != domain:
         raise HTTPException(status_code=403, detail="forbidden")
     job_def = JobDefinition.model_validate(doc)
-    return _validate_job_definition(job_def)
+    result = _validate_job_definition(job_def)
+    if errors := _sandbox_dependency_errors(db, job_def):
+        return result.model_copy(update={"valid": False, "errors": [*result.errors, *errors]})
+    return result
 
 
 @router.post("/jobs/validate", response_model=JobValidationResult)
@@ -469,9 +504,11 @@ def validate_payload(job: JobCreate, request: Request):
     payload["domain"] = domain
     job_def = JobDefinition(**payload)
     result = _validate_job_definition(job_def)
-    unsupported = unsupported_field_errors(payload)
-    if unsupported:
-        result = result.model_copy(update={"valid": False, "errors": [*result.errors, *unsupported]})
+    additional = unsupported_field_errors(payload)
+    if job_def.depends_on:
+        additional += _sandbox_dependency_errors(get_db(), job_def)
+    if additional:
+        result = result.model_copy(update={"valid": False, "errors": [*result.errors, *additional]})
     return result
 
 
@@ -485,6 +522,8 @@ def run_job_now(job_id: str, request: Request, body: RunJobRequest = Body(defaul
     is_admin = getattr(request.state, "is_admin", False)
     if not is_admin and doc.get("domain", "prod") != domain:
         raise HTTPException(status_code=403, detail="forbidden")
+    if doc.get("execution_mode") == SANDBOXED and body.params:
+        raise HTTPException(422, "sandboxed jobs do not accept runtime parameters")
     priority = doc.get("priority", 5)
     run_id = _enqueue_job(
         job_id,
@@ -526,6 +565,9 @@ def backfill_job(job_id: str, body: BackfillRequest, request: Request):
     is_admin = getattr(request.state, "is_admin", False)
     if not is_admin and doc.get("domain", "prod") != domain:
         raise HTTPException(status_code=403, detail="forbidden")
+
+    if doc.get("execution_mode") == SANDBOXED:
+        raise HTTPException(422, "sandboxed jobs do not support backfill")
 
     try:
         start_dt = date.fromisoformat(body.start_date.strip()[:10])
@@ -641,8 +683,9 @@ def run_adhoc_job(job: JobCreate, request: Request):
         raise HTTPException(status_code=422, detail=unsupported)
     job_def = JobDefinition(**job_dict)
     validation = _validate_job_definition(job_def)
-    if not validation.valid:
-        raise HTTPException(status_code=422, detail=validation.errors)
+    errors = [*validation.errors, *_sandbox_dependency_errors(db, job_def)]
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
     job_def = _attach_schedule(job_def, force=True)
     _insert_job_definition(db, job_def)
     _enqueue_job(
@@ -656,64 +699,115 @@ def run_adhoc_job(job: JobCreate, request: Request):
     return _sanitize_job_response(job_def)
 
 
+# Lists should never carry job stdout/stderr or arbitrary input parameters unless requested
+# from the exact run endpoint. Keep the small metadata used by the dashboard.
+_RUN_SUMMARY_FIELDS = (
+    "domain", "job_id", "user", "worker_id", "start_ts", "scheduled_ts", "end_ts",
+    "status", "returncode", "slot", "attempt", "retry_attempt", "duration",
+    "queue_latency_ms", "completion_reason", "executor_type", "bypass_concurrency",
+)
+_RUN_SUMMARY_PROJECTION = {
+    key: 1 for key in (
+        *_RUN_SUMMARY_FIELDS, "enqueued_ts", "dispatched_ts", "enqueue_reason",
+        "execution_date", "retry_of", "retries_remaining", "schedule_tick", "schedule_mode",
+        "pipeline_id", "pipeline_run_id", "pipeline_task", "requested_by", "sla_miss_alerted",
+        "output_truncated",
+    )
+}
+
+
+def _tail_projection(key: str) -> dict:
+    text = {"$ifNull": [f"${key}", ""]}
+    return {"$substrCP": [text, {"$max": [0, {"$subtract": [{"$strLenCP": text}, 4096]}]}, 4096]}
+
+
+_RUN_TAILS_PROJECTION = {
+    **_RUN_SUMMARY_PROJECTION,
+    "stdout_tail": _tail_projection("stdout"),
+    "stderr_tail": _tail_projection("stderr"),
+}
+
+
 @router.get("/overview/jobs")
 def jobs_overview(request: Request):
     db = get_db()
     domain = getattr(request.state, "domain", "prod")
     is_admin = getattr(request.state, "is_admin", False)
     force_domain = request.query_params.get("domain")
-    if is_admin and force_domain:
-        query = {"domain": force_domain}
-    elif is_admin:
-        query = {}
-    else:
-        query = {"domain": domain}
-    job_docs = list(db.job_definitions.find(query))
+    query = ({"domain": force_domain} if force_domain else {}) if is_admin else {"domain": domain}
+    search = request.query_params.get("search")
+    if search:
+        if len(search) > 256:
+            raise HTTPException(400, "search must be at most 256 characters")
+        pattern = {"$regex": re.escape(search), "$options": "i"}
+        query["$or"] = [{field: pattern} for field in ("name", "_id", "schedule.mode", "tags")]
+    job_docs, paged, cursor = page_window(
+        db.job_definitions,
+        request,
+        query,
+        "created_at",
+        {"name": 1, "schedule.mode": 1, "tags": 1, "domain": 1, "created_at": 1},
+        legacy_limit=200,
+    )
+    if not job_docs:
+        return page_response([], paged, cursor)
+
+    pairs = [{"job_id": job["_id"], "domain": job.get("domain", "prod")} for job in job_docs]
+    # One aggregation per catalog window. Mongo retains at most 12 recent metadata
+    # rows, 10 completed durations, and one failure per job. Do not pull log text.
+    aggregates = db.job_runs.aggregate([
+        {"$match": {"$or": pairs}},
+        {"$project": _RUN_SUMMARY_PROJECTION},
+        {"$set": {
+            "_has_duration": {"$and": [
+                {"$in": ["$status", ["success", "failed"]]},
+                {"$isNumber": "$duration"},
+            ]},
+            "_is_failure": {"$eq": ["$status", "failed"]},
+        }},
+        {"$group": {
+            "_id": "$job_id",
+            "total_runs": {"$sum": 1},
+            **{
+                label: {"$sum": {"$cond": [{"$eq": ["$status", status]}, 1, 0]}}
+                for label, status in (
+                    ("success_runs", "success"), ("failed_runs", "failed"), ("queued_runs", run_queue.PENDING)
+                )
+            },
+            "recent_runs": {"$topN": {
+                "n": 12, "sortBy": {"start_ts": -1, "_id": -1},
+                "output": {key: f"${key}" for key in ("_id", *_RUN_SUMMARY_FIELDS)},
+            }},
+            "durations": {"$topN": {
+                "n": 10, "sortBy": {"_has_duration": -1, "start_ts": -1, "_id": -1},
+                "output": {"$cond": ["$_has_duration", "$duration", None]},
+            }},
+            "last_failure_reason": {"$top": {
+                "sortBy": {"_is_failure": -1, "start_ts": -1, "_id": -1},
+                "output": {"$cond": ["$_is_failure", "$completion_reason", None]},
+            }},
+        }},
+    ])
+    by_id = {row["_id"]: row for row in aggregates}
     overview = []
     for job in job_docs:
-        job_id = job["_id"]
-        total_runs = db.job_runs.count_documents({"job_id": job_id})
-        success_runs = db.job_runs.count_documents({"job_id": job_id, "status": "success"})
-        failed_runs = db.job_runs.count_documents({"job_id": job_id, "status": "failed"})
-        queued = db.job_runs.count_documents({"job_id": job_id, "status": run_queue.PENDING})
-        recent_runs_cursor = db.job_runs.find({"job_id": job_id}).sort("start_ts", -1).limit(12)
-        recent_runs = [_normalize_run_doc(run) for run in recent_runs_cursor]
-        last_run_doc = recent_runs[0] if recent_runs else None
-
-        # Calculate average duration from successful runs
-        avg_duration = None
-        completed_runs = list(
-            db.job_runs.find({"job_id": job_id, "status": {"$in": ["success", "failed"]}, "duration": {"$ne": None}}).limit(10)
-        )
-        if completed_runs:
-            durations = [run.get("duration", 0) for run in completed_runs if run.get("duration") is not None]
-            if durations:
-                avg_duration = sum(durations) / len(durations)
-
-        # Get last failure reason
-        last_failure_reason = None
-        if failed_runs > 0:
-            last_failed = db.job_runs.find_one({"job_id": job_id, "status": "failed"}, sort=[("start_ts", -1)])
-            if last_failed:
-                last_failure_reason = last_failed.get("completion_reason")
-
-        overview.append(
-            {
-                "job_id": job_id,
-                "name": job.get("name", ""),
-                "schedule_mode": (job.get("schedule") or {}).get("mode", "immediate"),
-                "tags": job.get("tags", []),
-                "total_runs": total_runs,
-                "success_runs": success_runs,
-                "failed_runs": failed_runs,
-                "queued_runs": queued,
-                "last_run": last_run_doc,
-                "recent_runs": recent_runs,
-                "avg_duration_seconds": avg_duration,
-                "last_failure_reason": last_failure_reason,
-            }
-        )
-    return overview
+        stats = by_id.get(job["_id"], {})
+        durations = [x for x in stats.get("durations", []) if x is not None]
+        recent_runs = [_normalize_run_doc(run) for run in stats.get("recent_runs", [])]
+        overview.append({
+            "job_id": job["_id"],
+            "name": job.get("name", ""),
+            "schedule_mode": (job.get("schedule") or {}).get("mode", "immediate"),
+            "tags": job.get("tags", []),
+            **{
+                key: stats.get(key, 0) for key in ("total_runs", "success_runs", "failed_runs", "queued_runs")
+            },
+            "last_run": recent_runs[0] if recent_runs else None,
+            "recent_runs": recent_runs,
+            "avg_duration_seconds": sum(durations) / len(durations) if durations else None,
+            "last_failure_reason": stats.get("last_failure_reason"),
+        })
+    return page_response(overview, paged, cursor)
 
 
 def _serialize_ts(value):
@@ -1107,6 +1201,24 @@ def jobs_statistics(request: Request):
         query = {"domain": domain}
 
     total_jobs = db.job_definitions.count_documents(query)
+
+    if request.query_params.get("summary", "").lower() == "true":
+        run_counts = {
+            row["_id"]: row["count"] for row in db.job_runs.aggregate([
+                {"$match": query},
+                {"$group": {"_id": "$status", "count": {"$sum": 1}}},
+            ])
+        }
+        total_runs = sum(run_counts.values())
+        success_runs = run_counts.get("success", 0)
+        return {
+            "total_jobs": total_jobs,
+            "total_runs": total_runs,
+            "success_runs": success_runs,
+            "failed_runs": run_counts.get("failed", 0),
+            "running_runs": run_counts.get("running", 0),
+            "success_rate": (success_runs / total_runs * 100) if total_runs else 0,
+        }
 
     # Count jobs by schedule mode
     cron_jobs = db.job_definitions.count_documents({**query, "schedule.mode": "cron"})

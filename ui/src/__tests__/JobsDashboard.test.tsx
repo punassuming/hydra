@@ -7,7 +7,7 @@ const mockOverview = vi.fn();
 const mockHistory = vi.fn();
 
 vi.mock("../api/jobs", () => ({
-  fetchJobOverview: () => mockOverview(),
+  fetchDashboardSummary: () => mockOverview(),
   fetchHistory: () => mockHistory(),
 }));
 
@@ -22,7 +22,7 @@ describe("JobsDashboard", () => {
   });
 
   it("shows real zeros when there is genuinely nothing yet", async () => {
-    mockOverview.mockResolvedValue([]);
+    mockOverview.mockResolvedValue({ total_jobs: 0, failed_runs: 0, running_runs: 0, success_rate: 0 });
     mockHistory.mockResolvedValue({ items: [] });
     renderWithProviders(<JobsDashboard />);
     await waitFor(() => expect(screen.getByText("No failed jobs recently")).toBeInTheDocument());

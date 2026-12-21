@@ -63,8 +63,17 @@ class FakeJobDefinitions:
     def __init__(self, docs=None):
         self.docs = {d["_id"]: d for d in (docs or [])}
 
-    def find_one(self, query):
-        return self.docs.get(query.get("_id"))
+    def find_one(self, query, projection=None):
+        for doc in self.docs.values():
+            if not all(
+                doc.get(field) in value["$in"] if isinstance(value, dict) and "$in" in value else doc.get(field) == value
+                for field, value in query.items()
+            ):
+                continue
+            if projection is None:
+                return doc
+            return {key: value for key, value in doc.items() if projection.get(key)}
+        return None
 
     def _conflicts(self, doc, exclude_id=None):
         return any(
@@ -182,6 +191,22 @@ def test_job_with_depends_on_is_not_enqueued_at_creation():
     """The UI's "dependency" mode submits mode=immediate + depends_on; that job
     must wait for its upstream rather than also running once on creation."""
     enqueue = _submit_and_capture_enqueue({"depends_on": ["upstream-job-id"]})
+    enqueue.assert_not_called()
+
+
+def test_sandboxed_job_cannot_be_a_dependency():
+    upstream = _job_doc("upstream-job-id", name="isolated-job", domain="prod")
+    upstream["execution_mode"] = "sandboxed"
+    with patch("scheduler.api.jobs.get_db", return_value=FakeDB([upstream])), \
+         patch("scheduler.api.jobs._enqueue_job") as enqueue:
+        resp = client.post("/jobs/", json={
+            "name": "dependent",
+            "user": "tester",
+            "executor": {"type": "shell", "script": "echo hi"},
+            "depends_on": ["upstream-job-id"],
+        }, headers=_admin_headers())
+    assert resp.status_code == 422, resp.text
+    assert "sandboxed jobs cannot be dependency sources" in resp.text
     enqueue.assert_not_called()
 
 

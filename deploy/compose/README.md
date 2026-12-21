@@ -55,3 +55,29 @@ this directory if present (see `.env.example`).
   hardening (non-root UID/GID, read-only rootfs, no added capabilities, no
   mounts, `no-new-privileges`) and that it can reach Redis/Mongo but not the
   open internet.
+
+## Production exposure and MongoDB upgrade
+
+The base Compose API/UI bind to `127.0.0.1` unless you deliberately choose
+`BIND_IP`. Keep remote access behind a TLS reverse proxy and a firewall rule
+limited to the intended network. The bundled database ports are not published.
+The no-auth datastore defaults are for disposable development, not shared
+deployments. Set Redis authentication and use a separate Mongo application
+account limited to the Hydra database. Keep the root account out of
+`MONGO_URL`. Keep worker domain credentials separate from scheduler credentials.
+
+New stacks use the supported MongoDB `7.0.50` image by default. Before upgrading
+an existing MongoDB 6.0 data volume, set `MONGO_IMAGE_TAG` to the version now
+running, back up the volume, rehearse restoring it on an isolated deployment,
+and verify the server's feature compatibility version before making a
+one-major-version upgrade. Take the steps in
+[MongoDB's standalone upgrade guide](https://www.mongodb.com/docs/v7.0/release-notes/7.0-upgrade-standalone/).
+Do not point an older server at data written by a newer one, or advance feature
+compatibility before verifying the rollback plan. For a fresh deployment you
+can use a currently supported external MongoDB instead. The compatible CPU
+requirement still applies.
+
+Raw-volume backups now record the Compose Mongo and Redis image references.
+Old backups require `HYDRA_RESTORE_MONGO_IMAGE` set explicitly to a trusted
+version that wrote the backup (for example the specific 6.0 patch in use
+then). Don't use a newer default image to prove a backup can be restored.

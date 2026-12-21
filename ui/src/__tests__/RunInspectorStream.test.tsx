@@ -1,28 +1,9 @@
-import { act, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { forgetToken, setTokenForDomain } from "../api/client";
 import { RunInspector } from "../components/RunInspector";
 import { renderWithProviders } from "../test/utils";
 import type { JobRun } from "../types";
-
-type Listener = (evt: MessageEvent) => void;
-
-class FakeEventSource {
-  static instances: FakeEventSource[] = [];
-  listeners: Record<string, Listener[]> = {};
-  onmessage: Listener | null = null;
-  onerror: (() => void) | null = null;
-  constructor(public url: string) {
-    FakeEventSource.instances.push(this);
-  }
-  addEventListener(type: string, fn: Listener) {
-    (this.listeners[type] ??= []).push(fn);
-  }
-  close() {}
-  emit(type: string, data: string) {
-    const evt = { data } as MessageEvent;
-    (this.listeners[type] ?? []).forEach((fn) => fn(evt));
-  }
-}
 
 const runningRun = {
   _id: "run-1",
@@ -33,27 +14,33 @@ const runningRun = {
 } as unknown as JobRun;
 
 describe("RunInspector live log streaming", () => {
-  beforeEach(() => {
-    FakeEventSource.instances = [];
-    vi.stubGlobal("EventSource", FakeEventSource);
-  });
   afterEach(() => {
+    forgetToken();
     vi.unstubAllGlobals();
   });
 
-  it("renders chunks the server sends as named log_chunk events", async () => {
+  it("uses header authentication and renders named log events split across chunks", async () => {
+    setTokenForDomain("prod", "domain-credential");
+    const bytes = new TextEncoder().encode(
+      ": keep-alive\r\nevent: log_chunk\r\ndata: " +
+      JSON.stringify({ text: "streamed-line-from-server 📄\n", stream: "stdout" }) +
+      "\r\n\r\n",
+    );
+    const fetchMock = vi.fn(async () => new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+          controller.close();
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
     renderWithProviders(<RunInspector run={runningRun} open onClose={() => {}} />);
-
-    const source = FakeEventSource.instances[0];
-    expect(source).toBeDefined();
-    // Regression: the server emits `event: log_chunk`, which onmessage never
-    // receives, so a dedicated listener must be registered.
-    expect(source.listeners["log_chunk"]?.length).toBeGreaterThan(0);
-
-    act(() => {
-      source.emit("log_chunk", JSON.stringify({ text: "streamed-line-from-server\n", stream: "stdout" }));
-    });
-
-    expect((await screen.findAllByText(/streamed-line-from-server/)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(/streamed-line-from-server 📄/)).length).toBeGreaterThan(0);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [URL, RequestInit];
+    expect(url.pathname).toBe("/runs/run-1/stream");
+    expect(url.searchParams.has("token")).toBe(false);
+    expect(new Headers(init.headers).get("x-api-key")).toBe("domain-credential");
   });
 });

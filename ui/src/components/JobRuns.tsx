@@ -1,7 +1,7 @@
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import { Table, Typography, Space, Button } from "antd";
 import { JobRun } from "../types";
-import { fetchJobRuns } from "../api/jobs";
+import { fetchJobRunPage } from "../api/jobs";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useActiveDomain } from "../context/ActiveDomainContext";
@@ -19,11 +19,14 @@ export function JobRuns({ jobId, runs: providedRuns, loading, onKillRun }: Props
   const { domain } = useActiveDomain();
   const enabled = Boolean(jobId);
   const shouldQuery = !providedRuns && enabled;
-  const { data, isLoading } = useQuery({
-    queryKey: ["job-runs", domain, jobId],
-    queryFn: () => fetchJobRuns(jobId!),
+  const runsQuery = useInfiniteQuery({
+    queryKey: ["job-runs", domain, jobId, "pages"],
+    queryFn: ({ pageParam }) => fetchJobRunPage(jobId!, pageParam),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
     enabled: shouldQuery,
-    refetchInterval: shouldQuery ? 5000 : false,
+    // Only poll the newest page. Once inspecting older history, refetch on explicit refresh.
+    refetchInterval: (query) => shouldQuery && (query.state.data?.pages.length ?? 0) <= 1 ? 10000 : false,
   });
   const [inspectedRun, setInspectedRun] = useState<JobRun | undefined>(undefined);
 
@@ -48,7 +51,7 @@ export function JobRuns({ jobId, runs: providedRuns, loading, onKillRun }: Props
       title: "Queued (ms)",
       dataIndex: "queue_latency_ms",
       key: "queue_latency_ms",
-      render: (value?: number) => (value !== undefined ? value.toFixed(0) : "-"),
+      render: (value?: number) => (typeof value === "number" ? value.toFixed(0) : "-"),
     },
     {
       title: "Queued At",
@@ -83,8 +86,8 @@ export function JobRuns({ jobId, runs: providedRuns, loading, onKillRun }: Props
     },
   ];
 
-  const combinedRuns = (providedRuns ?? data ?? []).map((run) => ({ ...run, key: run._id }));
-  const tableLoading = typeof loading === "boolean" ? loading : isLoading;
+  const combinedRuns = (providedRuns ?? runsQuery.data?.pages.flatMap((page) => page.items) ?? []).map((run) => ({ ...run, key: run._id }));
+  const tableLoading = typeof loading === "boolean" ? loading : runsQuery.isLoading;
   const visibleColumns = columns.filter((col: any) => !col.hidden);
 
   return (
@@ -92,7 +95,17 @@ export function JobRuns({ jobId, runs: providedRuns, loading, onKillRun }: Props
       {!jobId && !providedRuns ? (
         <p>Select a job to view run history.</p>
       ) : (
-        <Table dataSource={combinedRuns} columns={visibleColumns} loading={tableLoading} pagination={{ pageSize: 10 }} size="small" />
+        <>
+          <Table dataSource={combinedRuns} columns={visibleColumns} loading={tableLoading} pagination={{ pageSize: 10 }} size="small" />
+          {shouldQuery && (runsQuery.hasNextPage || (runsQuery.data?.pages.length ?? 0) > 1) && (
+            <Space>
+              {runsQuery.hasNextPage && (
+                <Button onClick={() => runsQuery.fetchNextPage()} loading={runsQuery.isFetchingNextPage}>Load older runs</Button>
+              )}
+              <Button onClick={() => runsQuery.refetch()} loading={runsQuery.isRefetching}>Refresh runs</Button>
+            </Space>
+          )}
+        </>
       )}
       <RunInspector run={inspectedRun} open={Boolean(inspectedRun)} onClose={() => setInspectedRun(undefined)} />
     </>

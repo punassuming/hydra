@@ -12,7 +12,8 @@ _TEST_ADMIN_TOKEN = "test-admin-token-ai"
 client = TestClient(app)
 
 @pytest.fixture(autouse=True)
-def _set_admin_token():
+def _set_admin_token(monkeypatch):
+    monkeypatch.setenv("HYDRA_AI_ALLOW_LOG_EXPORT", "true")
     os.environ["ADMIN_TOKEN"] = _TEST_ADMIN_TOKEN
     yield
     os.environ.pop("ADMIN_TOKEN", None)
@@ -278,3 +279,33 @@ def test_diagnose_regression_invalid_llm_output(mock_gemini):
 
     assert response.status_code == 500
     assert "Failed to parse diagnosis" in response.json()["detail"]
+
+
+def test_analyze_requires_explicit_log_export(monkeypatch, mock_gemini):
+    monkeypatch.delenv("HYDRA_AI_ALLOW_LOG_EXPORT")
+    response = client.post(
+        "/ai/analyze_run",
+        json={"run_id": "run", "stdout": "fixture", "stderr": "", "exit_code": 1},
+        headers=_auth_headers(),
+    )
+    assert response.status_code == 403
+    mock_gemini.Client.assert_not_called()
+
+
+def test_analyze_redacts_common_credential_forms(monkeypatch, mock_gemini):
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture-provider-credential")
+    mock_gemini.Client.return_value.models.generate_content.return_value.text = "safe result"
+    response = client.post(
+        "/ai/analyze_run",
+        json={
+            "run_id": "run",
+            "stdout": "password=fixture-password\n",
+            "stderr": "https://user:fixture-uri@example.invalid\nfixture-provider-credential\n",
+            "exit_code": 1,
+        },
+        headers=_auth_headers(),
+    )
+    assert response.status_code == 200
+    sent = mock_gemini.Client.return_value.models.generate_content.call_args.kwargs["contents"]
+    assert "[redacted]" in sent
+    assert all(value not in sent for value in ("fixture-password", "fixture-uri", "fixture-provider-credential"))

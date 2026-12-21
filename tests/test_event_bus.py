@@ -1,5 +1,6 @@
 """The scheduler event bus shares events between processes through Redis (API pods and the orchestrator)."""
 
+import asyncio
 import json
 import queue
 
@@ -67,3 +68,26 @@ def test_junk_on_the_channel_is_ignored():
     for data in ("not json", json.dumps([1]), json.dumps({"origin": "x", "event": {"no": "type"}})):
         assert bus.handle_redis_message(data) is False
     assert _drain(q) == []
+
+
+
+def test_async_slow_subscriber_is_bounded_and_receives_fresh_events():
+    async def scenario():
+        bus = SchedulerEventBus()
+        identifier, q = bus.subscribe_async()
+
+        def flood():
+            for i in range(300):
+                bus.publish("job_scheduled", {"n": i})
+
+        await asyncio.to_thread(flood)
+        for i in range(256):
+            event = await asyncio.wait_for(q.get(), timeout=1)
+            assert event["payload"]["n"] == i
+
+        await asyncio.to_thread(bus.publish, "job_scheduled", {"n": "new"})
+        event = await asyncio.wait_for(q.get(), timeout=1)
+        assert event["payload"]["n"] == "new"
+        bus.unsubscribe(identifier)
+
+    asyncio.run(scenario())

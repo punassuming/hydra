@@ -332,10 +332,25 @@ def test_user_header_does_not_grant_access(audit_app, monkeypatch):
     assert res.status_code == 401
 
 
-def test_overlong_user_header_is_cut(audit_app, monkeypatch):
+def test_overlong_user_header_is_ignored(audit_app, monkeypatch):
     monkeypatch.setenv("HYDRA_TRUSTED_USER_HEADER", "X-Forwarded-Email")
     res = audit_app.post("/jobs/j1/run", headers={"x-api-key": ADMIN, "X-Forwarded-Email": "a" * 1000})
-    assert len(res.json()["user"]) == 256
+    assert res.json() == {"user": None}
+
+
+def test_ambiguous_user_headers_are_not_recorded(audit_app, monkeypatch):
+    monkeypatch.setenv("HYDRA_TRUSTED_USER_HEADER", "X-Forwarded-Email")
+    res = audit_app.post(
+        "/jobs/j1/run",
+        headers=[("x-api-key", ADMIN), ("X-Forwarded-Email", "first@example.test"), ("X-Forwarded-Email", "second@example.test")],
+    )
+    assert res.json() == {"user": None}
+
+
+def test_scheduler_requires_header_credentials(audit_app):
+    assert audit_app.get("/jobs/", params={"token": ADMIN}).status_code == 401
+    assert audit_app.get("/jobs/", headers={"Authorization": f"bEaReR {ADMIN}"}).status_code == 200
+    assert audit_app.get("/jobs/", headers={"Authorization": ADMIN}).status_code == 401
 
 
 def test_sample_dashboard_uses_only_metrics_hydra_serves():

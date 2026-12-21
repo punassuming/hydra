@@ -75,7 +75,7 @@ Name of the shared secret holding ADMIN_TOKEN, CREDENTIAL_ENCRYPTION_KEY, and
 the default-domain seed token/password.
 */}}
 {{- define "hydra.secretName" -}}
-{{ include "hydra.fullname" . }}-secrets
+{{- .Values.secrets.existingSecret | default (printf "%s-secrets" (include "hydra.fullname" .)) -}}
 {{- end -}}
 
 {{/*
@@ -152,7 +152,13 @@ from the chart Secret's envFrom. Renders nothing for the in-cluster defaults.
       name: {{ .Values.externalRedis.existingSecret }}
       key: {{ .Values.externalRedis.existingSecretPasswordKey }}
 {{- end }}
-{{- if and (not .Values.mongodb.enabled) .Values.externalMongodb.existingSecret }}
+{{- if and .Values.mongodb.enabled .Values.mongodb.auth.appUriSecret }}
+- name: MONGO_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.mongodb.auth.appUriSecret | quote }}
+      key: {{ .Values.mongodb.auth.appUriSecretKey | quote }}
+{{- else if and (not .Values.mongodb.enabled) .Values.externalMongodb.existingSecret }}
 - name: MONGO_URL
   valueFrom:
     secretKeyRef:

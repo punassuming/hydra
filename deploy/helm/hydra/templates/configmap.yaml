@@ -9,6 +9,9 @@ data:
   # MONGO_URL lives in the chart Secret: it carries the MongoDB credentials.
   MONGO_DB: {{ .Values.mongodb.database | quote }}
   SCHEDULER_HEARTBEAT_TTL: {{ .Values.scheduler.heartbeatTtl | quote }}
+  HYDRA_WEBHOOK_ALLOWED_ORIGINS: {{ join "," .Values.outbound.webhookAllowedOrigins | quote }}
+  HYDRA_SMTP_ALLOWED_RELAYS: {{ join "," .Values.outbound.smtpAllowedRelays | quote }}
+  HYDRA_AI_ALLOW_LOG_EXPORT: {{ .Values.outbound.aiAllowLogExport | quote }}
   {{- if and (not .Values.redis.enabled) .Values.externalRedis.username }}
   REDIS_USERNAME: {{ .Values.externalRedis.username | quote }}
   {{- end }}

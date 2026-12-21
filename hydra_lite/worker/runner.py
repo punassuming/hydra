@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Optional, Protocol
 
+from hydra_common.execution_mode import TRUSTED, sandbox_only_worker
 from worker.executor import execute_job
 from worker.utils.artifacts import parse_artifact_marker
 from worker.utils.completion import completion_matchers, evaluate_completion, evaluate_file_criteria
@@ -88,13 +89,14 @@ class _Tails:
     A stream that produced any callback (even one that was consumed, like an artifact marker) is never back-filled.
     """
 
-    def __init__(self, sink: "RunSink"):
+    def __init__(self, sink: "RunSink", *, artifacts: bool = True):
         self.sink = sink
+        self.artifacts = artifacts
         self.seen = {"stdout": False, "stderr": False}
 
     def write(self, stream: str, text: str) -> None:
         self.seen[stream] = True
-        if stream == "stdout":
+        if stream == "stdout" and self.artifacts:
             marker = parse_artifact_marker(text)
             if marker is not None:  # consumed like the full worker: published, never logged (a malformed one is logged raw)
                 if not marker.valid:
@@ -116,7 +118,9 @@ def execute_run(sink: RunSink, run: dict, job: dict, kill_event: threading.Event
     run_id = run["id"]
     try:
         sink.start(run, job)
-        job = inject_params(job, run.get("params"))
+        isolated = job.get("execution_mode", TRUSTED) != TRUSTED or sandbox_only_worker()
+        if not isolated:
+            job = inject_params(job, run.get("params"))
         attempts = int(job.get("retries", 0) or 0) + 1
         success, reason, rc, attempts_used = False, "", 1, 0
         timed_out: dict = {}
@@ -126,16 +130,18 @@ def execute_run(sink: RunSink, run: dict, job: dict, kill_event: threading.Event
             attempts_used += 1
             started = time.time()
             attempt_timings: dict = {}
-            tails = _Tails(sink)
-            # Output checks watch the stream: a long output comes back as only its head and tail.
-            matchers = completion_matchers(job)
+            tails = _Tails(sink, artifacts=not isolated)
+            # Trusted checks watch the stream: long output comes back as only its head and tail.
+            matchers = completion_matchers(job) if not isolated else None
 
             def on_out(text: str, tails=tails, matchers=matchers) -> None:
-                matchers["stdout"].feed(text)
+                if matchers is not None:
+                    matchers["stdout"].feed(text)
                 tails.write("stdout", text)
 
             def on_err(text: str, tails=tails, matchers=matchers) -> None:
-                matchers["stderr"].feed(text)
+                if matchers is not None:
+                    matchers["stderr"].feed(text)
                 tails.write("stderr", text)
 
             rc, stdout, stderr = execute_job(
@@ -151,8 +157,11 @@ def execute_run(sink: RunSink, run: dict, job: dict, kill_event: threading.Event
             tails.flush_unstreamed(stdout, stderr)
             if attempt == 0:
                 timings = attempt_timings
-            success, reason = evaluate_completion(job, rc, stdout, stderr, matchers)
-            if success:
+            if isolated:
+                success, reason = rc == 0, f"isolated execution exited with code {rc}" if rc else ""
+            else:
+                success, reason = evaluate_completion(job, rc, stdout, stderr, matchers)
+            if success and not isolated:
                 file_ok, file_reason = evaluate_file_criteria(job, started)
                 if not file_ok:
                     success, reason = False, file_reason

@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Optional
 
+from hydra_common.execution_mode import SANDBOXED
 from scheduler.utils.notifications import WEBHOOK_MAX_ERROR_LEN, fire_webhooks_async
 from scheduler.utils.post_run import FINAL_FAILURE, RETRY, TRIGGER_DEPENDENTS, decide_post_run
 
@@ -74,6 +75,9 @@ class Lifecycle:
         env var ``HYDRA_UPSTREAM_ARTIFACT_METADATA``. One protection the full edition lacks: the publishing job is not
         re-triggered by its own artifact (that is an unbounded loop).
         """
+        job = self._job(run["job_id"])
+        if job and job.get("execution_mode") == SANDBOXED:
+            return []
         self.store.upsert_artifact(name, run["id"], run["job_id"], metadata)
         self.pipelines.record_output(run, name, metadata)  # a pipeline task's outputs go to its downstream tasks
         started = []
@@ -169,7 +173,7 @@ class Lifecycle:
         job = self._job(run["job_id"])
         decision = decide_post_run(run["status"], job, int(run.get("retry_attempt") or 0))
         in_pipeline = bool(run.get("pipeline_run_id"))
-        if decision.action == TRIGGER_DEPENDENTS and in_pipeline:
+        if decision.action == TRIGGER_DEPENDENTS and (in_pipeline or (job or {}).get("execution_mode") == SANDBOXED):
             # A task run inside a pipeline doesn't start its job's own depends_on dependents: the pipeline decides
             # what runs next.
             return
@@ -210,7 +214,7 @@ class Lifecycle:
                 {"retry_run": retry["id"], "retry_attempt": decision.retry_attempt, "delay_seconds": decision.delay_seconds},
             )
             self.wake.set()
-        elif decision.action == FINAL_FAILURE and job:
+        elif decision.action == FINAL_FAILURE and job and job.get("execution_mode") != SANDBOXED:
             self.alert(job, run, self._failure_text(run))
 
     def _enqueue_once(self, run_id: str, job_id: str, **kwargs) -> Optional[dict]:

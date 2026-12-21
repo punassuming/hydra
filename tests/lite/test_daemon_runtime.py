@@ -182,3 +182,25 @@ def test_windows_workers_and_their_jobs_end_when_the_daemon_is_killed(tmp_path):
     finally:
         if daemon.poll() is None:
             daemon.kill()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Unix lifecycle integration; Windows has its own packaged service smoke")
+def test_cli_background_daemon_waits_for_ready_and_exit(tmp_path, monkeypatch, capsys):
+    from cli.__main__ import main
+
+    port = _free_port()
+    monkeypatch.setenv("HYDRA_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("HYDRA_WORKER_MODE", "inproc")
+    monkeypatch.setenv("HYDRA_DEFAULT_WORKERS", "0")
+    monkeypatch.delenv("HYDRA_API_URL", raising=False)
+    flags = ["--port", str(port), "--data-dir", str(tmp_path / "data")]
+    pre = ["--timeout", "12", "lite", "daemon"]
+    try:
+        assert main(pre + ["start", *flags]) == 0
+        assert "started hydra daemon" in capsys.readouterr().out
+        assert main(pre + ["stop", *flags]) == 0
+        assert "daemon stopped" in capsys.readouterr().out
+        # A second invocation at the same location must not race the first daemon's lock.
+        assert main(pre + ["start", *flags]) == 0
+    finally:
+        main(pre + ["stop", *flags])

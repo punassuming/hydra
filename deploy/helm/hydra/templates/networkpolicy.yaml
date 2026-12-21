@@ -1,0 +1,109 @@
+{{- if and .Values.authProxy.enabled (not .Values.networkPolicy.enabled) -}}
+{{- fail "authProxy.enabled requires networkPolicy.enabled to isolate the trusted audit header" -}}
+{{- end -}}
+{{- if .Values.networkPolicy.enabled }}
+{{- if .Values.redis.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hydra.redis.fullname" . }}-ingress
+  labels:
+    {{- include "hydra.componentLabels" (dict "root" . "component" "redis") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "redis") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "hydra.selectorLabels" . | nindent 14 }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values:
+                  - scheduler
+                  - orchestrator
+                  {{- range .Values.workers }}
+                  - {{ printf "worker-%s" .name | quote }}
+                  {{- end }}
+      ports:
+        - {protocol: TCP, port: 6379}
+---
+{{- end }}
+{{- if .Values.mongodb.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hydra.mongodb.fullname" . }}-ingress
+  labels:
+    {{- include "hydra.componentLabels" (dict "root" . "component" "mongodb") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "mongodb") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "hydra.selectorLabels" . | nindent 14 }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: [scheduler, orchestrator]
+      ports:
+        - {protocol: TCP, port: 27017}
+---
+{{- end }}
+{{- if and .Values.authProxy.enabled .Values.scheduler.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hydra.scheduler.fullname" . }}-ingress
+  labels:
+    {{- include "hydra.componentLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "scheduler") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "hydra.selectorLabels" . | nindent 14 }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: [auth-proxy, domain-seed]
+      ports:
+        - {protocol: TCP, port: 8000}
+    {{- with .Values.networkPolicy.schedulerExtraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+{{- end }}
+{{- if and .Values.workers (ne .Values.networkPolicy.workerEgress nil) }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hydra.fullname" . }}-worker-egress
+  labels:
+    {{- include "hydra.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hydra.selectorLabels" . | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          {{- range .Values.workers }}
+          - {{ printf "worker-%s" .name | quote }}
+          {{- end }}
+  policyTypes: [Egress]
+  egress: {{- .Values.networkPolicy.workerEgress | toYaml | nindent 4 }}
+{{- end }}
+{{- end }}

@@ -86,6 +86,7 @@ type ExecutorSpec struct {
 
 // JobDef is the full job definition nested inside the envelope.
 type JobDef struct {
+	ExecutionMode     string       `json:"execution_mode,omitempty"`
 	ID                string       `json:"_id"`
 	User              string       `json:"user,omitempty"`
 	Executor          ExecutorSpec `json:"executor"`
@@ -99,13 +100,14 @@ type JobDef struct {
 
 // JobEnvelope is the top-level payload dispatched by the scheduler.
 type JobEnvelope struct {
-	JobID        string            `json:"job_id"`
-	RunID        string            `json:"run_id"`
-	DispatchTS   float64           `json:"dispatch_ts"`
-	EnqueuedTS   float64           `json:"enqueued_ts"`
-	RetryAttempt int               `json:"retry_attempt"`
-	Params       map[string]string `json:"params,omitempty"`
-	Job          JobDef            `json:"job"`
+	JobID              string            `json:"job_id"`
+	RunID              string            `json:"run_id"`
+	DispatchGeneration string            `json:"dispatch_generation"`
+	DispatchTS         float64           `json:"dispatch_ts"`
+	EnqueuedTS         float64           `json:"enqueued_ts"`
+	RetryAttempt       int               `json:"retry_attempt"`
+	Params             map[string]string `json:"params,omitempty"`
+	Job                JobDef            `json:"job"`
 }
 
 // ExecResult carries the outcome of a job execution.
@@ -131,6 +133,9 @@ type ExecResult struct {
 // Execute runs the job described by env. Stdout/stderr lines are streamed to
 // the optional callback functions as they are produced.
 func Execute(ctx context.Context, env *JobEnvelope, onStdout, onStderr func(string)) *ExecResult {
+	if env.Job.ExecutionMode != "" && env.Job.ExecutionMode != "trusted" {
+		return &ExecResult{ReturnCode: 126, Stderr: "Go workers do not support this execution mode; no job code was run"}
+	}
 	spec := &env.Job.Executor
 	execType := strings.ToLower(strings.TrimSpace(spec.Type))
 	if execType == "" {
@@ -578,14 +583,14 @@ func (b *headTailBuffer) String() string {
 	return fmt.Sprintf("%s\n[hydra] ... %d bytes omitted by the worker (HYDRA_MAX_LOG_BYTES) ...\n%s", b.head, dropped, tail)
 }
 
-// maxOutputBytes is how much of each stream is kept in memory per command (HYDRA_MAX_LOG_BYTES, default 64 MiB).
+// maxOutputBytes is how much of each stream is kept in memory per command (HYDRA_MAX_LOG_BYTES, default 4 MiB).
 func maxOutputBytes() int {
 	if v := strings.TrimSpace(os.Getenv("HYDRA_MAX_LOG_BYTES")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n
 		}
 	}
-	return 64 * 1024 * 1024
+	return 4 * 1024 * 1024
 }
 
 type lineWriter struct {

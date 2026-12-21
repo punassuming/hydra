@@ -8,7 +8,7 @@ import { JobRuns } from "../components/JobRuns";
 import { JobGridView } from "../components/JobGridView";
 import { JobGanttView } from "../components/JobGanttView";
 import { JobGraphView } from "../components/JobGraphView";
-import { JobPayload, ValidationResult, deleteJob, fetchJob, fetchJobRuns, runJobNow, killRun, backfillJob, toExportPayload, updateJob, validateJob } from "../api/jobs";
+import { JobPayload, ValidationResult, deleteJob, fetchJob, runJobNow, killRun, backfillJob, toExportPayload, updateJob, validateJob } from "../api/jobs";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 import { downloadJson, slugify } from "../utils/download";
 import { parseParams } from "../utils/params";
@@ -35,12 +35,6 @@ export function JobDetailPage() {
     enabled: Boolean(jobId),
   });
 
-  const runsQuery = useQuery({
-    queryKey: ["job-runs", domain, jobId],
-    queryFn: () => fetchJobRuns(jobId!),
-    enabled: Boolean(jobId),
-    refetchInterval: 5000,
-  });
   const job = jobQuery.data;
 
   const manualRun = useMutation({
@@ -184,7 +178,6 @@ export function JobDetailPage() {
     localStorage.setItem("hydra_job_detail_tab", activeTab);
   }, [activeTab]);
 
-  const runningRuns = (runsQuery.data ?? []).filter((r) => r.status === "running");
 
   const tabItems = useMemo(() => {
     if (!job) return [];
@@ -231,24 +224,7 @@ export function JobDetailPage() {
         key: "runs",
         label: "Runs",
         children: (
-          <Space orientation="vertical" style={{ width: "100%" }}>
-            {runningRuns.length > 0 && (
-              <Space wrap>
-                {runningRuns.map((run) => (
-                  <Button
-                    key={run._id}
-                    danger
-                    size="small"
-                    onClick={() => killMutation.mutate(run._id)}
-                    loading={killMutation.isPending}
-                  >
-                    Stop run {run._id.slice(0, 8)}
-                  </Button>
-                ))}
-              </Space>
-            )}
-            <JobRuns jobId={jobId} runs={runsQuery.data ?? []} loading={runsQuery.isLoading} onKillRun={(runId) => killMutation.mutate(runId)} />
-          </Space>
+          <JobRuns jobId={jobId} onKillRun={(runId) => killMutation.mutate(runId)} />
         ),
       },
       {
@@ -271,7 +247,7 @@ export function JobDetailPage() {
         ),
       },
     ];
-  }, [job, jobId, runsQuery.data, runsQuery.isLoading, runningRuns, killMutation]);
+  }, [job, jobId, killMutation]);
 
   if (!jobId) {
     return <Typography.Text>Select a job from the jobs list.</Typography.Text>;
@@ -295,6 +271,9 @@ export function JobDetailPage() {
               {job.name}
             </Typography.Title>
             <Tag color="blue">{job.executor.type}</Tag>
+            <Tag color={job.execution_mode === "sandboxed" ? "cyan" : "default"}>
+              {job.execution_mode === "sandboxed" ? "Sandboxed" : "Trusted host"}
+            </Tag>
             <Tag color={job.schedule.enabled ? "green" : "default"}>{job.schedule.mode === "immediate" ? "manual" : job.schedule.mode}</Tag>
           </Space>
           <Space>

@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - scheduler/**
+      - hydra_common/**
       - worker/**
       - go-worker/**
       - ui/**

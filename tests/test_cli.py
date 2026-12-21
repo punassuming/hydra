@@ -199,7 +199,7 @@ def test_audit_export_is_domain_scoped(capsys):
 
     assert invoke(client, "audit", "export", "--domain", "research", "-o", "json") == 0
 
-    assert client.calls == [("GET", "/history/", None, {"domain": "research"})]
+    assert client.calls == [("GET", "/history/", None, {"domain": "research", "paged": "true", "limit": 200})]
 
 
 def test_audit_export_falls_back_to_the_global_domain_flag(capsys):
@@ -211,7 +211,7 @@ def test_audit_export_falls_back_to_the_global_domain_flag(capsys):
 
     assert invoke(client, "--domain", "research", "audit", "export", "-o", "json") == 0
 
-    assert client.calls == [("GET", "/history/", None, {"domain": "research"})]
+    assert client.calls == [("GET", "/history/", None, {"domain": "research", "paged": "true", "limit": 200})]
 
 
 def test_audit_export_domain_overrides_the_global_domain_flag(capsys):
@@ -219,7 +219,7 @@ def test_audit_export_domain_overrides_the_global_domain_flag(capsys):
 
     assert invoke(client, "--domain", "prod", "audit", "export", "--domain", "research", "-o", "json") == 0
 
-    assert client.calls == [("GET", "/history/", None, {"domain": "research"})]
+    assert client.calls == [("GET", "/history/", None, {"domain": "research", "paged": "true", "limit": 200})]
 
 
 def test_logs_falls_back_to_run_details_on_an_older_scheduler(capsys):
@@ -426,3 +426,26 @@ def test_pipeline_rerun_cancel_backfill_and_delete():
     assert invoke(client, "pipeline", "backfill", "nightly", "--from", "2026-12-01", "--to", "2026-12-03") == 0
     assert client.calls[-1][2] == {"start_date": "2026-12-01", "end_date": "2026-12-03", "params": {}}
     assert invoke(client, "delete", "pipeline", "nightly") == 0
+
+
+def test_run_wait_polls_the_exact_id_even_with_a_concurrent_run(capsys):
+    client = FakeClient({
+        ("GET", "/jobs/nightly"): {"_id": "job-1", "name": "nightly"},
+        ("GET", "/jobs/job-1/runs"): [{"_id": "concurrent-run", "status": "success"}],
+        ("POST", "/jobs/job-1/run"): {"run_id": "requested-run", "queued": True},
+        ("GET", "/runs/requested-run"): {"_id": "requested-run", "status": "failed"},
+    })
+    assert invoke(client, "run", "nightly", "--wait", "-o", "json") == 5
+    assert json.loads(capsys.readouterr().out)["run"]["_id"] == "requested-run"
+    assert client.calls[-1][:2] == ("GET", "/runs/requested-run")
+
+
+def test_legacy_run_wait_refuses_to_guess_when_multiple_runs_appear(capsys):
+    snapshots = iter([[], [{"_id": "a"}, {"_id": "b"}]])
+    client = FakeClient({
+        ("GET", "/jobs/nightly"): {"_id": "job-1", "name": "nightly"},
+        ("GET", "/jobs/job-1/runs"): lambda _query: next(snapshots),
+        ("POST", "/jobs/job-1/run"): {"queued": True},
+    })
+    assert invoke(client, "run", "nightly", "--wait") == 1
+    assert "multiple runs appeared" in capsys.readouterr().err

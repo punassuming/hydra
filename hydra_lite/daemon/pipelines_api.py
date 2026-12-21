@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import Body, FastAPI, HTTPException
 from pydantic import BaseModel, ValidationError
 
+from hydra_common.execution_mode import SANDBOX_PIPELINE_ERROR, SANDBOXED
 from scheduler.models.job_definition import ScheduleConfig
 from scheduler.models.pipeline import PipelineRerunRequest, PipelineRunRequest, PipelineSpec
 from scheduler.utils import pipeline_engine as engine
@@ -73,6 +74,9 @@ def register_pipelines(app: FastAPI, daemon) -> None:
                     continue
             if job is None:
                 errors.append(f"task {task.name!r}: no job named {task.job!r}")
+                continue
+            if job.get("execution_mode") == SANDBOXED:
+                errors.append(f"task {task.name!r}: {SANDBOX_PIPELINE_ERROR}")
                 continue
             task.job_id = job["_id"]
         return errors

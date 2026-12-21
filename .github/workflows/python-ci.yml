@@ -334,6 +334,40 @@ jobs:
           print("OK: metrics, login proxy and KEDA render as expected")
           PY
 
+      - name: Verify proxy isolation and stable GitOps credential references
+        run: |
+          helm template hydra deploy/helm/hydra \
+            --set ingress.enabled=true \
+            --set authProxy.enabled=true \
+            --set authProxy.issuerUrl=https://idp.example.com \
+            --set authProxy.clientId=hydra \
+            --set authProxy.existingSecret=hydra-oauth \
+            --set secrets.requireExisting=true \
+            --set secrets.existingSecret=hydra-managed \
+            --set mongodb.auth.rootExistingSecret=mongo-root \
+            --set mongodb.auth.appUriSecret=mongo-app > /tmp/gitops.yaml
+          if helm template hydra deploy/helm/hydra --set secrets.requireExisting=true >/dev/null 2>&1; then
+            echo "expected missing pre-created Secret to fail closed"; exit 1
+          fi
+          python3 - <<'PYCODE'
+          import yaml
+          with open("/tmp/gitops.yaml", encoding="utf-8") as stream:
+              docs = [d for d in yaml.safe_load_all(stream) if d]
+          by_name = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+          assert not any(d["kind"] == "Secret" for d in docs)
+          assert ("Ingress", "hydra-scheduler") not in by_name
+          policy = by_name["NetworkPolicy", "hydra-scheduler-ingress"]["spec"]
+          assert policy["ingress"][0]["from"][0]["podSelector"]["matchExpressions"][0]["values"] == [
+              "auth-proxy", "domain-seed"
+          ]
+          scheduler = by_name["Deployment", "hydra-scheduler"]["spec"]["template"]["spec"]["containers"][0]
+          assert scheduler["envFrom"][1]["secretRef"]["name"] == "hydra-managed"
+          mongo_url = next(e for e in scheduler["env"] if e["name"] == "MONGO_URL")
+          assert mongo_url["valueFrom"]["secretKeyRef"] == {"name": "mongo-app", "key": "mongo-url"}
+          mongo = by_name["StatefulSet", "hydra-mongodb"]["spec"]["template"]["spec"]["containers"][0]
+          assert all(e["valueFrom"]["secretKeyRef"]["name"] == "mongo-root" for e in mongo["env"])
+          PYCODE
+
   helm-kind:
     name: Helm install on kind (non-root pods)
     runs-on: ubuntu-latest
@@ -539,7 +573,7 @@ jobs:
         continue-on-error: true
         run: |
           python -m pip install uv==0.5.13 pip-audit
-          uv export --frozen --no-dev --no-hashes --no-emit-project -o "$RUNNER_TEMP/requirements.txt"
+          uv export --frozen --all-extras --no-dev --no-hashes --no-emit-project -o "$RUNNER_TEMP/requirements.txt"
           pip-audit -r "$RUNNER_TEMP/requirements.txt" --no-deps --disable-pip
 
       - name: Set up Node

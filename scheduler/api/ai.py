@@ -1,6 +1,9 @@
 import difflib
 import json
+import logging
 import os
+import re
+import threading
 from enum import Enum
 from typing import List, Literal, Optional
 
@@ -15,6 +18,32 @@ from ..mongo_client import get_db
 
 router = APIRouter(prefix="/ai", tags=["AI"])
 MAX_PREDICTION_SAMPLE_SIZE = 200  # Cap query size to keep estimation requests fast.
+_AI_PERMITS = threading.BoundedSemaphore(4)
+_MAX_PROVIDER_LOG_CHARS = 2 * 1024 * 1024
+_LOG_EXPORT_ENV = "HYDRA_AI_ALLOW_LOG_EXPORT"
+_SECRET_VALUE = re.compile(
+    r"(?im)(\b(?:[a-z0-9_-]*(?:password|token|secret|api[_-]?key)|authorization)[\"']?\s*[:=]\s*)[^\r\n]+"
+)
+_BEARER = re.compile(r"(?i)\bbearer\s+[^\s,;]+")
+_URI_CREDENTIALS = re.compile(r"(://)[^/\s@]+@")
+_log = logging.getLogger(__name__)
+
+
+def _require_log_export() -> None:
+    if os.getenv(_LOG_EXPORT_ENV, "").strip().lower() not in {"1", "true", "yes", "on"}:
+        raise HTTPException(status_code=403, detail="Sending run logs to AI providers is disabled")
+
+
+def _redact_provider_text(text: str) -> str:
+    # Best effort only: the operator must still ensure logs are safe to export.
+    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "ADMIN_TOKEN", "HYDRA_TOKEN", "REDIS_PASSWORD"):
+        value = os.getenv(name, "")
+        if len(value) >= 8:
+            text = text.replace(value, "[redacted]")
+    text = _SECRET_VALUE.sub(r"\1[redacted]", text)
+    text = _BEARER.sub("Bearer [redacted]", text)
+    return _URI_CREDENTIALS.sub(r"\1[redacted]@", text)
+
 
 # Shared log-truncation budget so every feature that hands log text to an LLM
 # (analyze_run, diagnose_regression) truncates the same way.
@@ -41,20 +70,20 @@ class AnalysisType(str, Enum):
 
 
 class GenerateRequest(BaseModel):
-    prompt: str
+    prompt: str = Field(min_length=1, max_length=16000)
     provider: AIProvider = AIProvider.GEMINI
-    model: Optional[str] = None
+    model: Optional[str] = Field(default=None, max_length=128)
 
 
 class AnalyzeRequest(BaseModel):
     run_id: str
-    stdout: str
-    stderr: str
+    stdout: str = Field(max_length=_MAX_PROVIDER_LOG_CHARS)
+    stderr: str = Field(max_length=_MAX_PROVIDER_LOG_CHARS)
     exit_code: int
     analysis_type: AnalysisType = AnalysisType.FAILURE
-    question: Optional[str] = None
+    question: Optional[str] = Field(default=None, max_length=16000)
     provider: AIProvider = AIProvider.GEMINI
-    model: Optional[str] = None
+    model: Optional[str] = Field(default=None, max_length=128)
 
 
 class PredictDurationRequest(BaseModel):
@@ -66,7 +95,7 @@ class PredictDurationRequest(BaseModel):
 class DiagnoseRegressionRequest(BaseModel):
     run_id: str
     provider: AIProvider = AIProvider.GEMINI
-    model: Optional[str] = None
+    model: Optional[str] = Field(default=None, max_length=128)
 
 
 class DiagnoseRegressionResponse(BaseModel):
@@ -139,13 +168,14 @@ def _call_gemini(prompt: str, system: str = "", model_name: str = "gemini-2.5-fl
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured")
 
     client = genai.Client(api_key=api_key, http_options=genai_types.HttpOptions(timeout=30_000))
-    config = genai_types.GenerateContentConfig(system_instruction=system) if system else None
+    config = genai_types.GenerateContentConfig(system_instruction=system or None, max_output_tokens=4096)
 
     try:
         response = client.models.generate_content(model=model_name, contents=prompt, config=config)
         return response.text
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gemini Error: {str(e)}")
+        _log.warning("Gemini request failed (%s)", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Gemini Error: provider request failed") from None
 
 
 def _call_openai(prompt: str, system: str = "", model_name: str = "gpt-3.5-turbo") -> str:
@@ -160,10 +190,13 @@ def _call_openai(prompt: str, system: str = "", model_name: str = "gpt-3.5-turbo
     messages.append({"role": "user", "content": prompt})
 
     try:
-        response = client.chat.completions.create(model=model_name, messages=messages, temperature=0.1)
+        response = client.chat.completions.create(
+            model=model_name, messages=messages, temperature=0.1, max_completion_tokens=4096
+        )
         return response.choices[0].message.content
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"OpenAI Error: {str(e)}")
+        _log.warning("OpenAI request failed (%s)", type(e).__name__)
+        raise HTTPException(status_code=500, detail="OpenAI Error: provider request failed") from None
 
 
 def _call_llm(provider: AIProvider, model: Optional[str], system: str, prompt: str) -> str:
@@ -173,11 +206,16 @@ def _call_llm(provider: AIProvider, model: Optional[str], system: str, prompt: s
     instead of duplicated per endpoint.
     """
     resolved_model = model or _DEFAULT_MODELS.get(provider.value)
-    if provider == AIProvider.GEMINI:
-        return _call_gemini(prompt, system, resolved_model)
-    if provider == AIProvider.OPENAI:
-        return _call_openai(prompt, system, resolved_model)
-    raise HTTPException(status_code=400, detail="Invalid provider")
+    if not _AI_PERMITS.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="AI provider request limit reached; try again later")
+    try:
+        if provider == AIProvider.GEMINI:
+            return _call_gemini(prompt, system, resolved_model)
+        if provider == AIProvider.OPENAI:
+            return _call_openai(prompt, system, resolved_model)
+        raise HTTPException(status_code=400, detail="Invalid provider")
+    finally:
+        _AI_PERMITS.release()
 
 
 def _clean_json(text: str) -> str:
@@ -192,22 +230,23 @@ def _clean_json(text: str) -> str:
 
 
 @router.post("/generate_job")
-async def generate_job(req: GenerateRequest):
-    text = _call_llm(req.provider, req.model, SYSTEM_PROMPT_JOB, req.prompt)
+def generate_job(req: GenerateRequest):
+    text = _call_llm(req.provider, req.model, SYSTEM_PROMPT_JOB, _redact_provider_text(req.prompt))
 
     try:
         cleaned = _clean_json(text)
         data = json.loads(cleaned)
         job = JobCreate(**data)
         return job.model_dump()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to parse generated job: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to parse generated job") from None
 
 
 @router.post("/analyze_run")
-async def analyze_run(req: AnalyzeRequest):
-    stderr_tail = (req.stderr or "")[-STDERR_TAIL_CHARS:]
-    stdout_tail = (req.stdout or "")[-STDOUT_TAIL_CHARS:]
+def analyze_run(req: AnalyzeRequest):
+    _require_log_export()
+    stderr_tail = _redact_provider_text((req.stderr or "")[-STDERR_TAIL_CHARS:])
+    stdout_tail = _redact_provider_text((req.stdout or "")[-STDOUT_TAIL_CHARS:])
     context = f"""
 Run ID: {req.run_id}
 Exit Code: {req.exit_code}
@@ -268,7 +307,7 @@ Stdout: {stdout_tail}
 Provide a concise summary of the error and 1-3 specific steps to fix it.
 """
 
-    text = _call_llm(req.provider, req.model, SYSTEM_PROMPT_UNTRUSTED_CONTEXT, prompt)
+    text = _call_llm(req.provider, req.model, SYSTEM_PROMPT_UNTRUSTED_CONTEXT, _redact_provider_text(prompt))
     return {"analysis": text}
 
 
@@ -313,7 +352,7 @@ def duration_percentiles(
 
 
 @router.post("/predict_duration")
-async def predict_duration(req: PredictDurationRequest, request: Request):
+def predict_duration(req: PredictDurationRequest, request: Request):
     db = get_db()
     sample_size = min(req.sample_size, MAX_PREDICTION_SAMPLE_SIZE)
     domain = getattr(request.state, "domain", "prod")
@@ -376,7 +415,8 @@ code-level cause you cannot support from the evidence.
 
 
 @router.post("/diagnose_regression")
-async def diagnose_regression(req: DiagnoseRegressionRequest, request: Request):
+def diagnose_regression(req: DiagnoseRegressionRequest, request: Request):
+    _require_log_export()
     db = get_db()
     domain = getattr(request.state, "domain", "prod")
     is_admin = getattr(request.state, "is_admin", False)
@@ -389,7 +429,7 @@ async def diagnose_regression(req: DiagnoseRegressionRequest, request: Request):
         raise HTTPException(status_code=403, detail="forbidden")
 
     job_id = current.get("job_id")
-    baseline_query = {"job_id": job_id, "status": "success", "_id": {"$ne": req.run_id}}
+    baseline_query = {"job_id": job_id, "domain": run_domain, "status": "success", "_id": {"$ne": req.run_id}}
     current_start = current.get("start_ts")
     if current_start:
         baseline_query["start_ts"] = {"$lt": current_start}
@@ -424,7 +464,7 @@ async def diagnose_regression(req: DiagnoseRegressionRequest, request: Request):
         f"STDOUT:\n{(baseline.get('stdout') or '')[-STDOUT_TAIL_CHARS:]}\n\n"
         f"STDERR:\n{(baseline.get('stderr') or '')[-STDERR_TAIL_CHARS:]}"
     )
-    diff_text = _unified_log_diff(baseline_log, current_log)
+    diff_text = _unified_log_diff(_redact_provider_text(baseline_log), _redact_provider_text(current_log))
 
     baseline_started = baseline.get("start_ts")
     prompt = f"""
@@ -437,11 +477,11 @@ Unified diff of this run's output against the last successful run's output:
 {diff_text}
 """
 
-    text = _call_llm(req.provider, req.model, SYSTEM_PROMPT_DIAGNOSE_REGRESSION, prompt)
+    text = _call_llm(req.provider, req.model, SYSTEM_PROMPT_DIAGNOSE_REGRESSION, _redact_provider_text(prompt))
     try:
         parsed = _LLMDiagnosis.model_validate_json(_clean_json(text))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to parse diagnosis: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to parse diagnosis") from None
 
     return DiagnoseRegressionResponse(
         likely_cause=parsed.likely_cause,

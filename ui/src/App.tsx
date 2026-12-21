@@ -1,24 +1,25 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { Layout, Segmented, Button } from "antd";
 import { SearchOutlined } from "@ant-design/icons";
 import { Routes, Route, useLocation, useNavigate } from "react-router-dom";
 import { ConfigProvider, theme } from "antd";
-import { HomePage } from "./pages/Home";
-import { JobDetailPage } from "./pages/JobDetail";
-import { ObservePage } from "./pages/Observe";
-import { WorkersPage } from "./pages/Workers";
-import { PipelinesPage } from "./pages/Pipelines";
-import { PipelineDetailPage } from "./pages/PipelineDetail";
-import { AdminPage } from "./pages/Admin";
 import { HydraLogo } from "./components/HydraLogo";
 import { HeaderSettings } from "./components/HeaderSettings";
 import { AuthPrompt } from "./components/AuthPrompt";
-import { InvestigateDrawer } from "./components/InvestigateDrawer";
 import { ConnectionBanner } from "./components/ConnectionBanner";
 import { AUTH_REQUIRED_EVENT, hasAnyToken } from "./api/client";
-import { WorkerDetailPage } from "./pages/WorkerDetail";
 import { ActiveDomainProvider, useActiveDomain } from "./context/ActiveDomainContext";
 import { ThemeProvider, useTheme } from "./theme";
+
+const HomePage = lazy(() => import("./pages/Home").then((m) => ({ default: m.HomePage })));
+const JobDetailPage = lazy(() => import("./pages/JobDetail").then((m) => ({ default: m.JobDetailPage })));
+const ObservePage = lazy(() => import("./pages/Observe").then((m) => ({ default: m.ObservePage })));
+const WorkersPage = lazy(() => import("./pages/Workers").then((m) => ({ default: m.WorkersPage })));
+const PipelinesPage = lazy(() => import("./pages/Pipelines").then((m) => ({ default: m.PipelinesPage })));
+const PipelineDetailPage = lazy(() => import("./pages/PipelineDetail").then((m) => ({ default: m.PipelineDetailPage })));
+const AdminPage = lazy(() => import("./pages/Admin").then((m) => ({ default: m.AdminPage })));
+const WorkerDetailPage = lazy(() => import("./pages/WorkerDetail").then((m) => ({ default: m.WorkerDetailPage })));
+const InvestigateDrawer = lazy(() => import("./components/InvestigateDrawer").then((m) => ({ default: m.InvestigateDrawer })));
 
 const THEME_PREF_KEY = "hydra_theme_preference";
 // antd 6 draws tags filled with no border by default; keep antd 5's outlined tags so the UI looks the same.
@@ -209,7 +210,11 @@ function AppShell({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode: (
             <HeaderSettings />
           </div>
         </Header>
-        <InvestigateDrawer open={investigateOpen} onClose={() => setInvestigateOpen(false)} />
+        {investigateOpen && (
+          <Suspense fallback={null}>
+            <InvestigateDrawer open onClose={() => setInvestigateOpen(false)} />
+          </Suspense>
+        )}
         <ConnectionBanner />
         <Content
           style={{
@@ -218,6 +223,7 @@ function AppShell({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode: (
           }}
           className="main-content"
         >
+          <Suspense fallback={<p role="status" className="route-loading">Loading page…</p>}>
           <Routes>
             <Route path="/" element={<HomePage />} />
             <Route path="/observe" element={<ObservePage />} />
@@ -231,6 +237,7 @@ function AppShell({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode: (
             <Route path="/pipelines" element={<PipelinesPage />} />
             <Route path="/pipelines/:pipelineRef" element={<PipelineDetailPage />} />
           </Routes>
+          </Suspense>
         </Content>
       </Layout>
     </ConfigProvider>

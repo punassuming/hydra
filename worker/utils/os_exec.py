@@ -131,11 +131,11 @@ def _as_text(value, codec: str) -> str:
     return value
 
 
-DEFAULT_MAX_OUTPUT_CHARS = 64 * 1024 * 1024
+DEFAULT_MAX_OUTPUT_CHARS = 4 * 1024 * 1024
 
 
 def max_output_chars() -> int:
-    """How much of each stream a worker keeps in memory per command (HYDRA_MAX_LOG_BYTES, default 64 MiB).
+    """How much of each stream a worker keeps in memory per command (HYDRA_MAX_LOG_BYTES, default 4 MiB).
 
     The full output already goes to the run's log stream; this only bounds the copy kept for the run_end and the
     completion checks, so a chatty job can't grow a long-lived worker without limit.
@@ -203,6 +203,9 @@ def _run_with_callbacks(
     kill_event: Optional["threading.Event"] = None,
     timed_out_holder: Optional[Dict[str, bool]] = None,
     encoding: Optional[str] = None,
+    input_text: Optional[str] = None,
+    exact_env: Optional[Dict[str, str]] = None,
+    cancel_without_grace: bool = False,
 ) -> Tuple[int, str, str]:
     """
     Run a command, streaming stdout/stderr via callbacks while still returning full buffers.
@@ -210,25 +213,31 @@ def _run_with_callbacks(
     codec = resolve_output_encoding(encoding)
     proc = subprocess.Popen(
         list(cmd),
+        stdin=subprocess.PIPE if input_text is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         encoding=codec,
         errors="replace",
         cwd=workdir,
-        env=_merged_env(env, codec),
+        env=exact_env if exact_env is not None else _merged_env(env, codec),
     )
     stdout_buf = HeadTailBuffer(max_output_chars())
     stderr_buf = HeadTailBuffer(max_output_chars())
     done = threading.Event()
 
     def _drain(pipe, sink: "HeadTailBuffer", cb: Optional[Callable[[str], None]]):
-        for line in iter(pipe.readline, ""):
+        # Sandbox output is untrusted and cannot cause unbounded log writes
+        # or allocate one arbitrary-length line before clipping.
+        stream_budget = 256 if exact_env is not None else None
+        for line in iter((lambda: pipe.readline(4096)) if exact_env is not None else pipe.readline, ""):
             sink.append(line)
-            if cb:
+            if cb and (stream_budget is None or stream_budget > 0):
                 try:
                     cb(line)
                 except Exception:
                     pass
+                if stream_budget is not None:
+                    stream_budget -= 1
         pipe.close()
 
     def _watch_kill():
@@ -241,6 +250,9 @@ def _run_with_callbacks(
         if done.is_set():
             return
         try:
+            if cancel_without_grace:
+                proc.kill()
+                return
             if IS_WINDOWS:
                 # terminate() is already a hard kill on Windows; take the job's children with it.
                 kill_process_tree(proc)
@@ -252,7 +264,21 @@ def _run_with_callbacks(
         except Exception:
             pass
 
+    def _write_input():
+        try:
+            # Text-mode stdin on Windows would otherwise rewrite LFs to CRLF.
+            proc.stdin.buffer.write(input_text.encode(codec))
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
     threads = []
+    if input_text is not None:
+        threading.Thread(target=_write_input, daemon=True).start()
     if proc.stdout:
         t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_buf, on_stdout), daemon=True)
         t_out.start()
@@ -270,7 +296,10 @@ def _run_with_callbacks(
         proc.wait(timeout=timeout if timeout and timeout > 0 else None)
     except subprocess.TimeoutExpired:
         timed_out = True
-        kill_process_tree(proc)
+        if cancel_without_grace:
+            proc.kill()
+        else:
+            kill_process_tree(proc)
         proc.wait()
     finally:
         done.set()

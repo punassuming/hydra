@@ -150,7 +150,7 @@ def test_run_end_with_long_output_clips_the_document_and_stores_the_full_log(mon
          patch.object(run_events, "_trigger_dependents"):
         run_events._handle_run_end(payload)
 
-    (_filter, update), _kw = db.job_runs.update_one.call_args
+    (_filter, update), _kw = db.job_runs.update_one.call_args_list[0]
     doc = update["$set"]
     assert doc["output_truncated"] is True
     assert doc["stdout_bytes"] == 5000
@@ -171,7 +171,7 @@ def test_run_end_with_short_output_stores_nothing_extra():
         run_events._handle_run_end(payload)
 
     store.assert_not_called()
-    (_filter, update), _kw = db.job_runs.update_one.call_args
+    (_filter, update), _kw = db.job_runs.update_one.call_args_list[0]
     assert "output_truncated" not in update["$set"]
 
 

@@ -324,7 +324,7 @@ This lets operators and monitoring systems independently verify:
 ### Run Lifecycle Events
 5. Worker emits `run_start` and `run_end` events to `run_events:<domain>` in **Redis**.
 6. **Run Event Loop** (in scheduler) atomically stages each event via `RPOPLPUSH`, processes it, then removes it from the staging queue.  Run documents are persisted to the `job_runs` collection in **MongoDB**.  See [Run Lifecycle](#run-lifecycle) for full state-transition and idempotency semantics.
-7. **Run output**: each `run_end` carries at most `HYDRA_MAX_LOG_BYTES` (default 64 MiB) per stream. The run document keeps at most `HYDRA_RUN_DOC_OUTPUT_BYTES` (default 1 MiB) of each stream, head and tail with an omitted-bytes marker, and sets `output_truncated`; the full text then goes to the `run_logs` collection in 1 MiB chunks. `GET /runs/{run_id}/logs?out_offset&err_offset` pages through whichever copy is complete (same response shape as the lite edition), and `hydra-ctl logs <run_id>` uses it.
+7. **Run output**: each `run_end` carries at most `HYDRA_MAX_LOG_BYTES` (default 4 MiB) per stream. The run document keeps at most `HYDRA_RUN_DOC_OUTPUT_BYTES` (default 1 MiB) of each stream, head and tail with an omitted-bytes marker, and sets `output_truncated`; the text retained by the worker then goes to the `run_logs` collection in 1 MiB chunks. `GET /runs/{run_id}/logs?out_offset&err_offset` pages through whichever copy is complete (same response shape as the lite edition), and `hydra-ctl logs <run_id>` uses it.
 
 ### Worker Coordination (Redis-only)
 - Workers write registration metadata and heartbeats to `workers:<domain>:<worker_id>` in **Redis**.
@@ -396,6 +396,17 @@ Every trigger writes a `job_runs` document with status `pending` **before** anyt
 - `no_worker_count` — how many times the dispatch loop found no eligible worker for this run. Used for starvation detection and surfaced in queue/pressure APIs.
 
 Redis holds only the run id. `run_reconcile_loop` re-queues a `pending` run with no Redis entry after `HYDRA_RECONCILE_PENDING_SECONDS` (default 60) and returns a `dispatched` run that its worker does not hold to `pending` after `HYDRA_RECONCILE_DISPATCHED_SECONDS` (default 600). Entries left by an older scheduler (job ids with a `job_enqueue_meta:<domain>:<job_id>` hash, and `backfill_queue` items) are adopted into run docs.
+
+### Durable run completion
+
+The orchestrator records a pending follow-up in the same MongoDB write as the terminal status.
+It attempts the work immediately and scans for due work during run-event processing, so a Redis
+event disappearing after the terminal write does not lose its scheduler-owned follow-up.
+Retries and dependent runs use stable IDs per upstream run and effect. The pipeline only advances
+once a planned retry is recorded, and an advance uses the existing pipeline version checks.
+Repeated failures back off and log an error when exhausted; the retained `completion_followup`
+in the run document records the unfinished phase without automatically trying forever.
+Operator metrics/audit log writes and external webhook/email delivery are not exactly-once effects.
 
 ### No-worker starvation detection
 

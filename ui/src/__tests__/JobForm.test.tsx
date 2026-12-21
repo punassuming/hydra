@@ -50,4 +50,27 @@ describe("JobForm", () => {
     await user.click(screen.getByRole("button", { name: /Validate & Submit/i }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalled());
   });
+  it("validates and submits the explicit sandbox mode", async () => {
+    const onValidate = vi.fn().mockResolvedValue({ valid: true, errors: [] });
+    const onSubmit = vi.fn();
+    renderWithProviders(
+      <JobForm
+        onSubmit={onSubmit}
+        onValidate={onValidate}
+        onManualRun={vi.fn()}
+        onAdhocRun={vi.fn()}
+        submitting={false}
+        validating={false}
+        onReset={vi.fn()}
+      />,
+    );
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("radio", { name: /Sandboxed/ }));
+    expect(screen.getByText(/No host fallback/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /Validate & Submit/i }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      execution_mode: "sandboxed",
+      affinity: expect.objectContaining({ os: [] }),
+    })));
+  });
 });

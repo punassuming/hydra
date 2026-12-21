@@ -33,6 +33,10 @@ def _matches(doc, query):
         elif key == "$or":
             if not any(_matches(doc, sub) for sub in cond):
                 return False
+        elif key == "$expr":
+            field, literal = cond["$lt"]
+            if doc[field[1:]] >= literal["$literal"]:
+                return False
         elif isinstance(cond, dict):
             value = doc.get(key)
             if "$lt" in cond and not (value is not None and value < cond["$lt"]):
@@ -50,7 +54,7 @@ class _FakeCursor:
     def sort(self, key_or_list, direction=None):
         keys = [(key_or_list, direction)] if direction is not None else key_or_list
         for key, key_direction in reversed(keys):
-            self.docs.sort(key=lambda d: d[key], reverse=key_direction < 0)
+            self.docs.sort(key=lambda d: (d.get(key) is not None, d.get(key)), reverse=key_direction < 0)
         return self
 
     def limit(self, n):
@@ -64,7 +68,7 @@ class _FakeJobRuns:
     def __init__(self, runs):
         self._runs = runs
 
-    def find(self, query):
+    def find(self, query, projection=None):
         return _FakeCursor([r for r in self._runs if _matches(r, query)])
 
 
@@ -146,17 +150,47 @@ def test_paged_history_clamps_limit_to_200():
 
 
 def test_cursor_round_trips_through_encode_decode():
-    from scheduler.api.history import _decode_cursor, _encode_cursor
+    from scheduler.api.collection_pages import _decode, _encode
 
     ts = _now()
-    cursor = _encode_cursor(ts, "run-42")
-    decoded_ts, decoded_id = _decode_cursor(cursor)
+    cursor = _encode({"start_ts": ts, "_id": "run-42"}, "start_ts")
+    decoded_ts, decoded_id = _decode(cursor)
     assert decoded_id == "run-42"
     assert decoded_ts == ts
 
 
 def test_decode_cursor_rejects_garbage_without_crashing():
-    from scheduler.api.history import _decode_cursor
+    from scheduler.api.collection_pages import _decode
 
     with pytest.raises(Exception):
-        _decode_cursor(base64.urlsafe_b64encode(json.dumps({"nope": True}).encode()).decode())
+        _decode(base64.urlsafe_b64encode(json.dumps({"nope": True}).encode()).decode())
+
+
+
+def test_keyset_handles_ties_and_unstarted_runs():
+    base = _now()
+    runs = [_run("r3", "prod", base), _run("r2", "prod", base), _run("r1", "prod", None)]
+    with patch("scheduler.api.history.get_db", return_value=_FakeDB(runs)):
+        path = "/history/?paged=true&limit=1"
+        first = client.get(path, headers=_auth_headers()).json()
+        second = client.get(path + "&cursor=" + first["next_cursor"], headers=_auth_headers()).json()
+        third = client.get(path + "&cursor=" + second["next_cursor"], headers=_auth_headers()).json()
+    assert [page["items"][0]["_id"] for page in (first, second, third)] == ["r3", "r2", "r1"]
+    assert not third["has_more"]
+
+
+def test_history_plain_list_is_now_bounded():
+    runs = [_run(f"r{i}", "prod", _now()) for i in range(1005)]
+    with patch("scheduler.api.history.get_db", return_value=_FakeDB(runs)):
+        resp = client.get("/history/?limit=1000000", headers=_auth_headers())
+    assert len(resp.json()) == 1000
+
+
+def test_history_accepts_a_legacy_cursor():
+    from scheduler.api.collection_pages import _decode
+
+    now = _now()
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"start_ts": now.isoformat(), "run_id": "legacy"}).encode()
+    ).decode()
+    assert _decode(payload) == (now, "legacy")

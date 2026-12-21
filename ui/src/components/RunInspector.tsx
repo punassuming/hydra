@@ -4,11 +4,19 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { JobRun } from "../types";
 import { backfillJob, fetchRun, runJobNow } from "../api/jobs";
-import { runStreamUrl } from "../api/client";
+import { subscribeToStream } from "../api/client";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 import { StatusBadge } from "./StatusBadge";
 import { LogViewer } from "./LogViewer";
 import { FailureInsight } from "./FailureInsight";
+
+const MAX_VIEW_CHARS = 2 * 1024 * 1024;
+const LOG_CLIPPED = "[Hydra] Earlier output is not shown in this live view.\n";
+
+function boundedLog(text: string): string {
+  if (text.length <= MAX_VIEW_CHARS) return text;
+  return LOG_CLIPPED + text.slice(-(MAX_VIEW_CHARS - LOG_CLIPPED.length));
+}
 
 interface Props {
   run?: JobRun;
@@ -85,35 +93,29 @@ export function RunInspector({ run: providedRun, runId, open, onClose }: Props) 
     if (!open || !run) {
       return;
     }
-    const baseStdout = run.stdout_tail ?? run.stdout ?? "";
-    const baseStderr = run.stderr_tail ?? run.stderr ?? "";
+    const baseStdout = boundedLog(run.stdout_tail ?? run.stdout ?? "");
+    const baseStderr = boundedLog(run.stderr_tail ?? run.stderr ?? "");
     setLiveLogs({ stdout: baseStdout, stderr: baseStderr });
 
     if (run.status !== "running") {
       return;
     }
-    const es = new EventSource(runStreamUrl(run._id));
-    const onChunk = (evt: MessageEvent) => {
+    return subscribeToStream(`/runs/${encodeURIComponent(run._id)}/stream`, (evt) => {
+      if (evt.type !== "log_chunk" && evt.type !== "message") return;
       try {
         const payload = JSON.parse(evt.data) as { text?: string; stream?: string };
         if (!payload?.text) return;
         setLiveLogs((prev) => {
           const key = payload.stream === "stderr" ? "stderr" : "stdout";
-          return { ...prev, [key]: prev[key] + payload.text };
+          return { ...prev, [key]: boundedLog(prev[key] + payload.text) };
         });
       } catch {
         // ignore malformed chunks
       }
-    };
-    // The server tags each chunk as a named "log_chunk" event, which
-    // EventSource.onmessage never receives (it only fires for unnamed events).
-    es.addEventListener("log_chunk", onChunk as EventListener);
-    es.onmessage = onChunk;
-    es.onerror = () => es.close();
-    return () => es.close();
+    }, { domain, onRestart: () => setLiveLogs({ stdout: baseStdout, stderr: baseStderr }) });
     // Re-subscribe only when the drawer opens on a (possibly different) run.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, run?._id, run?.status]);
+  }, [open, run?._id, run?.status, domain]);
 
   return (
     <>

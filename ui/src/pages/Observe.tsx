@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Card, Space, Typography, Button, Progress, Table, Tag, Tabs, Input, Select, Spin } from "antd";
-import { fetchJobOverview, runJobNow, fetchHistory, fetchJobs, fetchWorkers } from "../api/jobs";
+import { fetchJobOverviewPage, runJobNow, fetchHistory, fetchJobs, fetchWorkers } from "../api/jobs";
 import { JobOverview, JobRun, WorkerInfo } from "../types";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 import { StatusBadge } from "../components/StatusBadge";
@@ -14,13 +14,23 @@ import {
   TableOutlined,
 } from "@ant-design/icons";
 
+function useOverviewPages(domain: string, search = "") {
+  return useInfiniteQuery({
+    queryKey: ["job-overview", domain, "pages", search],
+    queryFn: ({ pageParam }) => fetchJobOverviewPage(pageParam, search),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+    refetchInterval: (query) => (query.state.data?.pages.length ?? 0) <= 1 ? 15000 : false,
+  });
+}
+
 function StatusTab() {
   const queryClient = useQueryClient();
   const { domain } = useActiveDomain();
   const { colors } = useTheme();
-  const overviewQuery = useQuery({ queryKey: ["job-overview", domain], queryFn: fetchJobOverview, refetchInterval: 5000 });
   const [searchText, setSearchText] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const overviewQuery = useOverviewPages(domain, useDeferredValue(searchText.trim()));
 
   const runNow = useMutation({
     mutationFn: (jobId: string) => runJobNow(jobId),
@@ -86,7 +96,7 @@ function StatusTab() {
     );
   };
 
-  const overview = overviewQuery.data ?? [];
+  const overview = overviewQuery.data?.pages.flatMap((page) => page.items) ?? [];
   const statusOptions = useMemo(() => {
     const set = new Set<string>();
     for (const job of overview) {
@@ -210,6 +220,9 @@ function StatusTab() {
           },
         ]}
       />
+      {overviewQuery.hasNextPage && (
+        <Button onClick={() => overviewQuery.fetchNextPage()} loading={overviewQuery.isFetchingNextPage}>Load more jobs</Button>
+      )}
     </Card>
   );
 }
@@ -223,7 +236,7 @@ function HistoryTab() {
     queryFn: ({ pageParam }) => fetchHistory(pageParam),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => (lastPage.has_more ? (lastPage.next_cursor ?? undefined) : undefined),
-    refetchInterval: 5000,
+    refetchInterval: (query) => (query.state.data?.pages.length ?? 0) <= 1 ? 10000 : false,
   });
   const jobsQuery = useQuery({
     queryKey: ["jobs", domain],
@@ -413,13 +426,8 @@ function statusToCellClass(status: string | undefined): string {
 
 function GridTab() {
   const { domain } = useActiveDomain();
-  const overviewQuery = useQuery({
-    queryKey: ["job-overview", domain],
-    queryFn: fetchJobOverview,
-    refetchInterval: 10000,
-  });
-
-  const jobs: JobOverview[] = overviewQuery.data ?? [];
+  const overviewQuery = useOverviewPages(domain);
+  const jobs: JobOverview[] = overviewQuery.data?.pages.flatMap((page) => page.items) ?? [];
 
   const tickLabels = Array.from({ length: GRID_TICKS }, (_, i) => {
     const tick = GRID_TICKS - i;
@@ -428,7 +436,7 @@ function GridTab() {
 
   return (
     <Card
-      title="Task Instance Grid — All Jobs"
+      title="Task Instance Grid"
       extra={
         <div className="grid-tab-legend">
           <span className="grid-tab-legend-item"><span className="gcell gcell-success" /> ok</span>
@@ -447,7 +455,7 @@ function GridTab() {
       ) : (
         <>
           <Typography.Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 12 }}>
-            Last {GRID_TICKS} run slots across all jobs — newest on the right.
+            Last {GRID_TICKS} run slots for the jobs loaded here — newest on the right.
           </Typography.Text>
           <div className="grid-tab-wrap">
             <table className="grid-tab-table">
@@ -488,6 +496,9 @@ function GridTab() {
             </table>
           </div>
         </>
+      )}
+      {overviewQuery.hasNextPage && (
+        <Button onClick={() => overviewQuery.fetchNextPage()} loading={overviewQuery.isFetchingNextPage}>Load more jobs</Button>
       )}
     </Card>
   );

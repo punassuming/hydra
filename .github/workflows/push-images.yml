@@ -32,11 +32,18 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-verify.yml
+    with:
+      candidate: ${{ inputs.version && (startsWith(inputs.version, 'v') && format('refs/tags/{0}', inputs.version) || format('refs/tags/v{0}', inputs.version)) || github.sha }}
+
+  build-and-scan:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     strategy:
       matrix:
         include:
@@ -54,6 +61,9 @@ jobs:
             file: ui/Dockerfile
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v4
       - id: version
         shell: bash
@@ -74,18 +84,77 @@ jobs:
             VALUE=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
           fi
           echo "value=${VALUE}" >> "$GITHUB_OUTPUT"
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v7
+      - name: Build the release archive once
+        uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
-          push: true
+          platforms: linux/amd64
+          outputs: type=oci,dest=${{ runner.temp }}/hydra-release.oci.tar
           tags: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ steps.version.outputs.value }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
           provenance: mode=max
           sbom: true
+      - name: Block high and critical findings on the archive
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          input: ${{ runner.temp }}/hydra-release.oci.tar
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Preserve the scanned archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.image }}-scanned
+          path: ${{ runner.temp }}/hydra-release.oci.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    # Ship nothing if any of the four images fails its scan.
+    needs: [verify, build-and-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        image: [hydra-scheduler, hydra-worker, hydra-go-worker, hydra-ui]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            VALUE="${INPUT_VERSION#v}"
+          elif [[ "$REF_NAME" == v* ]]; then
+            VALUE="${REF_NAME#v}"
+          else
+            VALUE=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          fi
+          echo "value=${VALUE}" >> "$GITHUB_OUTPUT"
+      - name: Retrieve the scanned archive
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.image }}-scanned
+          path: ${{ runner.temp }}
+      - name: Install registry copy tool
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the same OCI archive without rebuilding
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ steps.version.outputs.value }}
+        run: skopeo copy --all --preserve-digests "oci-archive:$RUNNER_TEMP/hydra-release.oci.tar" "docker://$IMAGE"

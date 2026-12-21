@@ -8,6 +8,8 @@ from typing import Dict, List
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
+from hydra_common.execution_mode import SANDBOXED, TRUSTED
+
 from . import metrics, pipelines
 from .event_bus import event_bus
 from .models.job_definition import ScheduleConfig
@@ -22,6 +24,7 @@ from .utils.logging import setup_logging
 from .utils.run_logs import delete_output_older_than
 from .utils.schedule import plan_ticks, select_ticks
 from .utils.selectors import select_best_worker
+from .utils.worker_event_identity import EXPECTED_WORKER_PROTOCOL_VERSION
 from .utils.worker_ops import append_worker_op
 
 log = setup_logging("scheduler")
@@ -194,40 +197,55 @@ def _resolve_credential_refs(job: dict, db) -> dict:
 
 def list_online_workers(ttl_seconds: int, domain: str, respect_capacity: bool = True) -> List[Dict]:
     r = get_redis()
-    now = time.time()
     workers: List[Dict] = []
-    for key in r.scan_iter(f"workers:{domain}:*"):
-        parts = key.split(":")
-        worker_id = parts[2] if len(parts) > 2 else parts[-1]
-        data = r.hgetall(key)
-        hb = r.zscore(f"worker_heartbeats:{domain}", worker_id) or 0
-        # Determine online by TTL
-        online = (now - hb) <= ttl_seconds
-        if not online:
-            continue
-        expected_hash = get_domain_token_hash(domain)
-        worker_hash = data.get("domain_token_hash")
-        if expected_hash and worker_hash and worker_hash != expected_hash:
-            continue
-        worker = {
-            "worker_id": worker_id,
-            "os": data.get("os", ""),
-            "tags": (data.get("tags", "") or "").split(",") if data.get("tags") else [],
-            "allowed_users": (data.get("allowed_users", "") or "").split(",") if data.get("allowed_users") else [],
-            "max_concurrency": int(data.get("max_concurrency", 1)),
-            "current_running": int(data.get("current_running", 0)),
-            "hostname": data.get("hostname", ""),
-            "ip": data.get("ip", ""),
-            "subnet": data.get("subnet", ""),
-            "deployment_type": data.get("deployment_type", ""),
-            "state": data.get("state", "online"),
-            "capabilities": (data.get("capabilities", "") or "").split(",") if data.get("capabilities") else [],
-        }
-        # Only accept workers with available slots
-        if worker["state"] != "online":
-            continue
-        if (not respect_capacity) or (worker["current_running"] < worker["max_concurrency"]):
-            workers.append(worker)
+    heartbeat_key = f"worker_heartbeats:{domain}"
+    fresh_ids = r.zrangebyscore(heartbeat_key, time.time() - ttl_seconds, "+inf")
+    if not fresh_ids:
+        return workers
+    expected_hash = get_domain_token_hash(domain)
+    # Use the heartbeat index rather than scanning the Redis keyspace. Batch
+    # metadata reads so Redis RTT is paid per batch rather than per worker.
+    for start in range(0, len(fresh_ids), 200):
+        ids = fresh_ids[start : start + 200]
+        with r.pipeline(transaction=False) as batch:
+            for worker_id in ids:
+                batch.hgetall(f"workers:{domain}:{worker_id}")
+                batch.llen(f"job_queue:{domain}:{worker_id}")
+            records = batch.execute()
+        for worker_id, data, queued in zip(ids, records[::2], records[1::2]):
+            if not data or data.get("worker_protocol_version") != EXPECTED_WORKER_PROTOCOL_VERSION:
+                continue
+            worker_hash = data.get("domain_token_hash")
+            if expected_hash and worker_hash != expected_hash:
+                continue
+            try:
+                reported_running = max(0, int(data.get("current_running", 0)))
+                capacity = max(1, int(data.get("max_concurrency", 1)))
+            except (TypeError, ValueError):
+                continue
+            worker = {
+                "worker_id": worker_id,
+                "os": data.get("os", ""),
+                "tags": (data.get("tags", "") or "").split(",") if data.get("tags") else [],
+                "allowed_users": (data.get("allowed_users", "") or "").split(",") if data.get("allowed_users") else [],
+                "max_concurrency": capacity,
+                # Snapshot, not an atomic reservation: worker claims can race a
+                # heartbeat, but inbox depth covers the common unclaimed gap.
+                "current_running": reported_running + queued,
+                "reported_running": reported_running,
+                "queued": queued,
+                "hostname": data.get("hostname", ""),
+                "ip": data.get("ip", ""),
+                "subnet": data.get("subnet", ""),
+                "deployment_type": data.get("deployment_type", ""),
+                "state": data.get("state", "online"),
+                "capabilities": (data.get("capabilities", "") or "").split(",") if data.get("capabilities") else [],
+            }
+            # Only accept workers with available slots
+            if worker["state"] != "online":
+                continue
+            if (not respect_capacity) or (worker["current_running"] < worker["max_concurrency"]):
+                workers.append(worker)
     return workers
 
 
@@ -265,6 +283,15 @@ def _park(r, domain: str, run_id: str, delay: float) -> None:
     r.zadd(run_queue.delayed_key(domain), {run_id: time.time() + max(delay, 0.0)})
 
 
+def _dispatch_domain_order(domains: set[str], last_domain: str | None) -> list[str]:
+    """Rotate Redis BZPOPMAX key precedence after a successful pop."""
+    ordered = sorted(domains or {"prod"})
+    if last_domain not in ordered:
+        return ordered
+    next_index = ordered.index(last_domain) + 1
+    return ordered[next_index:] + ordered[:next_index]
+
+
 def scheduling_loop(stop_event: threading.Event):
     r = get_redis()
     db = get_db()
@@ -276,21 +303,26 @@ def scheduling_loop(stop_event: threading.Event):
     # above its normal max_concurrency.  0 means no cap (default: no cap).
     bypass_max_extra = int(os.getenv("SCHEDULER_BYPASS_MAX_EXTRA", "0"))
     log.info("Scheduling loop started (heartbeat TTL=%ss)", ttl)
+    last_domain = None
     while not stop_event.is_set():
         try:
-            domains = list(r.smembers("hydra:domains") or []) or ["prod"]
+            domains = _dispatch_domain_order(r.smembers("hydra:domains") or set(), last_domain)
             pending_keys = [run_queue.pending_key(d) for d in domains]
             popped = r.bzpopmax(pending_keys, timeout=2)
             if not popped:
                 continue
             key, member, _score = popped
             domain = key.split(":")[1] if ":" in key else "prod"
+            last_domain = domain
             run, job = _load_popped_run(r, db, domain, member)
             if run is None:
                 continue
             run_id = run["_id"]
             job_id = job["_id"]
             domain = run.get("domain") or job.get("domain", domain)
+            if run.get("execution_mode", TRUSTED) != job.get("execution_mode", TRUSTED):
+                log.error("Refusing to dispatch run %s: execution mode changed after enqueue", run_id)
+                continue
             bypass_concurrency = bool(job.get("bypass_concurrency", False))
             enqueue_reason = run.get("enqueue_reason")
             retry_attempt = int(run.get("retry_attempt") or 0)
@@ -374,8 +406,9 @@ def scheduling_loop(stop_event: threading.Event):
             if not claimed:
                 log.info("Run %s of job %s was claimed elsewhere before dispatch; skipping", run_id, job_id)
                 continue
-            dispatched_job = _resolve_credential_refs(job, db)
-            params = run_queue.run_params(job, claimed)
+            sandboxed = job.get("execution_mode") == SANDBOXED
+            dispatched_job = job if sandboxed else _resolve_credential_refs(job, db)
+            params = {} if sandboxed else run_queue.run_params(job, claimed)
 
             # Warn when dispatching a bypass_concurrency job to a worker that is
             # already at or above its normal concurrency limit.
@@ -399,6 +432,7 @@ def scheduling_loop(stop_event: threading.Event):
                 "job": _json_ready(dispatched_job),
                 "enqueued_ts": run_queue.to_epoch(claimed.get("enqueued_ts")) or time.time(),
                 "dispatch_ts": time.time(),
+                "dispatch_generation": claimed["dispatch_generation"],
                 "enqueue_reason": enqueue_reason,
                 "retry_attempt": retry_attempt,
                 "params": params,

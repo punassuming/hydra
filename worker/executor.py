@@ -7,6 +7,8 @@ import tempfile
 import time
 from typing import Callable, Dict, Optional, Tuple
 
+from hydra_common.execution_mode import sandbox_only_worker
+
 from .runtime import (
     _get_temp_dir,
     _resolve_shell,
@@ -17,6 +19,7 @@ from .utils.git import fetch_git_source, redact_token
 from .utils.os_exec import _run_with_callbacks, resolve_output_encoding, run_external
 from .utils.python_env import prepare_python_command
 from .utils.rsync import fetch_rsync_source
+from .utils.sandbox import execute_sandboxed_job
 from .utils.workspace_cache import get_workspace_cache
 
 _POWERSHELL_NAMES = {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
@@ -341,6 +344,14 @@ def execute_job(
     timings: Optional[Dict[str, float]] = None,
     timed_out_holder: Optional[Dict[str, bool]] = None,
 ) -> Tuple[int, str, str]:
+    execution_mode = job.get("execution_mode", "trusted")
+    if execution_mode == "sandboxed":
+        return execute_sandboxed_job(job, log_callback_out, log_callback_err, kill_event, timed_out_holder)
+    if execution_mode != "trusted":
+        return 125, "", "Unsupported job execution mode"
+    if sandbox_only_worker():
+        return 125, "", "Trusted execution is disabled on this sandbox-only worker"
+
     executor = job.get("executor") or {}
     timeout = job.get("timeout", 0) or None
     env = executor.get("env")

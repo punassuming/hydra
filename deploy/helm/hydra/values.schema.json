@@ -90,6 +90,21 @@
     "imagePullSecrets": {
       "type": "array"
     },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "requireExisting": { "type": "boolean" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "schedulerExtraIngress": { "type": "array", "items": { "type": "object" } },
+        "workerEgress": { "type": ["array", "null"], "items": { "type": "object" } }
+      }
+    },
     "serviceAccount": {
       "type": "object",
       "description": "Service account for Hydra's pods. Nothing in Hydra calls the Kubernetes API, so its token is not mounted by default.",
@@ -220,6 +235,14 @@
         "tolerations": { "type": "array" },
         "affinity": { "type": "object" },
         "podDisruptionBudget": { "$ref": "#/$defs/podDisruptionBudget" }
+      }
+    },
+    "outbound": {
+      "type": "object",
+      "properties": {
+        "webhookAllowedOrigins": { "type": "array", "items": { "type": "string" } },
+        "smtpAllowedRelays": { "type": "array", "items": { "type": "string" } },
+        "aiAllowLogExport": { "type": "boolean" }
       }
     },
     "orchestrator": {
