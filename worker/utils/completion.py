@@ -1,5 +1,12 @@
 import os
-from typing import Dict, Optional, Tuple
+import re
+from typing import Dict, List, Optional, Tuple
+
+# The line a worker puts in place of the middle of a long output (worker/utils/os_exec.py HeadTailBuffer and the Go
+# worker). Output checks must not match the worker's own words, nor text that only spans the cut.
+_OMISSION_LINE = re.compile(
+    r"\n\[hydra\] \.\.\. \d+ (?:characters|bytes) omitted by the worker \(HYDRA_MAX_LOG_BYTES\) \.\.\.\n"
+)
 
 
 class StreamMatcher:
@@ -37,8 +44,13 @@ def completion_matchers(job: Dict) -> Dict[str, StreamMatcher]:
     return _matchers_for(job.get("completion") or {})
 
 
+def _kept_parts(text: str) -> List[str]:
+    """The pieces of the command's own output in ``text``, without the worker's omission line between them."""
+    return _OMISSION_LINE.split(text or "")
+
+
 def _found(token: str, text: str, seen: Optional[set]) -> bool:
-    return token in text or (seen is not None and token in seen)
+    return any(token in part for part in _kept_parts(text)) or (seen is not None and token in seen)
 
 
 def _contains_all(text: str, needles: list, seen: Optional[set] = None) -> Tuple[bool, str]:

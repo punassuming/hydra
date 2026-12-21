@@ -13,7 +13,7 @@ from typing import Optional, Protocol
 
 from worker.executor import execute_job
 from worker.utils.artifacts import parse_artifact_marker
-from worker.utils.completion import evaluate_completion, evaluate_file_criteria
+from worker.utils.completion import completion_matchers, evaluate_completion, evaluate_file_criteria
 from worker.utils.params import inject_params
 
 from ..lifecycle import Lifecycle
@@ -127,10 +127,21 @@ def execute_run(sink: RunSink, run: dict, job: dict, kill_event: threading.Event
             started = time.time()
             attempt_timings: dict = {}
             tails = _Tails(sink)
+            # Output checks watch the stream: a long output comes back as only its head and tail.
+            matchers = completion_matchers(job)
+
+            def on_out(text: str, tails=tails, matchers=matchers) -> None:
+                matchers["stdout"].feed(text)
+                tails.write("stdout", text)
+
+            def on_err(text: str, tails=tails, matchers=matchers) -> None:
+                matchers["stderr"].feed(text)
+                tails.write("stderr", text)
+
             rc, stdout, stderr = execute_job(
                 job,
-                log_callback_out=lambda text: tails.write("stdout", text),
-                log_callback_err=lambda text: tails.write("stderr", text),
+                log_callback_out=on_out,
+                log_callback_err=on_err,
                 kill_event=kill_event,
                 timings=attempt_timings,
                 timed_out_holder=timed_out,
@@ -140,7 +151,7 @@ def execute_run(sink: RunSink, run: dict, job: dict, kill_event: threading.Event
             tails.flush_unstreamed(stdout, stderr)
             if attempt == 0:
                 timings = attempt_timings
-            success, reason = evaluate_completion(job, rc, stdout, stderr)
+            success, reason = evaluate_completion(job, rc, stdout, stderr, matchers)
             if success:
                 file_ok, file_reason = evaluate_file_criteria(job, started)
                 if not file_ok:

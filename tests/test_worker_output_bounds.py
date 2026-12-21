@@ -58,3 +58,67 @@ def test_kill_watchers_end_with_their_commands(runs, monkeypatch):
     while threading.active_count() > before and time.time() < deadline:
         time.sleep(0.1)
     assert threading.active_count() <= before
+
+
+def _clipped_run(monkeypatch, code):
+    """Run ``code`` with the worker's output limit at 64, feeding stream matchers like the worker does."""
+    monkeypatch.setenv("HYDRA_MAX_LOG_BYTES", "64")
+    return _run_with_callbacks([sys.executable, "-c", code], None, None, None, kill_event=threading.Event())
+
+
+def test_output_criteria_ignore_the_workers_omission_line(monkeypatch):
+    rc, out, err = _clipped_run(monkeypatch, "print('a' * 200)")
+    assert "HYDRA_MAX_LOG_BYTES" in out  # the kept output carries the worker's note
+    for criteria, expected in (
+        ({"stdout_not_contains": ["HYDRA_MAX_LOG_BYTES"]}, True),
+        ({"stdout_contains": ["HYDRA_MAX_LOG_BYTES"]}, False),
+        ({"stdout_contains": ["omitted by the worker"]}, False),
+    ):
+        job = {"completion": criteria}
+        matchers = completion_matchers(job)
+        matchers["stdout"].feed("a" * 200 + "\n")
+        assert evaluate_completion(job, rc, out, err, matchers)[0] is expected, criteria
+        assert evaluate_completion(job, rc, out, err)[0] is expected, criteria  # without stream matchers too
+
+
+def test_output_criteria_do_not_join_text_across_the_cut():
+    kept = "xxAB\n[hydra] ... 10 characters omitted by the worker (HYDRA_MAX_LOG_BYTES) ...\nCDxx"
+    job = {"completion": {"stdout_not_contains": ["AB\nCD", "ABCD"]}}
+    assert evaluate_completion(job, 0, kept, "", completion_matchers(job)) == (True, "criteria satisfied")
+
+
+class _FakeSink:
+    def __init__(self):
+        self.finished = None
+
+    def start(self, run, job):
+        pass
+
+    def log(self, stream, text):
+        pass
+
+    def artifact(self, name, metadata):
+        pass
+
+    def retrying(self, attempt, reason):
+        pass
+
+    def finish(self, status, returncode, reason, attempts, event_type, timings):
+        self.finished = (status, reason)
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    "criteria, status",
+    [({"stdout_contains": ["MIDDLE-MARK"]}, "success"), ({"stdout_not_contains": ["MIDDLE-MARK"]}, "failed")],
+)
+def test_lite_runner_checks_the_whole_stream(monkeypatch, criteria, status):
+    from hydra_lite.worker.runner import execute_run
+
+    monkeypatch.setenv("HYDRA_MAX_LOG_BYTES", "64")
+    code = "print('a' * 300); print('MIDDLE-MARK'); print('b' * 300)"
+    job = {"name": "long", "executor": {"type": "python", "code": code}, "completion": criteria}
+    sink = _FakeSink()
+    assert execute_run(sink, {"id": "run-1"}, job, threading.Event()) == status, sink.finished

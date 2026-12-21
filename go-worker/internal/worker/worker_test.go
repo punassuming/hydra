@@ -790,3 +790,32 @@ func TestEvaluateCompletion_UsesWhatTheStreamSaw(t *testing.T) {
 		t.Fatal("a forbidden string seen in the stream must fail the run")
 	}
 }
+
+func TestEvaluateCompletion_IgnoresTheOmissionLine(t *testing.T) {
+	long := strings.Repeat("a", 200)
+	kept, clipped := clipOutput(long, 64)
+	if !clipped || !strings.Contains(kept, "HYDRA_MAX_LOG_BYTES") {
+		t.Fatalf("expected a clipped output carrying the worker's note, got %q", kept)
+	}
+	r := &executor.ExecResult{ReturnCode: 0, Stdout: kept}
+	cases := []struct {
+		comp *executor.Completion
+		want bool
+	}{
+		{&executor.Completion{StdoutNotContains: []string{"HYDRA_MAX_LOG_BYTES"}}, true},
+		{&executor.Completion{StdoutContains: []string{"HYDRA_MAX_LOG_BYTES"}}, false},
+		{&executor.Completion{StdoutContains: []string{"omitted by the worker"}}, false},
+	}
+	for _, c := range cases {
+		out, _ := completionMatchers(c.comp)
+		out.feed(long)
+		if ok, reason := evaluateCompletionSeen(c.comp, r, out.snapshot(), nil); ok != c.want {
+			t.Errorf("%+v: got %v (%s), want %v", c.comp, ok, reason, c.want)
+		}
+	}
+	seam := &executor.ExecResult{Stdout: "xxAB\n[hydra] ... 10 bytes omitted by the worker (HYDRA_MAX_LOG_BYTES) ...\nCDxx"}
+	comp := &executor.Completion{StdoutNotContains: []string{"AB\nCD"}}
+	if ok, reason := evaluateCompletionSeen(comp, seam, nil, nil); !ok {
+		t.Errorf("text joined across the cut must not match: %s", reason)
+	}
+}

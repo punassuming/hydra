@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/user"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -988,6 +989,21 @@ func evaluateCompletion(comp *executor.Completion, r *executor.ExecResult) (bool
 	return evaluateCompletionSeen(comp, r, nil, nil)
 }
 
+// omissionLine is the line a worker puts in place of the middle of a long output. Output checks must not match the
+// worker's own words, nor text that only spans the cut.
+var omissionLine = regexp.MustCompile(`\n\[hydra\] \.\.\. \d+ (?:characters|bytes) omitted by the worker \(HYDRA_MAX_LOG_BYTES\) \.\.\.\n`)
+
+// keptContains reports whether token is in the command's own kept output, looking at the pieces on each side of
+// an omission line separately.
+func keptContains(text, token string) bool {
+	for _, part := range omissionLine.Split(text, -1) {
+		if strings.Contains(part, token) {
+			return true
+		}
+	}
+	return false
+}
+
 // evaluateCompletionSeen checks the criteria; seenOut and seenErr hold the strings a streamMatcher saw in the
 // full output, which the kept head and tail of a long output may no longer contain.
 func evaluateCompletionSeen(comp *executor.Completion, r *executor.ExecResult, seenOut, seenErr map[string]bool) (bool, string) {
@@ -1014,22 +1030,22 @@ func evaluateCompletionSeen(comp *executor.Completion, r *executor.ExecResult, s
 	}
 
 	for _, token := range comp.StdoutContains {
-		if !strings.Contains(r.Stdout, token) && !seenOut[token] {
+		if !keptContains(r.Stdout, token) && !seenOut[token] {
 			return false, fmt.Sprintf("stdout missing '%s'", token)
 		}
 	}
 	for _, token := range comp.StdoutNotContains {
-		if token != "" && (strings.Contains(r.Stdout, token) || seenOut[token]) {
+		if token != "" && (keptContains(r.Stdout, token) || seenOut[token]) {
 			return false, fmt.Sprintf("stdout found forbidden '%s'", token)
 		}
 	}
 	for _, token := range comp.StderrContains {
-		if !strings.Contains(r.Stderr, token) && !seenErr[token] {
+		if !keptContains(r.Stderr, token) && !seenErr[token] {
 			return false, fmt.Sprintf("stderr missing '%s'", token)
 		}
 	}
 	for _, token := range comp.StderrNotContains {
-		if token != "" && (strings.Contains(r.Stderr, token) || seenErr[token]) {
+		if token != "" && (keptContains(r.Stderr, token) || seenErr[token]) {
 			return false, fmt.Sprintf("stderr found forbidden '%s'", token)
 		}
 	}
