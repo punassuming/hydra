@@ -696,7 +696,8 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		"job_id":     jobID,
 		// Lets the scheduler's failover apply the job's retry policy (with
 		// the right attempt count) if this worker dies mid-run.
-		"retry_attempt": retryAttempt,
+		"retry_attempt":       retryAttempt,
+		"dispatch_generation": env.DispatchGeneration,
 	})
 	w.rdb.SAdd(ctx, fmt.Sprintf("worker_running_set:%s:%s", w.cfg.Domain, w.cfg.WorkerID), runID)
 	w.rdb.HIncrBy(ctx, fmt.Sprintf("workers:%s:%s", w.cfg.Domain, w.cfg.WorkerID), "current_running", 1)
