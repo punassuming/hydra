@@ -54,6 +54,7 @@ class WorkspaceCache:
         self.ttl = ttl_seconds
         self.persist = persist
         self._lock = threading.Lock()
+        self._active: dict[str, tuple[threading.Lock, int]] = {}
         os.makedirs(self.root, exist_ok=True)
 
     # ------------------------------------------------------------------
@@ -90,40 +91,69 @@ class WorkspaceCache:
         cache_key = self._cache_key(source_config)
         cache_path = os.path.join(self.root, domain, job_id, cache_key)
 
-        with self._lock:
-            if os.path.isdir(cache_path):
-                self._touch(cache_path)
-                if cache_mode == "always":
-                    pass  # never re-fetch
-                elif source_config.get("protocol", "git") == "git":
-                    self._git_update(cache_path, source_config)
-            elif cache_mode == "always":
-                raise FileNotFoundError(f"cache mode is 'always' but no cached workspace exists at {cache_path}")
-            else:
-                os.makedirs(cache_path, exist_ok=True)
+        entry_lock, release = self._pin(cache_path)
+        shared = False
+        try:
+            with entry_lock:
+                if os.path.isdir(cache_path):
+                    self._touch(cache_path)
+                    if cache_mode == "always":
+                        pass  # never re-fetch
+                    elif source_config.get("protocol", "git") == "git":
+                        self._git_update(cache_path, source_config)
+                elif cache_mode == "always":
+                    raise FileNotFoundError(f"cache mode is 'always' but no cached workspace exists at {cache_path}")
+                else:
+                    os.makedirs(cache_path, exist_ok=True)
+                    try:
+                        fetch_fn(cache_path, source_config)
+                    except BaseException:
+                        # Leave nothing behind: an empty or half-fetched entry would count as a cache hit next time.
+                        shutil.rmtree(cache_path, ignore_errors=True)
+                        raise
+                    self._touch(cache_path)
+                if workspace_isolation() == "shared":
+                    shared = True
+                    return cache_path, release
+                # Each run works in its own copy, made while this entry lock is held so no update or eviction changes the
+                # entry mid-copy. The entry stays a clean mirror: what a run writes never reaches the next run, and
+                # two runs of one job never see each other's files.
+                run_dir = tempfile.mkdtemp(prefix=f"hydra-run-{job_id}-")
                 try:
-                    fetch_fn(cache_path, source_config)
+                    shutil.copytree(
+                        cache_path, run_dir, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".hydra_cache_ts")
+                    )
                 except BaseException:
-                    # Leave nothing behind: an empty or half-fetched entry would count as a cache hit next time.
-                    shutil.rmtree(cache_path, ignore_errors=True)
+                    shutil.rmtree(run_dir, ignore_errors=True)
                     raise
-                self._touch(cache_path)
-            self._evict_if_needed()
-            if workspace_isolation() == "shared":
-                return cache_path, lambda: None  # the old behaviour: runs share the entry
-            # Each run works in its own copy, made while the lock is held so no update or eviction changes the
-            # entry mid-copy. The entry stays a clean mirror: what a run writes never reaches the next run, and
-            # two runs of one job never see each other's files.
-            run_dir = tempfile.mkdtemp(prefix=f"hydra-run-{job_id}-")
-            try:
-                shutil.copytree(
-                    cache_path, run_dir, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".hydra_cache_ts")
-                )
-            except BaseException:
-                shutil.rmtree(run_dir, ignore_errors=True)
-                raise
+            return run_dir, lambda: shutil.rmtree(run_dir, ignore_errors=True)
+        finally:
+            if not shared:
+                release()
 
-        return run_dir, lambda: shutil.rmtree(run_dir, ignore_errors=True)
+    def _pin(self, path: str) -> tuple[threading.Lock, Callable[[], None]]:
+        # Count users before waiting on the per-entry lock, so eviction cannot
+        # remove the backing tree while any user is working on or waiting for it.
+        with self._lock:
+            current = self._active.get(path)
+            lock, count = current if current else (threading.Lock(), 0)
+            self._active[path] = (lock, count + 1)
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            with self._lock:
+                if released:
+                    return
+                released = True
+                _, count = self._active[path]
+                if count == 1:
+                    del self._active[path]
+                else:
+                    self._active[path] = (lock, count - 1)
+                self._evict_if_needed()
+
+        return lock, release
 
     def cleanup_all(self) -> None:
         """Remove the entire cache tree (called on worker shutdown if persist is False)."""
@@ -199,9 +229,14 @@ class WorkspaceCache:
                 entries.append((self._last_used(dirpath), dirpath))
         entries.sort()  # oldest first
         for _ts, path in entries:
-            if _dir_size_mb(self.root) <= self.max_mb:
+            if total <= self.max_mb:
                 break
+            if path in self._active:
+                continue
+            entry_size = _dir_size_mb(path)
             shutil.rmtree(path, ignore_errors=True)
+            if not os.path.isdir(path):
+                total -= entry_size
 
 
 # ---------------------------------------------------------------------------

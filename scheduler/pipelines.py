@@ -134,11 +134,18 @@ def start_queued_runs(r, db, pipeline_id: str) -> int:
 
 def _latest_run(db, run_id: str) -> Optional[dict]:
     """The task run behind ``run_id``, following retries (a retry run's ``retry_of`` names the run it retries)."""
-    run = db.job_runs.find_one({"_id": run_id}, {"status": 1, "retry_of": 1, "completion_reason": 1})
+    projection = {"status": 1, "retry_of": 1, "completion_reason": 1, "completion_followup": 1}
+    run = db.job_runs.find_one({"_id": run_id}, projection)
     seen = {run_id}
     while run is not None and run.get("status") in ("failed", "timed_out"):
-        nxt = db.job_runs.find_one({"retry_of": run["_id"]}, {"status": 1, "retry_of": 1, "completion_reason": 1})
+        nxt = db.job_runs.find_one({"retry_of": run["_id"]}, projection)
         if nxt is None or nxt["_id"] in seen:
+            followup = run.get("completion_followup") or {}
+            # The terminal update and the promise to create a retry are atomic. Do not
+            # settle this task as failed while that retry is still owed, including in
+            # reconciliation (which runs concurrently with event ingestion).
+            if followup.get("action") == "retry" and followup.get("phase") == "post" and followup.get("next_at"):
+                return {**run, "status": run_queue.RUNNING}
             break
         seen.add(nxt["_id"])
         run = nxt
@@ -294,12 +301,14 @@ def _queue_task_run(r, db, doc: dict, spec: dict, run_id: str, job: dict, tasks:
 # ---------------------------------------------------------------------------
 
 
-def on_task_run_changed(r, db, run: Optional[dict]) -> None:
+def on_task_run_changed(r, db, run: Optional[dict], *, raise_on_error: bool = False) -> None:
     """A task run started or finished: move its pipeline run forward."""
     if isinstance(run, dict) and isinstance(run.get("pipeline_run_id"), str):
         try:
             advance(r, db, run["pipeline_run_id"])
         except Exception:
+            if raise_on_error:
+                raise
             log.exception("Could not advance pipeline run %s", run.get("pipeline_run_id"))
 
 

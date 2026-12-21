@@ -51,3 +51,43 @@ describe("API_BASE resolution", () => {
     expect(url.origin).toBe("http://localhost:8000");
   });
 });
+
+describe("credential scoping", () => {
+  beforeEach(() => vi.resetModules());
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("purges previously stored aliases, and keeps new credentials out of storage and URLs", async () => {
+    localStorage.setItem("hydra_token_map", JSON.stringify({ admin: "old-admin", prod: "alias" }));
+    const client = await import("../client");
+    expect(localStorage.getItem("hydra_token_map")).toBeNull();
+    expect(client.getAdminToken()).toBeUndefined();
+    client.setActiveDomain("prod");
+    client.setTokenForDomain("admin", "new-admin");
+    expect(client.getEffectiveToken()).toBeUndefined();
+    client.setTokenPreference("admin");
+    expect(client.getEffectiveToken()).toBe("new-admin");
+    expect(localStorage.getItem("hydra_token_map")).toBeNull();
+    expect(sessionStorage.getItem("hydra_token_map")).toBeNull();
+    expect(client.streamUrl()).not.toContain("new-admin");
+    expect(client.runStreamUrl("run")).not.toContain("new-admin");
+  });
+
+  it("uses an explicit import token only for its own request", async () => {
+    const client = await import("../client");
+    client.setActiveDomain("prod");
+    client.setTokenForDomain("prod", "normal");
+    const calls: [URL, string | null][] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+      calls.push([new URL(url), new Headers(init.headers).get("x-api-key")]);
+      return new Response("{}");
+    }));
+    await Promise.all([
+      client.apiClient.postWithToken("/jobs/", {}, { token: "temporary", domain: "import" }),
+      client.apiClient.get("/jobs/"),
+    ]);
+    expect(calls.map(([url, key]) => [url.searchParams.get("domain"), key])).toEqual([
+      ["import", "temporary"], ["prod", "normal"],
+    ]);
+    expect(client.getEffectiveToken()).toBe("normal");
+  });
+});

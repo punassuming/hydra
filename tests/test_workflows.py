@@ -237,3 +237,35 @@ def test_wheel_workflow_only_writes_to_the_release_and_checks_the_package_data()
     assert data["permissions"] == {"contents": "read"}  # write is granted to the single job that uploads
     text = (WORKFLOW_DIR / "release-wheel.yml").read_text(encoding="utf-8")
     assert "gh release upload" in text and "hydra_lite/daemon/static/index.html" in text and "uv==0.5.13" in text
+
+
+def test_release_artifacts_require_same_commit_verification():
+    verify = load(WORKFLOW_DIR / "release-verify.yml")["jobs"]
+    assert "if" not in verify["acceptance"]
+    assert verify["acceptance"]["needs"] == "resolve"
+    scan_steps = verify["security-audit"]["steps"]
+    assert not any(step.get("continue-on-error") for step in scan_steps)
+    assert any("uv export --frozen --all-extras" in step.get("run", "") for step in scan_steps)
+    for workflow in ("push-images.yml", "release-wheel.yml"):
+        jobs = load(WORKFLOW_DIR / workflow)["jobs"]
+        assert jobs["verify"]["uses"] == "./.github/workflows/release-verify.yml"
+        artifact_jobs = [job for name, job in jobs.items() if name != "verify"]
+        for job in artifact_jobs:
+            assert "verify" in job["needs"]
+            checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+            assert checkout["with"]["ref"] == "${{ needs.verify.outputs.sha }}"
+
+
+def test_all_image_scans_gate_archive_publishing_and_wheel_smoke_precedes_upload():
+    jobs = load(WORKFLOW_DIR / "push-images.yml")["jobs"]
+    assert "build-and-scan" in jobs["publish"]["needs"]
+    scan = next(step for step in jobs["build-and-scan"]["steps"] if "trivy-action" in step.get("uses", ""))
+    assert scan["with"]["exit-code"] == "1" and scan["with"]["severity"] == "HIGH,CRITICAL"
+    assert "input" in scan["with"]
+    publish = jobs["publish"]["steps"]
+    assert not any("build-push-action" in step.get("uses", "") for step in publish)
+    assert any("--preserve-digests" in step.get("run", "") for step in publish)
+    wheel = load(WORKFLOW_DIR / "release-wheel.yml")["jobs"]["wheel"]["steps"]
+    smoke = next(i for i, step in enumerate(wheel) if "lite_install_smoke.py" in step.get("run", ""))
+    upload = next(i for i, step in enumerate(wheel) if "gh release upload" in step.get("run", ""))
+    assert smoke < upload

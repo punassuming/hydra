@@ -44,6 +44,26 @@ set +a
 : "${SCHEDULER_REDIS_PASSWORD:?missing Redis control password}"
 
 test -f "$backup_dir/MANIFEST"
+# The manifest is data, never shell source. Old backups didn't capture the
+# Mongo image, so require an explicit version from the one that wrote them.
+mongo_image=${HYDRA_RESTORE_MONGO_IMAGE:-$(sed -n 's/^mongo_image=//p' "$backup_dir/MANIFEST")}
+redis_image=${HYDRA_RESTORE_REDIS_IMAGE:-$(sed -n 's/^redis_image=//p' "$backup_dir/MANIFEST")}
+redis_image=${redis_image:-redis:7-alpine}
+: "${mongo_image:?set HYDRA_RESTORE_MONGO_IMAGE to the Mongo image which wrote this older backup}"
+# Reject option-like strings and arbitrary images sourced from a backup.
+# On a trusted host the operator may explicitly override these references.
+if [[ -z "${HYDRA_RESTORE_MONGO_IMAGE:-}" && ! "$mongo_image" =~ ^(docker\.io/library/)?mongo(:[0-9][a-zA-Z0-9._-]*|@sha256:[a-f0-9]{64})$ ]]; then
+  printf 'unrecognized Mongo backup image; set a trusted HYDRA_RESTORE_MONGO_IMAGE explicitly\n' >&2
+  exit 1
+fi
+if [[ -z "${HYDRA_RESTORE_REDIS_IMAGE:-}" && ! "$redis_image" =~ ^(docker\.io/library/)?redis(:[0-9][a-zA-Z0-9._-]*|@sha256:[a-f0-9]{64})$ ]]; then
+  printf 'unrecognized Redis backup image; set a trusted HYDRA_RESTORE_REDIS_IMAGE explicitly\n' >&2
+  exit 1
+fi
+if [[ "$mongo_image" == -* || "$redis_image" == -* || "$mongo_image$redis_image" =~ [[:space:]] ]]; then
+  printf 'invalid restore image reference\n' >&2
+  exit 1
+fi
 (cd "$backup_dir" && sha256sum -c SHA256SUMS >/dev/null)
 for datastore in mongo redis; do
   gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
@@ -58,9 +78,9 @@ for datastore in mongo redis; do
     sh -ec "cd /target && tar -xf /backup/${datastore}.tar"
 done
 docker network create --internal "$network" >/dev/null
-docker run -d --name "$mongo_container" --network "$network" -v "${mongo_volume}:/data/db" mongo:6.0 \
+docker run -d --name "$mongo_container" --network "$network" -v "${mongo_volume}:/data/db" "$mongo_image" \
   mongod --auth --bind_ip_all --setParameter diagnosticDataCollectionEnabled=false >/dev/null
-docker run -d --name "$redis_container" --network "$network" -e "SCHEDULER_REDIS_PASSWORD=$SCHEDULER_REDIS_PASSWORD" -v "${redis_volume}:/data" redis:7-alpine \
+docker run -d --name "$redis_container" --network "$network" -e "SCHEDULER_REDIS_PASSWORD=$SCHEDULER_REDIS_PASSWORD" -v "${redis_volume}:/data" "$redis_image" \
   sh -ec 'exec redis-server --appendonly yes --requirepass "$SCHEDULER_REDIS_PASSWORD"' >/dev/null
 
 for _ in $(seq 1 30); do

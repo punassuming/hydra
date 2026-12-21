@@ -487,3 +487,16 @@ func writeFakePythonScript(t *testing.T, importSucceeds bool) string {
 	}
 	return path
 }
+
+func TestNonTrustedExecutionModeCannotReachHost(t *testing.T) {
+	for _, mode := range []string{"sandboxed", "unknown"} {
+		env := &JobEnvelope{Job: JobDef{
+			ExecutionMode: mode,
+			Executor:      ExecutorSpec{Type: "shell", Script: "echo must-not-run"},
+		}}
+		result := Execute(context.Background(), env, nil, nil)
+		if result.ReturnCode != 126 || result.Stdout != "" {
+			t.Fatalf("mode %q was not rejected: %+v", mode, result)
+		}
+	}
+}

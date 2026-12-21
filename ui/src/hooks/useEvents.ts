@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { SchedulerEvent } from "../types";
-import { streamUrl } from "../api/client";
+import { subscribeToStream } from "../api/client";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 
 export function useSchedulerEvents(limit = 50) {
@@ -8,8 +8,9 @@ export function useSchedulerEvents(limit = 50) {
   const { domain } = useActiveDomain();
 
   useEffect(() => {
-    const source = new EventSource(streamUrl());
-    source.onmessage = (evt) => {
+    setEvents([]);
+    return subscribeToStream("/events/stream", (evt) => {
+      if (evt.type !== "message") return;
       try {
         const parsed = JSON.parse(evt.data) as SchedulerEvent;
         const evDomain = (parsed?.payload as any)?.domain;
@@ -23,11 +24,7 @@ export function useSchedulerEvents(limit = 50) {
       } catch (err) {
         console.error("failed to parse event", err);
       }
-    };
-    // No onerror close: EventSource reconnects by itself after a dropped connection or a scheduler restart.
-    return () => {
-      source.close();
-    };
+    }, { domain, reconnect: true, onRestart: () => setEvents([]) });
   }, [limit, domain]);
 
   return events;

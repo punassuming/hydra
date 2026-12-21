@@ -116,6 +116,13 @@ def _detect_shells() -> list[str]:
 
 def _detect_capabilities() -> list[str]:
     """Return executor types proven usable on this host."""
+    from worker.utils.execution_mode import SANDBOX_ONLY_CAPABILITY, sandbox_only_worker
+
+    from .utils.sandbox import sandbox_capability
+
+    isolated = sandbox_capability()
+    if sandbox_only_worker():
+        return [SANDBOX_ONLY_CAPABILITY, *([isolated, "shell", "python"] if isolated else [])]
     capabilities: list[str] = []
     shells = _detect_shells()
     if shells:
@@ -146,4 +153,6 @@ def _detect_capabilities() -> list[str]:
             capabilities.append("sql")
 
     capabilities.extend(("http", "sensor"))
+    if isolated:
+        capabilities.extend(cap for cap in (isolated, "shell", "python") if cap not in capabilities)
     return capabilities

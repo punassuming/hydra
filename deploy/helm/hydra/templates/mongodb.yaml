@@ -61,17 +61,18 @@ spec:
             - "diagnosticDataCollectionEnabled=false"
           {{- if .Values.mongodb.auth.enabled }}
           # Creates the root user on first start (empty data volume only).
-          # The scheduler signs in with it through MONGO_URL in the Secret.
+          # Production uses a separate scheduler application credential;
+          # the bundled demo fallback still shares the root account.
           env:
             - name: MONGO_INITDB_ROOT_USERNAME
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "hydra.secretName" . }}
+                  name: {{ .Values.mongodb.auth.rootExistingSecret | default (include "hydra.secretName" .) }}
                   key: MONGO_ROOT_USERNAME
             - name: MONGO_INITDB_ROOT_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "hydra.secretName" . }}
+                  name: {{ .Values.mongodb.auth.rootExistingSecret | default (include "hydra.secretName" .) }}
                   key: MONGO_ROOT_PASSWORD
           {{- end }}
           ports:

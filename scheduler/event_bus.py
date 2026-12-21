@@ -8,6 +8,7 @@ orchestrator still reach the browsers connected to any API replica. Without Redi
 before.
 """
 
+import asyncio
 import json
 import logging
 import queue
@@ -21,9 +22,43 @@ log = logging.getLogger("scheduler.event_bus")
 REDIS_CHANNEL = "hydra:events"
 
 
+class AsyncSubscriber:
+    """One bounded queue and a coalesced, thread-safe event-loop wakeup."""
+
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._ready = asyncio.Event()
+        self._queue: queue.Queue = queue.Queue(maxsize=256)
+        self._lock = threading.Lock()
+
+    def put_nowait(self, event: Dict) -> None:
+        with self._lock:
+            was_empty = self._queue.empty()
+            self._queue.put_nowait(event)
+            if was_empty:
+                try:
+                    self._loop.call_soon_threadsafe(self._ready.set)
+                except RuntimeError:
+                    # A publisher can hold a snapshot after its stream unsubscribed.
+                    pass
+
+    async def get(self) -> Dict:
+        while True:
+            await self._ready.wait()
+            with self._lock:
+                try:
+                    event = self._queue.get_nowait()
+                except queue.Empty:
+                    self._ready.clear()
+                    continue
+                if self._queue.empty():
+                    self._ready.clear()
+                return event
+
+
 class SchedulerEventBus:
     def __init__(self):
-        self._subscribers: Dict[str, queue.Queue] = {}
+        self._subscribers: Dict[str, queue.Queue | AsyncSubscriber] = {}
         self._lock = threading.Lock()
         self._origin = uuid.uuid4().hex
         self._get_redis: Optional[Callable] = None
@@ -37,6 +72,13 @@ class SchedulerEventBus:
         with self._lock:
             self._subscribers[identifier] = q
         return identifier, q
+
+    def subscribe_async(self) -> Tuple[str, AsyncSubscriber]:
+        identifier = f"sub-{time.time_ns()}-{uuid.uuid4().hex[:6]}"
+        subscriber = AsyncSubscriber()
+        with self._lock:
+            self._subscribers[identifier] = subscriber
+        return identifier, subscriber
 
     def unsubscribe(self, identifier: str):
         with self._lock:

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"net/url"
 	"os"
 	"strings"
 )
@@ -9,9 +10,9 @@ import (
 // tests/fixtures/job_env_contract.json pins both workers to the same lists.
 //
 // WORKER_JOB_ENV chooses what a job gets from the worker's environment:
-// "scrub" (default) everything except Hydra's own credentials, "minimal" only
-// the basics a process needs, "inherit" everything. WORKER_JOB_ENV_PASSTHROUGH
-// (comma-separated names) keeps named variables in any mode.
+// "minimal" (default) keeps only the basics a process needs, "scrub" keeps
+// everything except Hydra's own credentials, and "inherit" keeps everything.
+// WORKER_JOB_ENV_PASSTHROUGH accepts non-Hydra variable names.
 
 const (
 	jobEnvModeVar        = "WORKER_JOB_ENV"
@@ -75,7 +76,7 @@ func jobEnvMode(lookup func(string) string) string {
 	case "scrub", "minimal", "inherit":
 		return mode
 	default:
-		return "scrub"
+		return "minimal"
 	}
 }
 
@@ -100,15 +101,24 @@ func baseJobEnv(environ []string) []string {
 	}
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
-		k, _, ok := strings.Cut(entry, "=")
+		k, value, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue
 		}
 		upper := strings.ToUpper(k)
 		switch {
-		case keep[k]:
+		case keep[k] && !hydraOwnSecrets[upper]:
 		case mode == "scrub" && !hydraOwnSecrets[upper]:
 		case mode == "minimal" && (minimalKeepUpper[upper] || hasAnyPrefix(upper, minimalKeepPrefixes)):
+			if upper == "HTTP_PROXY" || upper == "HTTPS_PROXY" {
+				if !strings.Contains(value, "://") {
+					value = "//" + value
+				}
+				proxy, err := url.Parse(value)
+				if err != nil || proxy.User != nil {
+					continue
+				}
+			}
 		default:
 			continue
 		}

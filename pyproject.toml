@@ -18,6 +18,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Local, read-only MCP sidecar for an already running Lite daemon.
+mcp = ["mcp==1.30.0"]
 # SQL executor/sensor support (the worker advertises `sql` only when SQLAlchemy imports).
 sql = [
     "SQLAlchemy==2.0.36",
@@ -38,6 +40,7 @@ full = [
 
 [project.scripts]
 hydra-ctl = "cli.__main__:entrypoint"
+hydra-lite-mcp = "hydra_lite.mcp_server:entrypoint"
 
 [tool.setuptools.packages.find]
 include = ["cli*", "scheduler*", "worker*", "hydra_lite*"]

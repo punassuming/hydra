@@ -123,3 +123,15 @@ def test_cli_backup(tmp_path, monkeypatch, capsys):
     assert _content(dest)["jobs"] == ["fixture-job"]
     assert main(["lite", "backup", str(dest)]) == 1 and "already exists" in capsys.readouterr().err
     assert main(["lite", "backup", str(dest), "--force"]) == 0
+
+
+def test_cli_backup_never_overwrites_live_database(tmp_path, monkeypatch, capsys):
+    from cli.__main__ import main
+
+    monkeypatch.setenv("HYDRA_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HYDRA_CONFIG_DIR", str(tmp_path / "cfg"))
+    db = tmp_path / "hydra.db"
+    shutil.copy(FIXTURE, db)
+    assert main(["lite", "backup", str(db), "--force"]) == 1
+    assert "live database" in capsys.readouterr().err
+    assert _content(db)["jobs"] == ["fixture-job"]

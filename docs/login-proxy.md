@@ -9,7 +9,10 @@ the API so that:
   ad hoc runs, backfills and pipeline runs (`requested_by`) and on job edits (`changed_by_user` in the job's
   version history).
 
-The tokens still decide what someone may do. The proxy decides who can get to the page.
+The tokens still decide what someone may do. The proxy decides who can get to the page. Hydra accepts tokens in
+`X-API-Key` or `Authorization: Bearer` headers, including for streaming; query-string credentials are no longer
+accepted. Update the API and UI together. The UI holds credentials only in the current page's memory, so a reload
+requires signing in again. Rotate any long-lived token known to have appeared in old access logs.
 
 ## How it fits together
 
@@ -59,15 +62,16 @@ header only when `HYDRA_TRUSTED_USER_HEADER` names it, which the chart sets when
 
 ## What it does not cover
 
-- **Other ways in.** Anyone who reaches the scheduler without going through the proxy (the API host if you keep
-  `ingress.scheduler.enabled`, a port-forward, another pod) can send any `X-Forwarded-Email` they like, and Hydra will
-  log it. Treat the user as an audit label, not proof. Keep the API host off, or limit who can reach it, when the
-  label matters. NetworkPolicies that let only the proxy, the workers and the orchestrator reach the scheduler close
-  this inside the cluster.
+- **Other ways in.** With the proxy enabled the chart suppresses the scheduler ingress, requires a ClusterIP Service,
+  and restricts in-cluster ingress to the same release's proxy and domain-seeding pods. Use a CNI that enforces
+  NetworkPolicy and verify it on the deployed cluster. Allow any trusted Prometheus/KEDA peers explicitly via
+  `networkPolicy.schedulerExtraIngress`. Those peers, Kubernetes administrators with port-forward rights, and
+  other cluster-level access can still reach the API directly: the forwarded identity is an audit label, not
+  authentication. Don't permit public scheduler access or trust it as proof of a human identity.
 - **Per-user permissions.** Everyone who signs in still needs a token, and a token's rights are the same whoever
   holds it.
-- **`hydra-ctl` from outside the cluster.** It can't do a browser sign-in. Use a port-forward, or keep the API host
-  for it and accept the point above.
+- **`hydra-ctl` from outside the cluster.** It can't do a browser sign-in. An authorized operator can use an
+  RBAC-restricted port-forward; use a scoped API token and don't treat headers from that route as a human identity.
 - **Lite.** Lite listens on localhost and has no proxy setup.
 
 Settings that change oauth2-proxy itself (cookie lifetime, extra providers) go in `authProxy.extraArgs`; see

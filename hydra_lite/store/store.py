@@ -30,6 +30,7 @@ MIN_SQLITE = (3, 35, 0)
 # (killed, lost...) lives in completion_reason and the run_events type, not in a new status.
 TERMINAL_STATUSES = tuple(sorted(TERMINAL_STATES))
 OPEN_STATUSES = ("pending", "dispatched", "running")
+_RUN_SUMMARY_COLUMNS = "id, job_id, status, queued_at, start_ts, end_ts, returncode"
 
 
 def run_date_params(scheduled_ts: datetime) -> dict:
@@ -62,6 +63,22 @@ def latest_version() -> int:
 
 class NotFound(LookupError):
     pass
+
+
+class JobRevisionConflict(ValueError):
+    """The job changed since the operator saw the proposal."""
+
+
+class JobRemovalBlocked(ValueError):
+    """The job still has active work or other jobs depend on it."""
+
+
+class JobInPipeline(ValueError):
+    """Removing the job would orphan a pipeline task."""
+
+    def __init__(self, names: list[str]):
+        super().__init__(", ".join(names))
+        self.names = names
 
 
 class DuplicateJobName(ValueError):
@@ -262,6 +279,31 @@ class Store:
             raise NotFound(job_id)
         return self._job_row(row)
 
+    @staticmethod
+    def _job_revision(conn: sqlite3.Connection, job_id: str) -> int:
+        return conn.execute(
+            "SELECT COALESCE(MAX(version),0) FROM job_versions WHERE job_id=?", (job_id,)
+        ).fetchone()[0]
+
+    def get_job_for_review(self, job_id: str) -> tuple[dict, dict]:
+        """One read snapshot of the definition revision and removal impact."""
+        with self._reader() as conn:
+            row = conn.execute(
+                "SELECT j.*, (SELECT MAX(v.version) FROM job_versions v WHERE v.job_id=j.id) AS revision,"
+                " (SELECT COUNT(*) FROM runs r WHERE r.job_id=j.id) AS run_history,"
+                " (SELECT COUNT(*) FROM runs r WHERE r.job_id=j.id AND"
+                " (r.status IN ('pending','dispatched','running') OR r.followups_pending>0)) AS active_work,"
+                " (SELECT COUNT(*) FROM jobs d, json_each(d.definition, '$.depends_on') dep"
+                " WHERE dep.value=j.id AND d.id!=j.id) AS dependent_jobs,"
+                " EXISTS(SELECT 1 FROM pipelines p, json_each(p.definition, '$.tasks') t"
+                " WHERE json_extract(t.value, '$.job_id')=j.id) AS used_by_pipeline"
+                " FROM jobs j WHERE j.id=?", (job_id,)
+            ).fetchone()
+        if row is None:
+            raise NotFound(job_id)
+        impact = {key: row[key] for key in ("revision", "run_history", "active_work", "dependent_jobs")}
+        return self._job_row(row), {**impact, "used_by_pipeline": bool(row["used_by_pipeline"])}
+
     def get_job_by_name(self, name: str) -> dict:
         with self._reader() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE name=?", (name,)).fetchone()
@@ -280,7 +322,9 @@ class Store:
             rows = conn.execute(sql, args).fetchall()
         return [self._job_row(r) for r in rows]
 
-    def update_job(self, job_id: str, patch: dict, changed_by: Optional[str] = None) -> dict:
+    def update_job(
+        self, job_id: str, patch: dict, changed_by: Optional[str] = None, *, expected_version: int | None = None
+    ) -> dict:
         """Shallow-merge ``patch`` (top-level keys replace), recording a new version."""
         ts = iso(now_utc())
         try:
@@ -288,12 +332,15 @@ class Store:
                 row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
                 if not row:
                     raise NotFound(job_id)
+                revision = self._job_revision(c, job_id)
+                if expected_version is not None and expected_version != revision:
+                    raise JobRevisionConflict(job_id)
                 body = json.loads(row["definition"])
                 body.update({k: v for k, v in patch.items() if k not in ("_id", "created_at", "updated_at")})
                 name = body.get("name") or row["name"]
                 enabled = _enabled(body, bool(row["enabled"]))
                 next_run = norm_ts((body.get("schedule") or {}).get("next_run_at"))
-                version = c.execute("SELECT COALESCE(MAX(version),0)+1 FROM job_versions WHERE job_id=?", (job_id,)).fetchone()[0]
+                version = revision + 1
                 c.execute(
                     "UPDATE jobs SET name=?, definition=?, enabled=?, next_run_at=?, updated_at=? WHERE id=?",
                     (name, _dumps(body), enabled, next_run, ts, job_id),
@@ -308,10 +355,27 @@ class Store:
             raise
         return self.get_job(job_id)
 
-    def delete_job(self, job_id: str) -> None:
+    def delete_job(self, job_id: str, *, expected_version: int | None = None) -> None:
         with self._tx() as c:
-            if c.execute("DELETE FROM jobs WHERE id=?", (job_id,)).rowcount == 0:
+            if not c.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone():
                 raise NotFound(job_id)
+            if expected_version is not None and expected_version != self._job_revision(c, job_id):
+                raise JobRevisionConflict(job_id)
+            pipelines = self._pipeline_names_using_job(c, job_id)
+            if pipelines:
+                raise JobInPipeline(pipelines)
+            if expected_version is not None:
+                active = c.execute(
+                    "SELECT 1 FROM runs WHERE job_id=? AND "
+                    "(status IN ('pending','dispatched','running') OR followups_pending>0) LIMIT 1", (job_id,)
+                ).fetchone()
+                job_dep = c.execute(
+                    "SELECT 1 FROM jobs d, json_each(d.definition, '$.depends_on') dep"
+                    " WHERE dep.value=? AND d.id!=? LIMIT 1", (job_id, job_id)
+                ).fetchone()
+                if active or job_dep:
+                    raise JobRemovalBlocked(job_id)
+            c.execute("DELETE FROM jobs WHERE id=?", (job_id,))
 
     def list_versions(self, job_id: str) -> list[dict]:
         with self._reader() as conn:
@@ -604,6 +668,22 @@ class Store:
             raise NotFound(run_id)
         return self._run_row(row)
 
+    def get_run_summary(self, run_id: str) -> dict:
+        """Read one status row without deserializing job parameters."""
+        with self._reader() as conn:
+            row = conn.execute(f"SELECT {_RUN_SUMMARY_COLUMNS} FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            raise NotFound(run_id)
+        return dict(row)
+
+    def recent_run_summaries(self, limit: int) -> list[dict]:
+        """Get the newest metadata rows without loading full run state."""
+        with self._reader() as conn:
+            rows = conn.execute(
+                f"SELECT {_RUN_SUMMARY_COLUMNS} FROM runs ORDER BY queued_at DESC, rowid DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def list_runs(
         self,
         job_id: Optional[str] = None,
@@ -890,16 +970,20 @@ class Store:
             if c.execute("DELETE FROM pipelines WHERE id=?", (pipeline_id,)).rowcount == 0:
                 raise NotFound(pipeline_id)
 
+    @staticmethod
+    def _pipeline_names_using_job(conn: sqlite3.Connection, job_id: str) -> list[str]:
+        rows = conn.execute(
+            "SELECT p.name FROM pipelines p WHERE EXISTS ("
+            " SELECT 1 FROM json_each(p.definition, '$.tasks') t WHERE json_extract(t.value, '$.job_id')=?)"
+            " ORDER BY p.name",
+            (job_id,),
+        ).fetchall()
+        return [r["name"] for r in rows]
+
     def pipelines_using_job(self, job_id: str) -> list[str]:
         """Names of the pipelines with a task that runs ``job_id``."""
         with self._reader() as conn:
-            rows = conn.execute(
-                "SELECT p.name FROM pipelines p WHERE EXISTS ("
-                " SELECT 1 FROM json_each(p.definition, '$.tasks') t WHERE json_extract(t.value, '$.job_id')=?)"
-                " ORDER BY p.name",
-                (job_id,),
-            ).fetchall()
-        return [r["name"] for r in rows]
+            return self._pipeline_names_using_job(conn, job_id)
 
     def due_pipelines(self, now: datetime) -> list[dict]:
         with self._reader() as conn:

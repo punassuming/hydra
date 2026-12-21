@@ -24,10 +24,12 @@ vi.mock("../components/EventsFeed", () => ({
 
 vi.mock("../api/jobs", () => ({
   fetchWorkers: (...args: unknown[]) => mockFetchWorkers(...args),
+  fetchJobPage: vi.fn().mockResolvedValue({ items: [], next_cursor: null, has_more: false }),
   fetchJobs: vi.fn().mockResolvedValue([]),
   fetchHistory: vi.fn().mockResolvedValue({ items: [], next_cursor: null, has_more: false }),
   fetchRun: vi.fn().mockResolvedValue(null),
-  fetchJobOverview: vi.fn().mockResolvedValue([]),
+  fetchDashboardSummary: vi.fn().mockResolvedValue({ total_jobs: 0, failed_runs: 0, running_runs: 0, success_rate: 0 }),
+  fetchJobOverviewPage: vi.fn().mockResolvedValue({ items: [], next_cursor: null, has_more: false }),
   fetchQueueOverview: vi.fn().mockResolvedValue({ pending: [], upcoming: [] }),
   fetchQueuePressure: vi.fn().mockResolvedValue({}),
   fetchJobStatistics: vi.fn().mockResolvedValue({}),

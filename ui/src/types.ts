@@ -133,11 +133,14 @@ export interface SourceConfig {
   credential_ref?: string | null;
 }
 
+export type JobExecutionMode = "trusted" | "sandboxed";
+
 export interface JobDefinition {
   _id: string;
   name: string;
   user: string;
   domain?: string;
+  execution_mode?: JobExecutionMode;
   bypass_concurrency?: boolean;
   source?: SourceConfig | null;
   priority: number;

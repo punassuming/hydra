@@ -11,6 +11,7 @@ import { downloadJson } from "../utils/download";
 interface Props {
   jobs?: JobDefinition[];
   onSelect: (job: JobDefinition) => void;
+  onFilterChange?: (search: string, tags: string[]) => void;
   selectedId?: string | null;
   loading?: boolean;
   onEdit?: () => void;
@@ -28,6 +29,7 @@ interface Props {
 export function JobList({
   jobs,
   onSelect,
+  onFilterChange,
   selectedId,
   loading,
   onEdit,
@@ -47,8 +49,8 @@ export function JobList({
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
 
   const availableTags = useMemo(
-    () => Array.from(new Set((jobs ?? []).flatMap((j) => j.tags ?? []))).sort(),
-    [jobs],
+    () => Array.from(new Set([...tagFilter, ...(jobs ?? []).flatMap((j) => j.tags ?? [])])).sort(),
+    [jobs, tagFilter],
   );
 
   const filteredJobs = useMemo(() => {
@@ -217,7 +219,10 @@ export function JobList({
               placeholder="Search name, id, user, tag…"
               prefix={<SearchOutlined style={{ opacity: 0.5 }} />}
               value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
+              onChange={(e) => {
+                setSearchText(e.target.value);
+                onFilterChange?.(e.target.value.trim(), tagFilter);
+              }}
               style={{ width: 220 }}
               size="small"
             />
@@ -226,7 +231,10 @@ export function JobList({
               allowClear
               placeholder="Filter tags"
               value={tagFilter}
-              onChange={setTagFilter}
+              onChange={(tags: string[]) => {
+                setTagFilter(tags);
+                onFilterChange?.(searchText.trim(), tags);
+              }}
               options={availableTags.map((t) => ({ label: t, value: t }))}
               style={{ minWidth: 140 }}
               size="small"

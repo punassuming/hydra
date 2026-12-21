@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchDomains } from "../api/admin";
-import { getTokenContext } from "../api/client";
+import { getAdminToken } from "../api/client";
 
 type DomainOption = { domain: string; label: string };
 
@@ -14,7 +14,7 @@ export function useDomains() {
     queryFn: fetchDomains,
     staleTime: 10000,
     retry: false,
-    enabled: getTokenContext().source === "admin",
+    enabled: Boolean(getAdminToken()),
   });
 
   useEffect(() => {

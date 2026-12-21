@@ -13,17 +13,11 @@ from ..mongo_client import get_db
 from ..redis_client import get_redis
 from ..utils import run_queue
 from ..utils.auth import get_domain_token_hash
+from ..utils.worker_event_identity import EXPECTED_WORKER_PROTOCOL_VERSION
 from ..utils.worker_ops import append_worker_op
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-# The worker Redis protocol version this scheduler was built against. Keep in
-# sync with worker/worker.py's WORKER_PROTOCOL_VERSION and go-worker's
-# workerProtocolVersion. Informational only: a mismatch is surfaced (log +
-# `protocol_mismatch` on GET /workers/), never used to reject a worker, so
-# mixed-version pools keep working during a rolling upgrade.
-EXPECTED_WORKER_PROTOCOL_VERSION = "1.1"
 
 _PROTOCOL_WARN_CACHE_MAX = 1024
 _protocol_warned: set = set()

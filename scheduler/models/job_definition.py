@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from croniter import croniter
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from worker.utils.execution_mode import TRUSTED, ExecutionMode
+
 from .executor import ExecutorConfig, ShellExecutor
 
 
@@ -83,6 +85,7 @@ class JobDefinition(BaseModel):
     name: str
     user: str = "default"
     domain: str = "prod"
+    execution_mode: ExecutionMode = TRUSTED
     bypass_concurrency: bool = False
     global_locks: List[str] = Field(default_factory=list)
     source: Optional[SourceConfig] = None
@@ -118,6 +121,7 @@ class JobCreate(BaseModel):
     name: str
     user: str = "default"
     domain: str = Field(default="prod", deprecated=True)  # Ignored; derived from API token
+    execution_mode: ExecutionMode = TRUSTED
     bypass_concurrency: bool = False
     global_locks: List[str] = Field(default_factory=list)
     source: Optional[SourceConfig] = None
@@ -144,6 +148,7 @@ class JobUpdate(BaseModel):
     name: Optional[str] = None
     user: Optional[str] = None
     domain: Optional[str] = None  # may only repeat the job's own domain: update_job refuses a change
+    execution_mode: ExecutionMode = TRUSTED
     bypass_concurrency: Optional[bool] = None
     global_locks: Optional[List[str]] = None
     source: Optional[SourceConfig] = None

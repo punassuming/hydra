@@ -1,6 +1,6 @@
 import { Select, Space, Typography, Button, Input, Tag } from "antd";
 import { useEffect, useState } from "react";
-import { setActiveDomain as storeDomain, setTokenForDomain, getAdminToken, hasTokenForDomain } from "../api/client";
+import { setActiveDomain as storeDomain, setTokenPreference, getAdminToken, hasTokenForDomain } from "../api/client";
 import { useDomains } from "../hooks/useDomains";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 import { useTheme } from "../theme";
@@ -31,6 +31,7 @@ export function DomainSelector({ onChange }: { onChange?: (domain: string) => vo
   const applyDomain = (domain: string) => {
     const trimmed = domain.trim();
     if (!trimmed) return;
+    setTokenPreference("domain");
     storeDomain(trimmed);
     setDomain(trimmed);
     onChange?.(trimmed);
@@ -41,7 +42,7 @@ export function DomainSelector({ onChange }: { onChange?: (domain: string) => vo
       <Space orientation="vertical" size={0}>
         <Typography.Text style={{ color: colors.textSecondary }}>Active Domain</Typography.Text>
         <Tag color={hasTokenForDomain(current) ? "green" : "volcano"} style={{ marginTop: 2 }}>
-          {hasTokenForDomain(current) ? "Token saved" : "No token"}
+          {hasTokenForDomain(current) ? "Token set" : "No token"}
         </Tag>
       </Space>
       <Select
@@ -82,7 +83,7 @@ export function DomainSelector({ onChange }: { onChange?: (domain: string) => vo
         <Button
           size="small"
           onClick={() => {
-            setTokenForDomain(current, adminToken);
+            setTokenPreference("admin");
             storeDomain(current);
             setDomain(current);
           }}

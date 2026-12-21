@@ -214,7 +214,12 @@ def main(argv: list[str] | None = None, client_factory: type[HydraClient] = Hydr
             known_runs = {_id(run) for run in _items(client.job_runs(job_id), "runs")} if args.wait else set()
             result = client.run(job_id, _params(args.param))
             if args.wait:
-                result["run"] = _wait_for_new_run(client, job_id, known_runs, args.wait_timeout)
+                run_id = result.get("run_id")
+                result["run"] = (
+                    _wait_for_run(client, str(run_id), args.wait_timeout)
+                    if run_id
+                    else _wait_for_new_run(client, job_id, known_runs, args.wait_timeout)
+                )
             _show(result, args.output)
             if args.wait and result["run"].get("status") != "success":
                 return EXIT_RUN_FAILED
@@ -284,7 +289,7 @@ def main(argv: list[str] | None = None, client_factory: type[HydraClient] = Hydr
             _watch(client, args)
         elif args.command == "audit":
             domain = args.audit_domain if args.audit_domain is not None else args.domain
-            _show(client.request("GET", "/history/", query={"domain": domain}), args.output)
+            _show(_complete_history(client, domain), args.output)
         return 0
     except APIError as exc:
         write_error(str(exc))
@@ -292,6 +297,26 @@ def main(argv: list[str] | None = None, client_factory: type[HydraClient] = Hydr
     except (OSError, ValueError, yaml.YAMLError) as exc:
         write_error(str(exc))
         return EXIT_ERROR
+
+
+def _complete_history(client: HydraClient, domain: str | None) -> list:
+    rows = []
+    seen = set()
+    cursor = None
+    while True:
+        query = {"domain": domain, "paged": "true", "limit": 200}
+        if cursor:
+            query["cursor"] = cursor
+        page = client.request("GET", "/history/", query=query)
+        if isinstance(page, list):
+            return page  # older server without the paged shape
+        rows.extend(page["items"])
+        cursor = page.get("next_cursor")
+        if not page.get("has_more") or not cursor:
+            return rows
+        if cursor in seen:
+            raise APIError("history endpoint repeated a cursor; export stopped")
+        seen.add(cursor)
 
 
 def _get(client: HydraClient, args: argparse.Namespace) -> int:
@@ -411,9 +436,11 @@ def _wait_for_new_run(client: HydraClient, job_id: str, known_runs: set[Any], ti
     run_id: str | None = None
     while time.monotonic() < deadline:
         runs = _items(client.job_runs(job_id), "runs")
-        new = next((run for run in runs if _id(run) not in known_runs), None)
+        new = [run for run in runs if _id(run) not in known_runs]
+        if len(new) > 1:
+            raise APIError("legacy scheduler returned no run ID and multiple runs appeared; inspect job history")
         if new:
-            run_id = str(_id(new))
+            run_id = str(_id(new[0]))
             break
         time.sleep(0.25)
     if run_id is None:
@@ -478,7 +505,9 @@ def _resolve_job(client: HydraClient, value: str) -> str:
     except APIError as exc:
         if exc.status != 404:
             raise
-    matches = _items(client.request("GET", "/jobs/", query={"search": value, "limit": 100}), "jobs")
+    # The server can filter exact names before the catalog cap. Older servers
+    # ignore the name field, so keep the search and the final exact match here.
+    matches = _items(client.request("GET", "/jobs/", query={"name": value, "search": value, "limit": 100}), "jobs")
     exact = [job for job in matches if job.get("name") == value]
     if len(exact) == 1:
         return str(_id(exact[0]))

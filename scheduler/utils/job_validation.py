@@ -6,12 +6,14 @@ Imports only pydantic models, so it is safe without Redis/MongoDB installed.
 
 from datetime import datetime, timezone
 
+from worker.utils.execution_mode import MODE_UPDATE_ERROR, SANDBOXED, TRUSTED, sandbox_job_errors
+
 from ..models.job_definition import JobDefinition, JobValidationResult
 from .schedule import initialize_schedule
 
 
 def validate_job_definition(job: JobDefinition) -> JobValidationResult:
-    errors = []
+    errors = sandbox_job_errors(job.model_dump()) if job.execution_mode == SANDBOXED else []
     next_run_at = None
     executor = job.executor
     exec_type = getattr(executor, "type", None)
@@ -79,6 +81,10 @@ def unsupported_field_errors(payload: dict, existing: dict | None = None) -> lis
     that already holds such a value can still be edited as long as the update leaves it alone.
     """
     errors = []
+    if existing is not None:
+        old_mode = existing.get("execution_mode", TRUSTED)
+        if payload.get("execution_mode", old_mode) != old_mode:
+            errors.append(MODE_UPDATE_ERROR)
     locks = payload.get("global_locks")
     if locks and locks != (existing or {}).get("global_locks"):
         errors.append(

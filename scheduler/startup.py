@@ -74,7 +74,8 @@ def ensure_indexes() -> None:
     db.job_runs.create_index([("status", 1)])
     # Per-job run history sorted by recency without a status filter (job detail,
     # investigations), which (job_id, status, start_ts) cannot serve.
-    db.job_runs.create_index([("job_id", 1), ("start_ts", -1)])
+    db.job_runs.create_index([("job_id", 1), ("start_ts", -1), ("_id", -1)])
+    db.job_runs.create_index([("job_id", 1), ("domain", 1), ("start_ts", -1), ("_id", -1)])
     # Retention purge range-deletes by start_ts across all domains.
     db.job_runs.create_index([("start_ts", 1)])
     # The run queue's reconcile pass (utils/run_queue.py): pending runs by queue time, dispatched runs by
@@ -86,7 +87,8 @@ def ensure_indexes() -> None:
     run_logs.ensure_indexes(db)
 
     db.job_definitions.create_index([("domain", 1), ("schedule.enabled", 1), ("schedule.next_run_at", 1)])
-    db.job_definitions.create_index([("domain", 1), ("created_at", -1)])
+    db.job_definitions.create_index([("domain", 1), ("created_at", -1), ("_id", -1)])
+    db.job_definitions.create_index([("created_at", -1), ("_id", -1)])
     db.job_definitions.create_index([("domain", 1), ("depends_on", 1)])
 
     # Pipelines: schedule trigger scan, task runs of a pipeline run, pipeline runs by pipeline and state.
@@ -98,6 +100,7 @@ def ensure_indexes() -> None:
     db.pipeline_runs.create_index([("finished_ts", 1)])
     db.job_runs.create_index([("pipeline_run_id", 1)], sparse=True)
     db.job_runs.create_index([("retry_of", 1)], sparse=True)
+    db.job_runs.create_index([("completion_followup.next_at", 1)], sparse=True)
     db.job_versions.create_index([("job_id", 1), ("version", -1)])
     db.job_versions.create_index([("domain", 1), ("changed_at", -1)])
 

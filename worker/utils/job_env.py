@@ -5,12 +5,12 @@ password or URL, the daemon token. A job must not inherit those, or any job coul
 
 ``WORKER_JOB_ENV`` chooses what a job gets from the worker's environment:
 
-- ``scrub`` (default): everything except Hydra's own credentials (``HYDRA_OWN_SECRETS``).
-- ``minimal``: only the basics a process needs to run (``MINIMAL_KEEP``: PATH, HOME, locale, temp dirs, proxies, and
+- ``scrub`` (trusted compatibility): everything except Hydra's own credentials (``HYDRA_OWN_SECRETS``).
+- ``minimal`` (default): only the basics a process needs to run (``MINIMAL_KEEP``: PATH, HOME, locale, temp dirs, proxies, and
   the Windows system variables).
 - ``inherit``: everything, as before. Only for hosts where every job author is trusted with the worker's credentials.
 
-``WORKER_JOB_ENV_PASSTHROUGH`` (comma-separated names) keeps named variables in any mode, for a job that really needs
+``WORKER_JOB_ENV_PASSTHROUGH`` (comma-separated names) keeps named non-Hydra variables, for a job that really needs
 one. The job's own env, params and Hydra's run variables are added afterwards and always reach the job.
 
 The Go worker applies the same lists (go-worker/internal/executor/jobenv.go); tests/fixtures/job_env_contract.json
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 from typing import Dict, Mapping, Optional
+from urllib.parse import urlsplit
 
 MODE_VAR = "WORKER_JOB_ENV"
 PASSTHROUGH_VAR = "WORKER_JOB_ENV_PASSTHROUGH"
@@ -114,8 +115,8 @@ _MINIMAL_KEEP_PREFIXES = ("LC_",)
 
 def job_env_mode(environ: Optional[Mapping[str, str]] = None) -> str:
     environ = os.environ if environ is None else environ
-    mode = (environ.get(MODE_VAR) or "scrub").strip().lower()
-    return mode if mode in MODES else "scrub"
+    mode = (environ.get(MODE_VAR) or "minimal").strip().lower()
+    return mode if mode in MODES else "minimal"
 
 
 def _passthrough(environ: Mapping[str, str]) -> set[str]:
@@ -131,11 +132,18 @@ def base_job_env(environ: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         return dict(environ)
     result: Dict[str, str] = {}
     for name, value in environ.items():
-        if name in keep:
+        if name in keep and name.upper() not in HYDRA_OWN_SECRETS:
             result[name] = value
         elif mode == "scrub":
             if name.upper() not in HYDRA_OWN_SECRETS:
                 result[name] = value
         elif name.upper() in _MINIMAL_KEEP_UPPER or name.upper().startswith(_MINIMAL_KEEP_PREFIXES):
+            if name.upper() in {"HTTP_PROXY", "HTTPS_PROXY"}:
+                try:
+                    proxy = urlsplit(value if "://" in value else "//" + value)
+                    if proxy.username is not None or proxy.password is not None:
+                        continue
+                except ValueError:
+                    continue
             result[name] = value
     return result

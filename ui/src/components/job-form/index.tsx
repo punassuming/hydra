@@ -9,13 +9,14 @@ import {
   Input,
   InputNumber,
   Row,
+  Radio,
   Select,
   Space,
   Switch,
   Tabs,
   Typography,
 } from "antd";
-import { JobDefinition, PythonEnvironment, SourceConfig } from "../../types";
+import { JobDefinition, JobExecutionMode, PythonEnvironment, SourceConfig } from "../../types";
 import { JobPayload, ValidationResult, fetchWorkers, fetchJobs, generateJob } from "../../api/jobs";
 import { useActiveDomain } from "../../context/ActiveDomainContext";
 import { ProviderSelect } from "../ProviderSelect";
@@ -143,6 +144,7 @@ export function JobForm({
       if (generated) {
         const nextPayload = {
           ...generated,
+          execution_mode: payload.execution_mode,
           executor: normalizeExecutor(generated.executor),
         };
         setPayload(nextPayload);
@@ -196,6 +198,7 @@ export function JobForm({
       setFormScheduleMode(nextScheduleMode);
       const nextPayload: JobPayload = {
         name: selectedJob.name,
+        execution_mode: selectedJob.execution_mode,
         user: selectedJob.user || "default",
         affinity: { ...createDefaultPayload().affinity, ...selectedJob.affinity },
         executor: normalizeExecutor(selectedJob.executor),
@@ -258,6 +261,7 @@ export function JobForm({
 
   const executor = payload.executor;
   const executorType = executor.type;
+  const sandboxed = payload.execution_mode === "sandboxed";
   const schedule = payload.schedule;
   const pythonEnv =
     executor.type === "python"
@@ -287,7 +291,9 @@ export function JobForm({
   /** Change executor type with smart defaults for timeout & OS. */
   const handleExecutorTypeChange = (nextType: string) => {
     const defaults: Record<string, any> = {
-      python: createDefaultPythonExecutor(),
+      python: sandboxed
+        ? { type: "python", code: "# Add your Python here\nprint('hello')", interpreter: "python3", environment: { type: "system" } }
+        : createDefaultPythonExecutor(),
       shell: { type: "shell", script: "echo 'hello world'", shell: "bash" },
       sql: { type: "sql", dialect: "postgres", query: "SELECT 1;", connection_uri: "", database: "" },
       external: { type: "external", command: "/usr/bin/env" },
@@ -303,7 +309,7 @@ export function JobForm({
         nextPayload.timeout = execDefaults.timeout;
       }
       if (execDefaults && !userModifiedFields.has("affinity")) {
-        nextPayload.affinity = { ...prev.affinity, os: execDefaults.os.length ? execDefaults.os : prev.affinity.os };
+        nextPayload.affinity = { ...prev.affinity, os: sandboxed ? [] : (execDefaults.os.length ? execDefaults.os : prev.affinity.os) };
       }
       return nextPayload;
     });
@@ -349,8 +355,19 @@ export function JobForm({
   const fromInputValue = (value: string) => (value ? new Date(value).toISOString() : null);
 
   const buildSubmissionPayload = (source: JobPayload): JobPayload => {
+    let selectedExecutor = source.executor;
+    // The UI's default Python label is not an instruction to provision an interpreter.
+    // Do not remove any explicitly selected environment, requirements or host paths.
+    if (source.execution_mode === "sandboxed" && selectedExecutor.type === "python") {
+      const env = selectedExecutor.environment;
+      if (env?.type === "system" && env.python_version === "python3" && !env.venv_path
+          && !env.requirements_file && !env.requirements?.length) {
+        selectedExecutor = { ...selectedExecutor, environment: { ...env, python_version: null } };
+      }
+    }
     return {
       ...source,
+      executor: selectedExecutor,
       user: source.user?.trim() || "default",
       source: source.source?.url?.trim() ? source.source : null,
       schedule: {
@@ -376,6 +393,10 @@ export function JobForm({
 
   const handleValidateThenSubmit = async () => {
     const normalized = buildSubmissionPayload(payload);
+    if (sandboxed && !["shell", "python"].includes(normalized.executor.type)) {
+      setImportError("Sandboxed jobs support only inline shell or Python.");
+      return;
+    }
     if (formScheduleMode === "dependency" && (normalized.depends_on?.length ?? 0) === 0) {
       setImportError("Dependency mode requires at least one prerequisite job.");
       return;
@@ -421,6 +442,7 @@ export function JobForm({
         const nextPayload: JobPayload = {
           ...createDefaultPayload(),
           ...imported,
+          execution_mode: selectedJob ? payload.execution_mode : imported.execution_mode,
           affinity: { ...createDefaultPayload().affinity, ...(imported.affinity ?? {}) },
           schedule: { ...createDefaultPayload().schedule, ...(imported.schedule ?? {}) },
           completion: { ...createDefaultPayload().completion, ...(imported.completion ?? {}) },
@@ -457,12 +479,12 @@ export function JobForm({
         options={[
           { label: "Shell", value: "shell" },
           { label: "Python", value: "python" },
-          { label: "SQL / Database", value: "sql" },
-          { label: "External Binary", value: "external" },
-          { label: "HTTP Request", value: "http" },
-          { label: "Sensor / Poller", value: "sensor" },
-          { label: "Batch (Windows cmd)", value: "batch" },
-          { label: "PowerShell", value: "powershell" },
+          { label: "SQL / Database", value: "sql", disabled: sandboxed },
+          { label: "External Binary", value: "external", disabled: sandboxed },
+          { label: "HTTP Request", value: "http", disabled: sandboxed },
+          { label: "Sensor / Poller", value: "sensor", disabled: sandboxed },
+          { label: "Batch (Windows cmd)", value: "batch", disabled: sandboxed },
+          { label: "PowerShell", value: "powershell", disabled: sandboxed },
         ]}
       />
     </Form.Item>
@@ -948,7 +970,7 @@ export function JobForm({
                 { label: "Manual / Immediate", value: "immediate" },
                 { label: "Interval", value: "interval" },
                 { label: "Cron", value: "cron" },
-                { label: "Dependency", value: "dependency" },
+                { label: "Dependency", value: "dependency", disabled: sandboxed },
               ]}
             />
           </Form.Item>
@@ -1193,6 +1215,33 @@ export function JobForm({
 
       <Row gutter={16}>
         <Col xs={24} md={12}>
+          <Form.Item label="Execution Mode">
+            <Radio.Group
+              aria-label="Execution mode"
+              value={payload.execution_mode ?? "trusted"}
+              disabled={selectedJob?.execution_mode === "sandboxed"}
+              onChange={(event) => {
+                const mode = event.target.value as JobExecutionMode;
+                updatePayload("execution_mode", mode);
+                // The default Linux-only host affinity is for trusted execution.
+                // A Linux guest can run on either a Linux or a Windows Podman worker.
+                if (mode === "sandboxed" && !selectedJob && !userModifiedFields.has("affinity")) {
+                  updatePayload("affinity", { ...payload.affinity, os: [] });
+                }
+              }}
+            >
+              <Radio value="trusted">Trusted (worker host)</Radio>
+              <Radio value="sandboxed">Sandboxed (Linux container)</Radio>
+            </Radio.Group>
+          </Form.Item>
+          {sandboxed && (
+            <Alert
+              type="info"
+              showIcon
+              title="Requires a sandbox-enabled worker. No host fallback."
+              description="Use inline shell or Python only. Host files, credentials, network access, and workflow chaining are not available."
+            />
+          )}
           {executorTypeSelect}
         </Col>
         <Col xs={24} md={6}>

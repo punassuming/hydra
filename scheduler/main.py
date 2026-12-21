@@ -15,6 +15,7 @@ from .api.investigations import router as investigations_router
 from .api.jobs import router as jobs_router
 from .api.logs import router as logs_router
 from .api.metrics import router as metrics_router
+from .api.ops import router as ops_router
 from .api.pipelines import router as pipelines_router
 from .api.workers import router as workers_router
 from .event_bus import event_bus
@@ -24,6 +25,7 @@ from .startup import ensure_admin_token, ensure_domains_seeded, ensure_indexes, 
 from .utils.auth import enforce_api_key
 from .utils.logging import setup_logging
 from .utils.modes import MODE_API, MODE_COMBINED
+from .utils.scoped_principals import load_scoped_principals
 
 log = setup_logging("scheduler.main")
 
@@ -46,6 +48,7 @@ _orchestrator: OrchestratorManager | None = None
 def on_startup():
     global _orchestrator
     ensure_admin_token()
+    load_scoped_principals()
     warn_credential_encryption_key()
     ensure_indexes()
     ensure_domains_seeded()
@@ -91,6 +94,7 @@ app.add_middleware(
     expose_headers=["*"],
 )
 app.include_router(jobs_router)
+app.include_router(ops_router)
 app.include_router(pipelines_router)
 app.include_router(metrics_router)
 app.include_router(workers_router)

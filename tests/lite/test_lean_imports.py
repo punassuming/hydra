@@ -10,7 +10,7 @@ import sys
 import textwrap
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-HEAVY = ["redis", "pymongo", "openai", "google.genai", "cryptography", "sqlalchemy", "sse_starlette", "dotenv", "bson"]
+HEAVY = ["mcp", "redis", "pymongo", "openai", "google.genai", "cryptography", "sqlalchemy", "sse_starlette", "dotenv", "bson"]
 
 
 def _modules(pattern_dirs):

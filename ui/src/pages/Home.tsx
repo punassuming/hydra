@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Row, Col, Card, Typography, Space, Button, Modal, Divider, Table } from "antd";
 import { ThunderboltOutlined, ExperimentOutlined } from "@ant-design/icons";
 import { JobForm } from "../components/JobForm";
@@ -10,7 +10,7 @@ import { TemplateDrawer } from "../components/TemplateDrawer";
 import { DemoToolsDrawer } from "../components/DemoToolsDrawer";
 import { useSchedulerEvents } from "../hooks/useEvents";
 import { useDemoMode } from "../hooks/useDemoMode";
-import { createJob, deleteJob, fetchJobs, fetchQueueOverview, JobPayload, runAdhocJob, runJobNow, setJobEnabled, updateJob, validateJob } from "../api/jobs";
+import { createJob, deleteJob, fetchJobPage, fetchQueueOverview, JobPayload, runAdhocJob, runJobNow, setJobEnabled, updateJob, validateJob } from "../api/jobs";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 import { JobsDashboard } from "../components/JobsDashboard";
 import { QueueHealth } from "../components/QueueHealth";
@@ -33,10 +33,17 @@ export function HomePage() {
     setStatusMessage(undefined);
   }, [domain]);
 
-  const jobsQuery = useQuery({
-    queryKey: ["jobs", domain],
-    queryFn: () => fetchJobs(),
-    refetchInterval: 5000,
+  const [catalogFilter, setCatalogFilter] = useState<{search: string; tags: string[]}>({ search: "", tags: [] });
+  const [catalogQuery, setCatalogQuery] = useState(catalogFilter);
+  useEffect(() => {
+    const timer = setTimeout(() => setCatalogQuery(catalogFilter), 300);
+    return () => clearTimeout(timer);
+  }, [catalogFilter]);
+  const jobsQuery = useInfiniteQuery({
+    queryKey: ["jobs", domain, "catalog", catalogQuery],
+    queryFn: ({ pageParam }) => fetchJobPage(pageParam, catalogQuery.search, catalogQuery.tags),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
   });
   const queueOverviewQuery = useQuery({
     queryKey: ["queue-overview", domain],
@@ -44,7 +51,7 @@ export function HomePage() {
     refetchInterval: 5000,
   });
 
-  const jobs = jobsQuery.data ?? [];
+  const jobs = jobsQuery.data?.pages.flatMap((page) => page.items) ?? [];
   const selectedJob = jobs.find((j) => j._id === selectedJobId);
 
   const createMutation = useMutation({
@@ -310,6 +317,7 @@ export function HomePage() {
           loading={jobsQuery.isLoading}
           selectedId={selectedJobId}
           onSelect={(job) => setSelectedJobId(job._id)}
+          onFilterChange={(search, tags) => setCatalogFilter({ search, tags })}
           onEdit={() => setModalVisible(true)}
           onClone={handleClone}
           onToggleEnabled={(job, enabled) => toggleEnabledMutation.mutate({ job, enabled })}
@@ -320,6 +328,9 @@ export function HomePage() {
           onBulkDelete={(targets) => bulkDeleteMutation.mutate(targets)}
           bulkActionPending={bulkSetEnabledMutation.isPending || bulkDeleteMutation.isPending}
         />
+        {jobsQuery.hasNextPage && (
+          <Button onClick={() => jobsQuery.fetchNextPage()} loading={jobsQuery.isFetchingNextPage}>Load more jobs</Button>
+        )}
       </Card>
 
       <Row gutter={[16, 16]}>

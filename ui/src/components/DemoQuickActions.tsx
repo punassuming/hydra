@@ -3,8 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Button, Card, Modal, Space, Tag, Tooltip, Typography, message } from "antd";
 import { createDomain, createCredential, deleteCredential, fetchCredentials, WorkerRedisAclInfo } from "../api/admin";
 import { createMyCredential, deleteMyCredential, fetchMyCredentials } from "../api/domain";
-import { createJob, fetchTemplates } from "../api/jobs";
-import { withTempToken, getActiveDomain, setActiveDomain } from "../api/client";
+import { createJobWithToken, fetchTemplates } from "../api/jobs";
 
 const { Text, Paragraph } = Typography;
 
@@ -35,23 +34,11 @@ export function DemoQuickActions({ isAdmin }: Props) {
       const templates = await fetchTemplates();
       const demoJobs = (templates ?? []).filter((t: any) => typeof t.name === "string" && t.name.startsWith("demo-"));
 
-      // createJob() sends whatever domain+token are "active" — the new
-      // domain isn't active yet, so switch to it (and swap in its fresh
-      // token) just for the seeding calls, then restore both.
-      const previousActiveDomain = getActiveDomain();
-      setActiveDomain(domain);
-      let seeded = 0;
-      try {
-        const results = await withTempToken(token, () =>
-          Promise.allSettled(demoJobs.map((t: any) => {
-            const { id: _id, ...payload } = t;
-            return createJob(payload as any);
-          })),
-        );
-        seeded = results.filter((r) => r.status === "fulfilled").length;
-      } finally {
-        setActiveDomain(previousActiveDomain);
-      }
+      const results = await Promise.allSettled(demoJobs.map((t: any) => {
+        const { id: _id, ...payload } = t;
+        return createJobWithToken(payload, { token, domain });
+      }));
+      const seeded = results.filter((r) => r.status === "fulfilled").length;
 
       setDomainResult({ domain, token, acl });
       message.success(`Created domain '${domain}' and seeded ${seeded}/${demoJobs.length} demo job(s)`);

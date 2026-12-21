@@ -9,6 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from redis.exceptions import RedisError
 
 # Capture process start time before any significant work occurs so that
+from worker.utils.execution_mode import TRUSTED, sandbox_only_worker
+
 # worker_startup_duration_ms can be accurately recorded at registration.
 _PROCESS_START_TS: float = time.time()
 
@@ -140,11 +142,11 @@ def get_shutdown_grace_seconds() -> float:
     return DEFAULT_SHUTDOWN_GRACE_SECONDS
 
 
-DEFAULT_MAX_LOG_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_LOG_BYTES = 4 * 1024 * 1024
 
 
 def get_max_log_bytes() -> int:
-    """Most bytes of each output stream a run_end carries (HYDRA_MAX_LOG_BYTES, default 64 MiB)."""
+    """Most bytes of each output stream a run_end carries (HYDRA_MAX_LOG_BYTES, default 4 MiB)."""
     try:
         value = int(os.getenv("HYDRA_MAX_LOG_BYTES", "") or DEFAULT_MAX_LOG_BYTES)
     except ValueError:
@@ -327,6 +329,7 @@ def worker_main(shutdown_event: threading.Event | None = None):
             # The scheduler records every run before dispatching it and sends its id; an envelope from an older
             # scheduler has none, so make one up.
             run_id = str(envelope.get("run_id") or "") or uuid.uuid4().hex
+            dispatch_generation = envelope.get("dispatch_generation")
             retries_remaining = int(job.get("retries", 0))
             retry_attempt = int(envelope.get("retry_attempt", 0))
             started_ts = time.time()
@@ -364,6 +367,7 @@ def worker_main(shutdown_event: threading.Event | None = None):
             publish_run_event(
                 {
                     "type": "run_start",
+                    "dispatch_generation": dispatch_generation,
                     "run_id": run_id,
                     "job_id": job_id,
                     "user": job.get("user", ""),
@@ -413,8 +417,12 @@ def worker_main(shutdown_event: threading.Event | None = None):
 
             # Output-based completion checks watch the stream (the kept output is only its head and tail).
             matchers = completion_matchers(job)
+            isolated = job.get("execution_mode", TRUSTED) != TRUSTED or sandbox_only_worker()
 
             def handle_stdout(text: str):
+                if isolated:
+                    stream_log("stdout", text)
+                    return
                 matchers["stdout"].feed(text)
                 marker = parse_artifact_marker(text)
                 if marker is not None:
@@ -424,6 +432,8 @@ def worker_main(shutdown_event: threading.Event | None = None):
                         publish_run_event(
                             {
                                 "type": "artifact_emitted",
+                                "dispatch_generation": dispatch_generation,
+                                "worker_id": worker_id,
                                 "run_id": run_id,
                                 "job_id": job_id,
                                 "domain": domain,
@@ -435,7 +445,8 @@ def worker_main(shutdown_event: threading.Event | None = None):
                 stream_log("stdout", text)
 
             # Inject runtime params as environment variables
-            job = inject_params(job, envelope.get("params"))
+            if not isolated:
+                job = inject_params(job, envelope.get("params"))
 
             # Register kill event for this run
             kill_event = threading.Event()
@@ -476,8 +487,11 @@ def worker_main(shutdown_event: threading.Event | None = None):
                     timings = attempt_timings
                     first_attempt = False
                 attempts_used += 1
-                success, last_reason = evaluate_completion(job, rc, stdout, stderr, matchers)
-                if success:
+                if isolated:
+                    success, last_reason = rc == 0, f"isolated execution exited with code {rc}" if rc else ""
+                else:
+                    success, last_reason = evaluate_completion(job, rc, stdout, stderr, matchers)
+                if success and not isolated:
                     file_ok, file_reason = evaluate_file_criteria(job, run_start_time)
                     if not file_ok:
                         success = False
@@ -502,6 +516,7 @@ def worker_main(shutdown_event: threading.Event | None = None):
             publish_run_event(
                 {
                     "type": "run_end",
+                    "dispatch_generation": dispatch_generation,
                     "run_id": run_id,
                     "job_id": job_id,
                     "user": job.get("user", ""),

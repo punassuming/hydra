@@ -35,7 +35,7 @@ export function HeaderSettings() {
     }
     setTokenForDomain(currentDomain, token);
     setTokenPreference("domain");
-    message.success(`Token saved for domain ${currentDomain}`);
+    message.success(`Token set for domain ${currentDomain} on this page`);
     setTokenInput("");
   };
 
@@ -94,12 +94,13 @@ export function HeaderSettings() {
               )}
             />
             <Tag color={hasTokenForDomain(currentDomain) ? "green" : "volcano"}>
-              {hasTokenForDomain(currentDomain) ? "Domain token saved" : "No domain token saved"}
+              {hasTokenForDomain(currentDomain) ? "Domain token set" : "No domain token"}
             </Tag>
           </Space>
 
           <Space orientation="vertical" size={8} style={{ width: "100%" }}>
             <Typography.Text strong>Token management</Typography.Text>
+            <Typography.Text type="secondary">Tokens are cleared on reload or when this page closes.</Typography.Text>
             <Input.Password
               value={tokenInput}
               placeholder={`Token for ${currentDomain}`}
@@ -121,7 +122,7 @@ export function HeaderSettings() {
             <Divider style={{ margin: "8px 0" }} />
             <Typography.Text strong>Admin token</Typography.Text>
             <Typography.Text type="secondary">
-              Used for domain management. Kept separate from domain access tokens.
+              Used for domain management and kept only until this page is reloaded or closed.
             </Typography.Text>
             <Input.Password
               value={adminTokenInput}
@@ -138,7 +139,7 @@ export function HeaderSettings() {
                   }
                   setTokenForDomain("admin", next);
                   setAdminTokenInput("");
-                  message.success("Admin token saved");
+                  message.success("Admin token set for this page");
                 }}
               >
                 Save Admin Token

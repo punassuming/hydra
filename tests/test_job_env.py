@@ -59,22 +59,22 @@ def test_compose_env_secrets_never_reach_a_job():
     assert not set(names) & env.keys()
 
 
-def test_scrub_is_the_default_and_drops_only_hydra_credentials():
-    env = job_env.base_job_env(WORKER_ENV)
+def test_explicit_scrub_drops_hydra_credentials():
+    env = job_env.base_job_env({**WORKER_ENV, "WORKER_JOB_ENV": "scrub"})
     assert not {"API_TOKEN", "REDIS_PASSWORD", "REDIS_URL", "HYDRA_TOKEN"} & env.keys()
     assert {"PATH", "HOME", "LC_ALL", "MY_APP_SETTING"} <= env.keys()
 
 
 def test_minimal_keeps_only_the_basics():
-    env = job_env.base_job_env({**WORKER_ENV, "WORKER_JOB_ENV": "minimal"})
+    env = job_env.base_job_env(WORKER_ENV)
     assert env == {"PATH": "/usr/bin", "HOME": "/home/hydra", "LC_ALL": "C.UTF-8"}
 
 
 def test_passthrough_and_inherit():
-    env = job_env.base_job_env({**WORKER_ENV, "WORKER_JOB_ENV_PASSTHROUGH": "REDIS_URL"})
-    assert env["REDIS_URL"] and "API_TOKEN" not in env
+    env = job_env.base_job_env({**WORKER_ENV, "WORKER_JOB_ENV_PASSTHROUGH": "REDIS_URL,MY_APP_SETTING"})
+    assert env["MY_APP_SETTING"] == "keep-me" and not {"REDIS_URL", "API_TOKEN"}.intersection(env)
     assert job_env.base_job_env({**WORKER_ENV, "WORKER_JOB_ENV": "inherit"})["API_TOKEN"] == "domain-token"
-    assert job_env.job_env_mode({"WORKER_JOB_ENV": "bogus"}) == "scrub"
+    assert job_env.job_env_mode({"WORKER_JOB_ENV": "bogus"}) == "minimal"
 
 
 @pytest.mark.skipif(not __import__("shutil").which("bash"), reason="needs bash")
@@ -108,3 +108,8 @@ def test_failed_fetch_leaves_no_cache_entry(tmp_path):
         cache.get_or_create("prod", "j1", {**source, "cache": "never"}, boom)
     leftovers = [p for p in tmp_path.rglob("*") if p.is_file()]
     assert leftovers == []
+
+
+def test_minimal_keeps_only_proxy_urls_without_credentials():
+    env = job_env.base_job_env({"HTTP_PROXY": "http://user:fixture@proxy.invalid", "HTTPS_PROXY": "https://proxy.invalid"})
+    assert env == {"HTTPS_PROXY": "https://proxy.invalid"}

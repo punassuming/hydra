@@ -1,7 +1,7 @@
 import { Row, Col, Card, Typography, Space, Empty } from "antd";
 import { ItemList, ItemRow } from "./ItemList";
 import { useQuery } from "@tanstack/react-query";
-import { fetchJobOverview, fetchHistory } from "../api/jobs";
+import { fetchDashboardSummary, fetchHistory } from "../api/jobs";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 import { MetricCard } from "./MetricCard";
 import { StatusBadge } from "./StatusBadge";
@@ -19,9 +19,9 @@ export function JobsDashboard() {
   const { domain } = useActiveDomain();
   const { colors } = useTheme();
   const overviewQuery = useQuery({
-    queryKey: ["job-overview", domain],
-    queryFn: fetchJobOverview,
-    refetchInterval: 5000,
+    queryKey: ["dashboard-summary", domain],
+    queryFn: fetchDashboardSummary,
+    refetchInterval: 15000,
   });
 
   const historyQuery = useQuery({
@@ -30,22 +30,20 @@ export function JobsDashboard() {
     refetchInterval: 5000,
   });
 
-  const overview = overviewQuery.data ?? [];
+  const overview = overviewQuery.data;
   const history = historyQuery.data?.items ?? [];
 
   // Calculate metrics
-  const totalJobs = overview.length;
-  const totalRuns = overview.reduce((acc, job) => acc + job.total_runs, 0);
-  const successRuns = overview.reduce((acc, job) => acc + job.success_runs, 0);
-  const failedRuns = overview.reduce((acc, job) => acc + job.failed_runs, 0);
-  const runningRuns = history.filter((run) => run.status === "running").length;
+  const totalJobs = overview?.total_jobs ?? 0;
+  const failedRuns = overview?.failed_runs ?? 0;
+  const runningRuns = overview?.running_runs ?? 0;
 
   // Get recently failed runs
   const failedJobRuns = history
     .filter((run) => run.status === "failed")
     .slice(0, 5);
 
-  const successRate = totalRuns > 0 ? ((successRuns / totalRuns) * 100).toFixed(1) : "0";
+  const successRate = (overview?.success_rate ?? 0).toFixed(1);
   // A failed load is not "zero": show a dash rather than a number that looks real.
   const UNKNOWN = "–";
   const overviewFailed = overviewQuery.isError && !overviewQuery.data;
@@ -86,8 +84,8 @@ export function JobsDashboard() {
         <Col xs={24} sm={12} md={6}>
           <MetricCard
             title="Running Now"
-            value={historyFailed ? UNKNOWN : runningRuns}
-            loading={historyQuery.isLoading}
+            value={overviewFailed ? UNKNOWN : runningRuns}
+            loading={overviewQuery.isLoading}
             prefix={<SyncOutlined spin />}
             tooltip="Jobs currently running"
             valueStyle={{ color: colors.info }}

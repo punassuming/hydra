@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -42,8 +43,10 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
         action = actions.add_parser(name, help=text)
         if name in {"run", "start"}:
             action.add_argument("--host")
-            action.add_argument("--port", type=int)
-            action.add_argument("--data-dir")
+        action.add_argument("--port", type=int)
+        action.add_argument("--data-dir")
+        if name in {"start", "stop"}:
+            action.add_argument("--no-wait", action="store_true", help="return without confirming readiness or exit")
     actions.add_parser("status", parents=[output_parent], help="Show daemon health")
 
     svc = groups.add_parser("service", help="Run the daemon as a per-user background service (no admin/root needed)")
@@ -68,7 +71,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
 
     doctor = groups.add_parser("doctor", parents=[output_parent], help="Check the install, data directory, daemon and service")
     doctor.add_argument("--no-api", action="store_true", help="skip checks that talk to the daemon")
-    backup = groups.add_parser("backup", help="Write a consistent copy of the database (safe while the daemon runs)")
+    backup = groups.add_parser("backup", help="Copy the SQLite database only (not logs, config, or token)")
     backup.add_argument(
         "dest", nargs="?", help="destination file (default: hydra-backup-<timestamp>.db in the current directory)"
     )
@@ -100,49 +103,148 @@ def dispatch(args: argparse.Namespace, client_factory: Any) -> int:
     return _config(args)
 
 
+def _config_url(cfg: config_module.Config) -> str:
+    host = cfg.host
+    if host in {"", "0.0.0.0"}:
+        host = "127.0.0.1"
+    if host == "::":
+        host = "::1"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{cfg.port}"
+
+
+def _configured_token(cfg: config_module.Config, url: str) -> Optional[str]:
+    if urllib.parse.urlparse(url).hostname not in LOOPBACK:
+        return None
+    try:
+        return cfg.token_file.read_text(encoding="utf-8").strip() if cfg.token_file else None
+    except OSError:
+        return None
+
+
+def _lock_pid(path: Path) -> Optional[int]:
+    try:
+        return int(path.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+
+
 def _daemon(args: argparse.Namespace, client_factory: Any) -> int:
+    from cli._output import write_document, write_error
+
     cmd = args.daemon_command
+    overrides = {k: v for k, v in _overrides(args).items() if v is not None}
     if cmd == "run":
         from .__main__ import run
 
-        return run({k: v for k, v in _overrides(args).items() if v is not None})
-    if cmd == "start":
-        return _start_background(args)
-    token = args.token or local_token(args.api_url)
-    client = client_factory(args.api_url, token=token, timeout=args.timeout)
-    from cli._output import write_document, write_error
-
+        return run(overrides)
     try:
+        cfg = config_module.load(overrides=overrides)
+        if cmd == "start":
+            return _start_background(args, cfg, overrides, client_factory)
+
+        url = args.api_url
+        if getattr(args, "port", None) is not None or (
+            url == "http://localhost:8000" and not os.getenv("HYDRA_API_URL")
+        ):
+            url = _config_url(cfg)
+        token = args.token or _configured_token(cfg, url)
+        client = client_factory(url, token=token, timeout=args.timeout)
         if cmd == "status":
             health = client.health()
             write_document(health, args.output if args.output != "table" else "yaml")
             return 0
+        lock_path = cfg.data_dir / "daemon.lock"
+        wait_local = not args.no_wait and urllib.parse.urlparse(url).hostname in LOOPBACK
+        if wait_local:
+            from cli._client import APIError
+
+            try:
+                info = client.request("GET", "/system/status")
+            except APIError as exc:
+                if exc.status != 404:
+                    raise
+                info = {}
+            pid = info.get("pid")
+            if pid is not None and pid != _lock_pid(lock_path):
+                raise ValueError("daemon does not own the selected data directory; use --data-dir or --no-wait")
         client.request("POST", "/system/shutdown")
-        print("shutdown requested")
+        if wait_local:
+            _wait_for_daemon_exit(lock_path, args.timeout)
+            print("daemon stopped")
+        else:
+            print("shutdown requested")
         return 0
     except Exception as exc:  # APIError or OSError; unreachable server is its own exit code
         write_error(str(exc))
         return 3 if "could not reach" in str(exc) else 1  # matches hydra-ctl EXIT_UNREACHABLE
 
 
-def _start_background(args: argparse.Namespace) -> int:
-    overrides = {k: v for k, v in _overrides(args).items() if v is not None}
-    cfg = config_module.load(overrides=overrides)
+def _wait_for_daemon_exit(path: Path, timeout: float) -> None:
+    from .pidlock import AlreadyRunning, DaemonLock
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            DaemonLock(path).acquire().release()
+            return
+        except AlreadyRunning:
+            time.sleep(0.1)
+    raise TimeoutError("shutdown was requested, but the daemon still owns its data directory")
+
+
+def _start_background(
+    args: argparse.Namespace, cfg: config_module.Config, overrides: dict, client_factory: Any
+) -> int:
+    from cli._client import APIError
+
+    url = _config_url(cfg)
+    if not args.no_wait and urllib.parse.urlparse(url).hostname not in LOOPBACK:
+        raise ValueError("readiness checks require a loopback endpoint; use --no-wait for an intentionally external binding")
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-m", "hydra_lite", "--service"]
     for flag, key in (("--host", "host"), ("--port", "port"), ("--data-dir", "data_dir")):
         if key in overrides:
             cmd += [flag, str(overrides[key])]
-    log_file = open(cfg.data_dir / "daemon.stderr.log", "ab")  # noqa: SIM115 - only start-up crashes land here; real logs rotate in daemon.log
-    kwargs: dict[str, Any] = {"stdout": log_file, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603
-    print(f"started hydra daemon (pid {proc.pid}); log: {cfg.data_dir / 'daemon.log'}")
-    time.sleep(0.2)
-    return 0
+    log_path = cfg.data_dir / "daemon.stderr.log"
+    with log_path.open("ab") as log_file:
+        kwargs: dict[str, Any] = {"stdout": log_file, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603
+    if args.no_wait:
+        print(f"daemon start requested (pid {proc.pid}); log: {cfg.data_dir / 'daemon.log'}")
+        return 0
+
+    deadline = time.monotonic() + args.timeout
+    lock_path = cfg.data_dir / "daemon.lock"
+    while time.monotonic() < deadline:
+        code = proc.poll()
+        if code is not None:
+            raise RuntimeError(f"daemon exited before readiness (exit {code}); see {log_path}")
+        # Do not confuse another daemon on the same port with the instance we started.
+        if _lock_pid(lock_path) == proc.pid:
+            token = _configured_token(cfg, url)
+            try:
+                client = client_factory(url, token=token, timeout=min(0.5, max(0.01, deadline - time.monotonic())))
+                info = client.request("GET", "/system/status")
+                if info.get("edition") == "lite" and info.get("pid") == proc.pid:
+                    print(f"started hydra daemon (pid {proc.pid}); log: {cfg.data_dir / 'daemon.log'}")
+                    return 0
+            except (APIError, OSError):
+                pass
+        time.sleep(0.1)
+    # Leave only our own child to terminate; no unrelated process or service is signaled.
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    raise TimeoutError(f"daemon did not become ready; see {log_path}")
 
 
 _TEMPLATE = """# Hydra (lite edition) configuration. Precedence: CLI flags > HYDRA_* env > this file.
@@ -251,6 +353,7 @@ def _doctor(args: argparse.Namespace, client_factory: Any) -> int:
 
 def _backup(args: argparse.Namespace) -> int:
     import sqlite3
+    import tempfile
     from datetime import datetime
 
     from cli._output import write_error
@@ -262,27 +365,48 @@ def _backup(args: argparse.Namespace) -> int:
         write_error(f"no database at {cfg.db_path}")
         return 4
     dest = Path(args.dest or f"hydra-backup-{datetime.now():%Y%m%d-%H%M%S}.db")
+    live = cfg.db_path.resolve()
+    if dest.resolve() in {live, Path(str(live) + "-wal"), Path(str(live) + "-shm"), Path(str(live) + "-journal")}:
+        write_error("backup destination must not replace a live database file")
+        return 1
     if dest.exists() and not args.force:
         write_error(f"{dest} already exists (use --force to overwrite)")
         return 1
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.unlink(missing_ok=True)
-    src = sqlite3.connect(f"file:{cfg.db_path}?mode=ro", uri=True, timeout=30)
+    # Write and verify on the destination filesystem first. A failed copy must
+    # not leave a corrupt backup or destroy a previously good one.
+    fd, temporary = tempfile.mkstemp(prefix=".hydra-backup-", dir=dest.parent)
+    os.close(fd)
     try:
-        out = sqlite3.connect(str(dest))
+        src = sqlite3.connect(f"{live.as_uri()}?mode=ro", uri=True, timeout=30)
         try:
-            src.backup(out)
-            out.execute("PRAGMA journal_mode=DELETE")
-            check = out.execute("PRAGMA integrity_check").fetchone()[0]
-            version = out.execute("PRAGMA user_version").fetchone()[0]
+            out = sqlite3.connect(temporary)
+            try:
+                src.backup(out)
+                out.execute("PRAGMA journal_mode=DELETE")
+                check = out.execute("PRAGMA integrity_check").fetchone()[0]
+                version = out.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                out.close()
         finally:
-            out.close()
-    finally:
-        src.close()
-    if check != "ok":
-        write_error(f"the copy failed its integrity check: {check}")
+            src.close()
+        if check != "ok":
+            write_error(f"the copy failed its integrity check: {check}")
+            return 1
+        if args.force:
+            os.replace(temporary, dest)
+        else:
+            os.link(temporary, dest)  # fails atomically if another backup won this name
+    except (OSError, sqlite3.Error) as exc:
+        write_error(f"backup failed: {exc}")
         return 1
-    print(f"wrote {dest} ({dest.stat().st_size / 1e6:.1f} MB, schema v{version}, this Hydra writes v{latest_version()})")
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    print(
+        f"wrote SQLite-only backup {dest} ({dest.stat().st_size / 1e6:.1f} MB, "
+        f"schema v{version}, this Hydra writes v{latest_version()})"
+    )
+    print("logs, config, and token are not included")
     print("to restore: stop the daemon, replace hydra.db in the data directory with this file, start the daemon")
     return 0
 

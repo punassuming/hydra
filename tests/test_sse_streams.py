@@ -6,6 +6,7 @@ lifespan off so no Redis/Mongo is needed) and stream with httpx. Every wait is
 bounded so a regression fails fast instead of hanging.
 """
 
+import asyncio
 import json
 import queue
 import signal
@@ -18,7 +19,6 @@ import pytest
 import uvicorn
 from sse_starlette.sse import AppStatus
 
-from scheduler.api import events as events_api
 from scheduler.event_bus import event_bus
 from scheduler.main import app
 
@@ -57,7 +57,6 @@ class LiveServer:
 @pytest.fixture
 def live(monkeypatch):
     monkeypatch.setenv("ADMIN_TOKEN", TOKEN)
-    monkeypatch.setattr(events_api, "_POLL_SECONDS", 0.1)
     # sse-starlette keeps its "server is shutting down" flag process-wide; one
     # test's shutdown must not end the next test's streams.
     AppStatus.should_exit = False
@@ -162,13 +161,6 @@ def test_server_shuts_down_promptly_while_a_stream_is_open(live):
             pass
 
 
-def test_next_event_returns_none_on_timeout_instead_of_blocking_forever(monkeypatch):
-    monkeypatch.setattr(events_api, "_POLL_SECONDS", 0.05)
-    started = time.time()
-    assert events_api._next_event(queue.Queue()) is None
-    assert time.time() - started < 2
-
-
 def test_events_stream_requires_auth(live):
     assert httpx.get(f"{live.url}/events/stream", timeout=5).status_code in (401, 403)
 
@@ -181,19 +173,19 @@ class _FakePubSub:
         self.subscribed = []
         self.closed = False
 
-    def subscribe(self, channel):
+    async def subscribe(self, channel):
         self.subscribed.append(channel)
 
-    def get_message(self, ignore_subscribe_messages=True, timeout=0.0):
+    async def get_message(self, ignore_subscribe_messages=True, timeout=0.0):
         if self._live:
             return {"type": "message", "data": self._live.pop(0)}
-        time.sleep(min(timeout, 0.05))
+        await asyncio.sleep(min(timeout, 0.05))
         return None
 
     def unsubscribe(self, channel):
         pass
 
-    def close(self):
+    async def aclose(self):
         self.closed = True
 
 
@@ -202,11 +194,14 @@ class _FakeRedis:
         self._history = history
         self.pubsub_obj = _FakePubSub(live)
 
-    def lrange(self, key, start, end):
+    async def lrange(self, key, start, end):
         return list(self._history)
 
     def pubsub(self):
         return self.pubsub_obj
+
+    async def aclose(self, **kwargs):
+        pass
 
 
 class _FakeDb:
@@ -222,7 +217,7 @@ def test_run_log_stream_replays_history_then_streams_live_chunks_as_log_chunk(li
     history = [json.dumps({"text": "old line\n", "stream": "stdout"})]
     live_chunk = json.dumps({"text": "new line\n", "stream": "stderr"})
     fake = _FakeRedis(history=history, live=[live_chunk])
-    monkeypatch.setattr(logs_api, "get_redis", lambda: fake)
+    monkeypatch.setattr(logs_api, "create_async_redis", lambda: (fake, ()))
     monkeypatch.setattr(logs_api, "get_db", lambda: _FakeDb())
 
     with httpx.stream("GET", f"{live.url}/runs/run-1/stream", headers=HEADERS, timeout=10) as response:
@@ -233,3 +228,17 @@ def test_run_log_stream_replays_history_then_streams_live_chunks_as_log_chunk(li
     assert [json.loads(m["data"])["text"] for m in messages] == ["old line\n", "new line\n"]
     assert fake.pubsub_obj.subscribed == ["log_stream:prod:run-1"]
     assert wait_for(lambda: fake.pubsub_obj.closed), "pubsub was not closed after the client disconnected"
+
+
+
+def test_streams_reject_extra_clients_and_reclaim_capacity(live, monkeypatch):
+    monkeypatch.setenv("HYDRA_SSE_MAX_CONNECTIONS", "1")
+    endpoint = f"{live.url}/events/stream"
+    with httpx.stream("GET", endpoint, headers=HEADERS, timeout=5) as first:
+        assert first.status_code == 200
+        resp = httpx.get(endpoint, headers=HEADERS, timeout=5)
+        assert resp.status_code == 429
+        assert resp.headers["retry-after"] == "5"
+    assert wait_for(lambda: subscriber_count() == 0)
+    with httpx.stream("GET", endpoint, headers=HEADERS, timeout=5) as next_client:
+        assert next_client.status_code == 200

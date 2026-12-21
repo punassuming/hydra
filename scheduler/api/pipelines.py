@@ -12,6 +12,8 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 from pymongo.errors import DuplicateKeyError
 
+from worker.utils.execution_mode import SANDBOX_PIPELINE_ERROR, SANDBOXED
+
 from .. import pipelines
 from ..event_bus import event_bus
 from ..models.job_definition import ScheduleConfig
@@ -66,15 +68,19 @@ def _resolve_tasks(db, spec: PipelineSpec, domain: str) -> List[str]:
     """Point each task at its job (by name or id, in ``domain``). Returns problems found."""
     errors: List[str] = []
     for task in spec.tasks:
-        job = db.job_definitions.find_one({"_id": task.job, "domain": domain}, {"_id": 1})
+        job = db.job_definitions.find_one({"_id": task.job, "domain": domain}, {"_id": 1, "execution_mode": 1})
         if job is None:
-            matches = list(db.job_definitions.find({"name": task.job, "domain": domain}, {"_id": 1}).limit(2))
+            projection = {"_id": 1, "execution_mode": 1}
+            matches = list(db.job_definitions.find({"name": task.job, "domain": domain}, projection).limit(2))
             if len(matches) > 1:
                 errors.append(f"task {task.name!r}: more than one job is named {task.job!r}; use its id")
                 continue
             job = matches[0] if matches else None
         if job is None:
             errors.append(f"task {task.name!r}: no job named {task.job!r} in domain {domain!r}")
+            continue
+        if job.get("execution_mode") == SANDBOXED:
+            errors.append(f"task {task.name!r}: {SANDBOX_PIPELINE_ERROR}")
             continue
         task.job_id = job["_id"]
     return errors

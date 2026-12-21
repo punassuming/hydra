@@ -59,7 +59,7 @@ var workerEnv = []string{
 }
 
 func TestBaseJobEnv_ScrubDropsHydraCredentialsOnly(t *testing.T) {
-	got := envMap(baseJobEnv(workerEnv))
+	got := envMap(baseJobEnv(append([]string{"WORKER_JOB_ENV=scrub"}, workerEnv...)))
 	for _, name := range []string{"API_TOKEN", "REDIS_PASSWORD", "REDIS_URL", "HYDRA_TOKEN"} {
 		if _, ok := got[name]; ok {
 			t.Errorf("%s reached the job", name)
@@ -73,7 +73,7 @@ func TestBaseJobEnv_ScrubDropsHydraCredentialsOnly(t *testing.T) {
 }
 
 func TestBaseJobEnv_MinimalKeepsOnlyBasics(t *testing.T) {
-	got := envMap(baseJobEnv(append([]string{"WORKER_JOB_ENV=minimal"}, workerEnv...)))
+	got := envMap(baseJobEnv(workerEnv))
 	if _, ok := got["MY_APP_SETTING"]; ok {
 		t.Error("minimal mode kept MY_APP_SETTING")
 	}
@@ -83,9 +83,9 @@ func TestBaseJobEnv_MinimalKeepsOnlyBasics(t *testing.T) {
 }
 
 func TestBaseJobEnv_PassthroughAndInherit(t *testing.T) {
-	got := envMap(baseJobEnv(append([]string{"WORKER_JOB_ENV_PASSTHROUGH=REDIS_URL"}, workerEnv...)))
-	if got["REDIS_URL"] == "" || got["API_TOKEN"] != "" {
-		t.Errorf("passthrough should keep only REDIS_URL: %v", got)
+	got := envMap(baseJobEnv(append([]string{"WORKER_JOB_ENV_PASSTHROUGH=REDIS_URL,MY_APP_SETTING"}, workerEnv...)))
+	if got["REDIS_URL"] != "" || got["API_TOKEN"] != "" || got["MY_APP_SETTING"] != "keep-me" {
+		t.Errorf("passthrough should keep MY_APP_SETTING, not the Redis credential: %v", got)
 	}
 	got = envMap(baseJobEnv(append([]string{"WORKER_JOB_ENV=inherit"}, workerEnv...)))
 	if got["API_TOKEN"] != "domain-token" {
@@ -101,5 +101,12 @@ func TestMergeOSEnv_JobEnvStillOverlays(t *testing.T) {
 	}
 	if _, ok := got["API_TOKEN"]; ok {
 		t.Error("API_TOKEN reached the job through mergeOSEnv")
+	}
+}
+
+func TestBaseJobEnv_MinimalOmitsAuthenticatedProxies(t *testing.T) {
+	got := envMap(baseJobEnv([]string{"HTTP_PROXY=http://user:fixture@proxy.invalid", "HTTPS_PROXY=https://proxy.invalid"}))
+	if _, ok := got["HTTP_PROXY"]; ok || got["HTTPS_PROXY"] != "https://proxy.invalid" {
+		t.Fatalf("proxy configuration was not narrowed: %v", got)
 	}
 }
