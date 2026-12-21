@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.5.4](https://github.com/punassuming/hydra/compare/v0.5.3...v0.5.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* **ci:** await teardown of detached toast roots ([96b381a](https://github.com/punassuming/hydra/commit/96b381a92345dbf6a3f514e90b8a4a3d17bc8988))
+* **ci:** await teardown of detached toast roots ([97329af](https://github.com/punassuming/hydra/commit/97329af65ee9b79a3a06093fd15555e95b83c1d1))
+* **ci:** classify the kind job for the local runner, keep worker pools in its values ([9f9b479](https://github.com/punassuming/hydra/commit/9f9b4798ee9b9a3b924ed7b98f7e9d11e7b45922))
+* **ci:** document Linux-only daemon test in Windows skip allowlist ([d7e3ab0](https://github.com/punassuming/hydra/commit/d7e3ab0011fda71652ea92b7406a302c2bb601bd))
+* **ci:** package shared execution contract in both images ([b4a7b41](https://github.com/punassuming/hydra/commit/b4a7b412783444e6e06c96884e639face91e7574))
+* harden Hydra job lifecycle and add isolated execution ([4ec52c4](https://github.com/punassuming/hydra/commit/4ec52c476668f35f530d92d0c37f69300dcedb56))
+* harden Hydra job lifecycle and add isolated execution ([cb32b07](https://github.com/punassuming/hydra/commit/cb32b0788d6448f78da913358dfcbe1b77489ddc))
+* **helm:** run Hydra's pods as non-root with no service account token ([464b760](https://github.com/punassuming/hydra/commit/464b760b461855f70a75d03cfc945012ff5a9376))
+* **helm:** run Hydra's pods as non-root with no service account token ([6e8aeec](https://github.com/punassuming/hydra/commit/6e8aeec2e6784b0e8f8fcc3d122f57d7c95a38dc))
+* keep run events and schedule ticks through failures, and share live events across pods ([ef184a3](https://github.com/punassuming/hydra/commit/ef184a3a0eb18eaed9ecad60b8d9c59c04e338d6))
+* keep run events and schedule ticks through failures, and share live events across pods ([03ca8a4](https://github.com/punassuming/hydra/commit/03ca8a4dcd9907d929daadc5f3201cc08485882a))
+* **lite:** finish run follow-ups after a stop or failure, look past runs no worker takes ([e403310](https://github.com/punassuming/hydra/commit/e4033102907c52106243949937d8d0d457fba6f6))
+* **lite:** finish run follow-ups after a stop or failure, look past runs no worker takes ([708afd9](https://github.com/punassuming/hydra/commit/708afd9f4f23b56b49b6c0c0e1c4bf377881b626))
+* restore worker failover and preserve kind datastore images ([5e8cfe5](https://github.com/punassuming/hydra/commit/5e8cfe5d478c3d58a15485697f1af10a13c31ce9))
+* restore worker failover and preserve kind datastore images ([841f885](https://github.com/punassuming/hydra/commit/841f8857b6b055f41af0a741cb2bd1b95afee9fb))
+* stop masked secrets following a moved URL and scrub Compose secrets from jobs ([6d5d94b](https://github.com/punassuming/hydra/commit/6d5d94b824487b7be0cdb0fedf71c3c90ccb5c08))
+* stop masked secrets following a moved URL and scrub Compose secrets from jobs ([752cf42](https://github.com/punassuming/hydra/commit/752cf4224d81d8055d8f0185abcd14a92da13fc8))
+* track runs by run id in both workers, bound kept output, give each run its own workspace ([656267d](https://github.com/punassuming/hydra/commit/656267d65219d2af4863ecb10ad6e12985bfbf18))
+* track runs by run id in both workers, bound kept output, give each run its own workspace ([157bc37](https://github.com/punassuming/hydra/commit/157bc370688ca9fd648e04ad1307dfcb1053c9f4))
+* **worker:** keep the omission line out of output checks, and stream-check lite runs ([1477a85](https://github.com/punassuming/hydra/commit/1477a85455a2bb163e7c12d1f1da5d47f1c8055e))
+* **worker:** keep the omission line out of output checks, and stream-check lite runs ([2491194](https://github.com/punassuming/hydra/commit/2491194c173623a0a72d070fe65efba9bfa811eb))
+
+
+### Documentation
+
+* **agents:** describe the UI's antd 6 setup ([cd3033d](https://github.com/punassuming/hydra/commit/cd3033d4ea48a06c041ce903f710f866ce2e2dab))
+* **agents:** describe the UI's antd 6 setup ([19412ef](https://github.com/punassuming/hydra/commit/19412ef3b9e2b5f73233e29d8291d8f80f61677a))
+* document WORKER_WORKSPACE_ISOLATION ([679c4fe](https://github.com/punassuming/hydra/commit/679c4fe3d218e934cc7446a7af2b98243fae3a47))
+
 ## [0.5.3](https://github.com/punassuming/hydra/compare/v0.5.2...v0.5.3) (2026-12-20)
 
 
