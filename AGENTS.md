@@ -356,8 +356,8 @@ The worker will clone the repo to a temporary directory, switch to `path` (if pr
 ### Frontend (React)
 
 *   **Location:** `ui/`
-*   **Stack:** React 19, TypeScript, Vite, Ant Design 5 on Node 24 LTS (`ui/package.json` `engines`, CI `setup-node`, and the UI image all use 24; vitest, jsdom 30 and Cypress 16 need Node >= 22, and jsdom 30 needs >= 24.15 on the 24 line).
-*   **React 19 + antd 5:** antd's *static* methods (`message.success(...)` etc., used throughout the UI) only render if `@ant-design/v5-patch-for-react-19` is loaded, which `src/main.tsx` does first via `src/antdReact19.ts`. `src/__tests__/antdStaticMessage.test.tsx` fails without it and guards the import order; keep that import first.
+*   **Stack:** React 19, TypeScript, Vite 8, Ant Design 6 on Node 24 LTS (`ui/package.json` `engines`, CI `setup-node`, and the UI image all use 24; vitest, jsdom 30 and Cypress 16 need Node >= 22, and jsdom 30 needs >= 24.15 on the 24 line).
+*   **Ant Design 6:** antd 6 supports React 19 itself, so no compatibility patch is needed; `src/__tests__/antdStaticMessage.test.tsx` checks that the static methods (`message.success(...)` etc., used throughout the UI) still render. To keep antd 5's look, `src/App.tsx` sets `tag={{ variant: "outlined" }}` on both `ConfigProvider`s and `src/styles.css` restores the 8px gap after each tag. Use antd 6 prop names (Space/Steps `orientation`, Alert `title`, Card `variant`, `styles.body`, Statistic `styles.content`, Drawer `size`, `destroyOnHidden`, Select `popupRender`); the old names still work but log deprecation warnings. `List` is deprecated in antd 6 and still used. jsdom lacks `ResizeObserver`, so `src/test/setup.ts` stubs it.
 *   **Linting:** Standard Vite/React configurations.
 
 ## Known Gaps / Cleanup Targets
