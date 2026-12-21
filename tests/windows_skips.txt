@@ -14,6 +14,9 @@ tests.lite.test_doctor::test_network_filesystems_are_detected_from_the_mount_tab
 # Gap: Windows has no file-mode check for the token yet (WINDOWS_AUDIT W6).
 tests.lite.test_doctor::test_world_readable_token_is_a_warning
 
+# Linux-only CLI background process integration; Windows exercises its own packaged daemon and Task Scheduler in Windows CI.
+tests.lite.test_daemon_runtime::test_cli_background_daemon_waits_for_ready_and_exit
+
 # No headless browser on the runner.
 tests.lite.test_status_page::test_headless_browser_renders_runs_jobs_workers_and_logs
 
