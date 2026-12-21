@@ -34,6 +34,18 @@ var hydraOwnSecrets = map[string]bool{
 	"REDIS_SENTINEL_USERNAME":    true,
 	"REDIS_SENTINEL_PASSWORD":    true,
 	"MONGO_URL":                  true,
+	// Shared with workers by the Compose files' common .env.
+	"GEMINI_API_KEY":             true,
+	"OPENAI_API_KEY":             true,
+	"MONGO_INITDB_ROOT_USERNAME": true,
+	"MONGO_INITDB_ROOT_PASSWORD": true,
+	"MONGO_ROOT_USERNAME":        true,
+	"MONGO_ROOT_PASSWORD":        true,
+	"MONGO_APP_PASSWORD":         true,
+	"SCHEDULER_REDIS_PASSWORD":   true,
+	"WORKER_PYTHON_API_TOKEN":    true,
+	"WORKER_GO_API_TOKEN":        true,
+	"WORKER_GPU_API_TOKEN":       true,
 }
 
 // minimalKeep is what "minimal" mode keeps, matched case-insensitively.

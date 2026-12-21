@@ -2,7 +2,8 @@
 
 Every place that returns a job to a reader (job reads and lists, version history) goes through
 :func:`mask_job_secrets`. The edit form loads that masked copy and sends it back, so every update goes through
-:func:`restore_masked_secrets`, which keeps the stored value wherever the update still carries the mask.
+:func:`restore_masked_secrets`, which keeps the stored value wherever the update still carries the mask and the
+secret still goes to the same address.
 Imports nothing outside the standard library.
 """
 
@@ -66,15 +67,61 @@ def mask_job_secrets(doc: Optional[dict]) -> Optional[dict]:
     return data
 
 
+class MaskedSecretTargetChanged(ValueError):
+    """An update keeps a masked secret but sends it somewhere new, so the stored value can't be filled back in.
+
+    ``errors`` names each field to re-enter. Both editions answer it with a 422.
+    """
+
+    def __init__(self, errors: list[str]):
+        super().__init__("; ".join(errors))
+        self.errors = errors
+
+
+def _origin(url: Any) -> Optional[tuple]:
+    """``(scheme, host, port)`` of a URL, with the default port filled in; None when it can't be read."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = (parts.scheme or "").lower()
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return (scheme, (parts.hostname or "").lower(), port)
+
+
+def _same_destination(new_url: Any, old_url: Any) -> bool:
+    new_origin, old_origin = _origin(new_url), _origin(old_url)
+    if new_origin is None or old_origin is None:
+        return new_url == old_url
+    return new_origin == old_origin
+
+
+def _header_destination(executor: dict) -> Any:
+    """Where an executor sends its headers: an HTTP job's ``url``, an HTTP sensor's ``target``."""
+    if executor.get("type") == "http":
+        return executor.get("url")
+    if executor.get("type") == "sensor":
+        return (executor.get("sensor_type") or "http", executor.get("target"))
+    return None
+
+
 def restore_masked_secrets(new: dict, old: Optional[dict]) -> dict:
     """Put the stored secret back wherever ``new`` still holds the masked value it was shown.
 
     ``new`` is the merged document about to be saved and is changed in place (and returned). A secret is only
-    restored from ``old`` when the field is the same kind of thing in both (same executor type, same header name,
-    same URL apart from the password), so the mask can never carry a secret into a different target.
+    restored from ``old`` when it would go to the same place: same executor type and header name, and the same
+    scheme, host and port for the URL the header or password is sent to. When an update keeps a masked header or
+    git password but points it somewhere else, the stored value is not filled in and
+    :class:`MaskedSecretTargetChanged` asks the caller to re-enter it, so editing an address can never carry a
+    stored credential to a new server.
     """
     if not isinstance(new, dict) or not isinstance(old, dict):
         return new
+    errors: list[str] = []
     new_exec = new.get("executor")
     old_exec = old.get("executor")
     if isinstance(new_exec, dict) and isinstance(old_exec, dict) and new_exec.get("type") == old_exec.get("type"):
@@ -82,17 +129,35 @@ def restore_masked_secrets(new: dict, old: Optional[dict]) -> dict:
             new_exec["connection_uri"] = old_exec.get("connection_uri")
         new_headers, old_headers = new_exec.get("headers"), old_exec.get("headers")
         if isinstance(new_headers, dict) and isinstance(old_headers, dict):
+            new_dest, old_dest = _header_destination(new_exec), _header_destination(old_exec)
+            if isinstance(new_dest, tuple):  # sensor: (sensor_type, target)
+                same_place = new_dest[0] == old_dest[0] and _same_destination(new_dest[1], old_dest[1])
+            else:
+                same_place = _same_destination(new_dest, old_dest)
             for name, value in list(new_headers.items()):
                 if value == MASKED_SECRET and name in old_headers:
-                    new_headers[name] = old_headers[name]
+                    if same_place:
+                        new_headers[name] = old_headers[name]
+                    else:
+                        errors.append(
+                            f"executor.headers.{name}: the job now sends to a different address, so enter this "
+                            "header's value again (the stored one isn't sent to a new address)"
+                        )
         new_krb, old_krb = new_exec.get("kerberos"), old_exec.get("kerberos")
         if isinstance(new_krb, dict) and isinstance(old_krb, dict) and new_krb.get("keytab") == MASKED_SECRET:
             new_krb["keytab"] = old_krb.get("keytab")
     new_src, old_src = new.get("source"), old.get("source")
     if isinstance(new_src, dict) and isinstance(old_src, dict):
-        old_url = old_src.get("url")
-        if new_src.get("url") and new_src.get("url") != old_url and new_src.get("url") == _mask_url_password(old_url):
+        old_url, new_url = old_src.get("url"), new_src.get("url")
+        if new_url and new_url != old_url and new_url == _mask_url_password(old_url):
             new_src["url"] = old_url
+        elif isinstance(new_url, str) and f":{MASKED_SECRET}@" in new_url and isinstance(old_url, str):
+            errors.append(
+                "source.url: the repository address changed, so enter its password or token again "
+                "(the stored one isn't sent to a new address)"
+            )
+    if errors:
+        raise MaskedSecretTargetChanged(errors)
     return new
 
 

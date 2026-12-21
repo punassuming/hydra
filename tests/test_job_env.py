@@ -1,6 +1,7 @@
 """Jobs don't inherit Hydra's own credentials from the worker (or lite daemon) environment."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,15 @@ import pytest
 from worker.utils import job_env
 from worker.utils.os_exec import run_command
 
-FIXTURE = Path(__file__).parent / "fixtures" / "job_env_contract.json"
+REPO = Path(__file__).resolve().parent.parent
+FIXTURE = REPO / "tests" / "fixtures" / "job_env_contract.json"
+
+# Secret-looking names in the deploy files that never reach a worker's environment, so jobs can't inherit them.
+NOT_IN_WORKER_ENV = {
+    "OAUTH2_PROXY_COOKIE_SECRET": "only set on the chart's login proxy pod",
+    "K8S_TOKEN": "a shell variable inside the chart's domain seed job",
+}
+SECRET_NAME = re.compile(r"\b([A-Z][A-Z0-9_]*(?:TOKEN|PASSWORD|SECRET|API_KEY|ENCRYPTION_KEY|PRIVATE_KEY)[A-Z0-9_]*)\b")
 
 WORKER_ENV = {
     "PATH": "/usr/bin",
@@ -27,6 +36,27 @@ def test_lists_match_the_contract_shared_with_the_go_worker():
     assert sorted(job_env.HYDRA_OWN_SECRETS) == fixture["hydra_own_secrets"]
     assert sorted(job_env.MINIMAL_KEEP) == fixture["minimal_keep"]
     assert list(job_env._MINIMAL_KEEP_PREFIXES) == fixture["minimal_keep_prefixes"]
+
+
+def test_every_secret_in_the_deploy_files_is_scrubbed():
+    """A secret named in .env.example, a Compose file or the chart must be on the scrub list (or explained above).
+
+    The Compose files give every worker the whole shared .env, so anything listed there reaches a worker's
+    environment, and from there every job, unless it is on the list. This catches the next new variable.
+    """
+    files = [REPO / ".env.example", *REPO.glob("docker-compose*.yml"), *REPO.glob("deploy/helm/*/templates/*.yaml")]
+    found = {name: path.name for path in files for name in SECRET_NAME.findall(path.read_text(encoding="utf-8"))}
+    allowed = job_env.HYDRA_OWN_SECRETS | NOT_IN_WORKER_ENV.keys()
+    missing = {name: where for name, where in found.items() if name not in allowed}
+    assert not missing, f"add these to HYDRA_OWN_SECRETS (Python, Go and the contract fixture): {missing}"
+    assert {"GEMINI_API_KEY", "OPENAI_API_KEY", "WORKER_GO_API_TOKEN"} <= found.keys()  # the scan itself works
+
+
+def test_compose_env_secrets_never_reach_a_job():
+    names = ["GEMINI_API_KEY", "OPENAI_API_KEY", "MONGO_INITDB_ROOT_PASSWORD", "SCHEDULER_REDIS_PASSWORD",
+             "WORKER_PYTHON_API_TOKEN", "WORKER_GO_API_TOKEN"]
+    env = job_env.base_job_env({**WORKER_ENV, **{name: "s3cret" for name in names}})
+    assert not set(names) & env.keys()
 
 
 def test_scrub_is_the_default_and_drops_only_hydra_credentials():

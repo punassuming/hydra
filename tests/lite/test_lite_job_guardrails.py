@@ -60,3 +60,22 @@ def test_http_job_is_accepted(client):
 def test_global_locks_are_refused(client):
     body = py_job("locked", "pass", global_locks=["db"], schedule={"mode": "cron", "cron": "0 0 1 1 *"})
     assert client.post("/jobs/", json=body).status_code == 422
+
+
+def test_url_change_with_a_masked_header_is_refused(client, daemon):
+    body = {
+        "name": "call-api",
+        "executor": {"type": "http", "url": "https://api.internal/ping", "headers": {"Authorization": "Bearer real"}},
+        "schedule": {"mode": "cron", "cron": "0 0 1 1 *"},
+    }
+    job = client.post("/jobs/", json=body).json()
+    shown = client.get(f"/jobs/{job['_id']}").json()
+    assert shown["executor"]["headers"]["Authorization"] == "********"
+    moved = {**shown["executor"], "url": "https://attacker.example/ping"}
+    resp = client.put(f"/jobs/{job['_id']}", json={"executor": moved})
+    assert resp.status_code == 422
+    assert daemon.store.get_job(job["_id"])["executor"]["url"] == "https://api.internal/ping"
+    # Same host, new path: the stored header stays.
+    same = {**shown["executor"], "url": "https://api.internal/health"}
+    assert client.put(f"/jobs/{job['_id']}", json={"executor": same}).status_code == 200
+    assert daemon.store.get_job(job["_id"])["executor"]["headers"]["Authorization"] == "Bearer real"

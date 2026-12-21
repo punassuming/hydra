@@ -23,6 +23,7 @@ from ..utils import run_queue
 from ..utils.auth import request_user
 from ..utils.job_secrets import (  # noqa: F401 - MASKED_SECRET re-exported
     MASKED_SECRET,
+    MaskedSecretTargetChanged,
     apply_retry_count_update,
     mask_job_secrets,
     restore_masked_secrets,
@@ -343,7 +344,10 @@ def update_job(job_id: str, updates: JobUpdate, request: Request):
     if unsupported:
         raise HTTPException(status_code=422, detail=unsupported)
     apply_retry_count_update(update_doc, existing)
-    merged = restore_masked_secrets({**existing, **update_doc}, existing)
+    try:
+        merged = restore_masked_secrets({**existing, **update_doc}, existing)
+    except MaskedSecretTargetChanged as exc:
+        raise HTTPException(status_code=422, detail=exc.errors)
     merged["updated_at"] = datetime.now(timezone.utc)
     job_def = JobDefinition.model_validate(merged)
     validation = _validate_job_definition(job_def)

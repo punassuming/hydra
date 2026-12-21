@@ -14,6 +14,7 @@ from scheduler.models.executor import HttpExecutor
 from scheduler.models.job_definition import JobDefinition
 from scheduler.utils.job_secrets import (
     MASKED_SECRET,
+    MaskedSecretTargetChanged,
     apply_retry_count_update,
     mask_job_secrets,
     restore_masked_secrets,
@@ -194,8 +195,73 @@ def test_restore_keeps_stored_secret_only_for_the_same_target():
     # A masked value carried to a different URL host is not filled in with the old password.
     moved = mask_job_secrets(old)
     moved["source"]["url"] = f"https://user:{MASKED_SECRET}@evil.example.com/repo.git"
-    assert restore_masked_secrets(moved, old)["source"]["url"].endswith("@evil.example.com/repo.git")
-    assert "pat123" not in restore_masked_secrets(moved, old)["source"]["url"]
+    with pytest.raises(MaskedSecretTargetChanged) as exc:
+        restore_masked_secrets(moved, old)
+    assert exc.value.errors[0].startswith("source.url")
+    assert "pat123" not in moved["source"]["url"]
+
+
+def _http_job(url="https://api.internal/v1/ping", **headers):
+    return {"executor": {"type": "http", "url": url, "headers": headers or {"Authorization": "Bearer real", "Accept": "x"}}}
+
+
+@pytest.mark.parametrize(
+    "new_url",
+    [
+        "https://attacker.example/v1/ping",  # another host
+        "https://api.internal:8443/v1/ping",  # another port
+        "http://api.internal/v1/ping",  # https to http
+        "https://api.internal.attacker.example/v1/ping",
+    ],
+)
+def test_masked_header_is_not_restored_when_the_url_moves(new_url):
+    old = _http_job()
+    shown = mask_job_secrets(old)
+    shown["executor"]["url"] = new_url
+    with pytest.raises(MaskedSecretTargetChanged) as exc:
+        restore_masked_secrets(shown, old)
+    assert exc.value.errors == [exc.value.errors[0]] and "executor.headers.Authorization" in exc.value.errors[0]
+    assert shown["executor"]["headers"]["Authorization"] == MASKED_SECRET  # nothing filled in
+
+
+def test_masked_header_is_restored_for_the_same_host():
+    old = _http_job()
+    for url in ("https://api.internal/v2/other?x=1", "HTTPS://API.internal:443/v1/ping"):
+        shown = mask_job_secrets(old)
+        shown["executor"]["url"] = url
+        assert restore_masked_secrets(shown, old)["executor"]["headers"]["Authorization"] == "Bearer real"
+
+
+def test_a_new_header_value_for_a_new_host_is_fine():
+    old = _http_job()
+    shown = mask_job_secrets(old)
+    shown["executor"]["url"] = "https://other.example/ping"
+    shown["executor"]["headers"]["Authorization"] = "Bearer new"
+    assert restore_masked_secrets(shown, old)["executor"]["headers"]["Authorization"] == "Bearer new"
+
+
+def test_masked_sensor_header_is_not_restored_when_the_target_moves():
+    old = {"executor": {"type": "sensor", "sensor_type": "http", "target": "https://api.internal/ready",
+                        "headers": {"X-Api-Key": "k-123"}}}
+    shown = mask_job_secrets(old)
+    shown["executor"]["target"] = "https://attacker.example/ready"
+    with pytest.raises(MaskedSecretTargetChanged):
+        restore_masked_secrets(shown, old)
+    same = mask_job_secrets(old)
+    same["executor"]["target"] = "https://api.internal/ready?deep=1"
+    assert restore_masked_secrets(same, old)["executor"]["headers"]["X-Api-Key"] == "k-123"
+
+
+def test_api_refuses_a_url_change_that_keeps_a_masked_header():
+    db = FakeDB([_job_doc("job-http", "prod", executor=_http_job()["executor"])])
+    with patch("scheduler.api.jobs.get_db", return_value=db):
+        shown = client.get("/jobs/job-http", headers=_admin()).json()
+        assert shown["executor"]["headers"]["Authorization"] == MASKED_SECRET
+        shown["executor"]["url"] = "https://attacker.example/v1/ping"
+        resp = client.put("/jobs/job-http", json={"executor": shown["executor"]}, headers=_admin())
+    assert resp.status_code == 422
+    assert "executor.headers.Authorization" in str(resp.json()["detail"])
+    assert db.job_definitions.docs["job-http"]["executor"]["url"] == "https://api.internal/v1/ping"
 
 
 def test_editing_a_sql_job_from_the_form_keeps_its_connection_uri():

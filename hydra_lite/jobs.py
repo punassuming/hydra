@@ -8,6 +8,7 @@ from typing import Any, Optional
 from scheduler.models.job_definition import JobCreate, JobDefinition
 from scheduler.utils.job_secrets import (  # noqa: F401 - MASKED_SECRET re-exported
     MASKED_SECRET,
+    MaskedSecretTargetChanged,
     apply_retry_count_update,
     mask_job_secrets,
     restore_masked_secrets,
@@ -97,7 +98,10 @@ def merge_update(existing: dict, patch: dict) -> dict:
     """Validate ``existing`` shallow-merged with ``patch``; return the new full doc."""
     patch = apply_retry_count_update(dict(patch), existing)
     merged = {**{k: v for k, v in existing.items() if k not in ("_id", "created_at", "updated_at", "enabled")}, **patch}
-    restore_masked_secrets(merged, existing)  # the edit form sends back the masked values it was shown
+    try:
+        restore_masked_secrets(merged, existing)  # the edit form sends back the masked values it was shown
+    except MaskedSecretTargetChanged as exc:
+        raise JobValidationError(exc.errors) from exc
     return build_job(merged, preserve_schedule=None if "schedule" in patch else existing.get("schedule"), existing=existing)
 
 

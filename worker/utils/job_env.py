@@ -26,7 +26,9 @@ MODE_VAR = "WORKER_JOB_ENV"
 PASSTHROUGH_VAR = "WORKER_JOB_ENV_PASSTHROUGH"
 MODES = ("scrub", "minimal", "inherit")
 
-# Credentials Hydra itself reads from the environment (worker, Go worker, lite daemon and workers, scheduler, chart).
+# Credentials Hydra itself reads from the environment (worker, Go worker, lite daemon and workers, scheduler, chart),
+# and those the Compose files hand every worker through the shared .env. tests/test_job_env.py checks that every
+# secret-looking name in .env.example, the Compose files and the chart's secret templates is here.
 HYDRA_OWN_SECRETS = frozenset(
     {
         "API_TOKEN",
@@ -43,6 +45,19 @@ HYDRA_OWN_SECRETS = frozenset(
         "REDIS_SENTINEL_USERNAME",
         "REDIS_SENTINEL_PASSWORD",
         "MONGO_URL",
+        # Shared with workers by the Compose files' common .env: the scheduler's AI keys, the datastores'
+        # passwords and the other workers' tokens.
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "MONGO_INITDB_ROOT_USERNAME",
+        "MONGO_INITDB_ROOT_PASSWORD",
+        "MONGO_ROOT_USERNAME",
+        "MONGO_ROOT_PASSWORD",
+        "MONGO_APP_PASSWORD",
+        "SCHEDULER_REDIS_PASSWORD",
+        "WORKER_PYTHON_API_TOKEN",
+        "WORKER_GO_API_TOKEN",
+        "WORKER_GPU_API_TOKEN",
     }
 )
 

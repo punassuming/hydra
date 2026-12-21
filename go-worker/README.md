@@ -99,6 +99,14 @@ cd go-worker
 go test ./...
 ```
 
+On Windows, install Git for Windows and point the worker at its bash first, or the shell tests look for
+`/bin/bash` (CI does the same). A bare `bash` on Windows is often WSL's, which doesn't work here:
+
+```powershell
+$env:HYDRA_SHELL_PATH = "C:/Program Files/Git/bin/bash.exe"
+go test ./...
+```
+
 ## Project Structure
 
 ```
