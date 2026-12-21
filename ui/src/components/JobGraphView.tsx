@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { Card, List, Tag } from "antd";
+import { Card, Tag } from "antd";
+import { ItemList } from "./ItemList";
 import { fetchJobGraph } from "../api/jobs";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 
@@ -17,23 +18,25 @@ export function JobGraphView({ jobId }: Props) {
 
   return (
     <Card loading={isLoading}>
-      <List
+      <ItemList
         header="Nodes"
-        dataSource={data?.nodes ?? []}
+        items={data?.nodes ?? []}
+        rowKey="id"
         renderItem={(node) => (
-          <List.Item key={node.id}>
+          <>
             {node.label} <Tag style={{ marginLeft: 8 }}>{node.status}</Tag>
-          </List.Item>
+          </>
         )}
       />
       {data?.edges?.length ? (
-        <List
+        <ItemList
           header="Edges"
-          dataSource={data.edges}
-          renderItem={(edge, idx) => (
-            <List.Item key={`${edge.source}-${edge.target}-${idx}`}>
+          items={data.edges}
+          rowKey={(edge, idx) => `${edge.source}-${edge.target}-${idx}`}
+          renderItem={(edge) => (
+            <>
               {edge.source} → {edge.target}
-            </List.Item>
+            </>
           )}
         />
       ) : (

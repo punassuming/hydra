@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { Card, List, Tag } from "antd";
+import { Card, Tag, Typography } from "antd";
+import { ItemList, ItemRow } from "./ItemList";
 import { fetchJobGantt } from "../api/jobs";
 import { useActiveDomain } from "../context/ActiveDomainContext";
 
@@ -18,21 +19,24 @@ export function JobGanttView({ jobId }: Props) {
 
   return (
     <Card loading={isLoading}>
-      <List
-        dataSource={data?.entries ?? []}
+      <ItemList
+        items={data?.entries ?? []}
+        rowKey="run_id"
         renderItem={(entry) => (
-          <List.Item key={entry.run_id}>
-            <List.Item.Meta
-              title={
-                <>
-                  Run {entry.run_id} <Tag>{entry.status}</Tag>
-                </>
-              }
-              description={`Start: ${entry.start_ts ?? "-"} | End: ${entry.end_ts ?? "-"} | Duration: ${
-                entry.duration != null ? entry.duration.toFixed(1) : "-"
-              }s`}
-            />
-          </List.Item>
+          <ItemRow
+            title={
+              <>
+                Run {entry.run_id} <Tag>{entry.status}</Tag>
+              </>
+            }
+            description={
+              <Typography.Text type="secondary">
+                {`Start: ${entry.start_ts ?? "-"} | End: ${entry.end_ts ?? "-"} | Duration: ${
+                  entry.duration != null ? entry.duration.toFixed(1) : "-"
+                }s`}
+              </Typography.Text>
+            }
+          />
         )}
       />
     </Card>

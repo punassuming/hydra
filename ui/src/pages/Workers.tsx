@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Card, Col, Progress, Row, Space, Statistic, Table, Tag, Tooltip, Typography, Button, Popconfirm, message, List, Tabs } from "antd";
+import { Card, Col, Progress, Row, Space, Statistic, Table, Tag, Tooltip, Typography, Button, Popconfirm, message, Tabs } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { detachWorker, fetchHistory, fetchWorkerOperations, fetchWorkers } from "../api/jobs";
 import { WorkerInfo } from "../types";
@@ -10,6 +10,7 @@ import { useActiveDomain } from "../context/ActiveDomainContext";
 import { WorkerSetupDrawer } from "../components/WorkerSetupDrawer";
 import { RunInspector } from "../components/RunInspector";
 import { InfiniteScrollSentinel } from "../components/InfiniteScrollSentinel";
+import { ItemList } from "../components/ItemList";
 
 const OPERATIONS_PAGE_SIZE = 120;
 const OPERATIONS_MAX = 200;
@@ -433,24 +434,22 @@ export function WorkersPage() {
               label: "Business Timeline",
               children: (
                 <>
-                  <List
+                  <ItemList
                     loading={operationsLoading}
-                    dataSource={businessEvents}
-                    locale={{ emptyText: "No recent worker operation events." }}
+                    items={businessEvents}
+                    rowKey={(event, idx) => `${event.ts}-${event.worker_id}-${event.type}-${idx}`}
+                    emptyText="No recent worker operation events."
+                    onItemClick={(event) => event.run_id && setInspectedRunId(event.run_id)}
+                    isClickable={(event) => Boolean(event.run_id)}
                     renderItem={(event) => (
-                      <List.Item
-                        onClick={() => event.run_id && setInspectedRunId(event.run_id)}
-                        style={{ cursor: event.run_id ? "pointer" : undefined }}
-                      >
-                        <Space wrap>
-                          <Typography.Text type="secondary">
-                            {new Date(event.ts * 1000).toLocaleString()}
-                          </Typography.Text>
-                          <Tag>{event.worker_id}</Tag>
-                          <Tag color="blue">{event.type}</Tag>
-                          <Typography.Text>{event.message}</Typography.Text>
-                        </Space>
-                      </List.Item>
+                      <Space wrap>
+                        <Typography.Text type="secondary">
+                          {new Date(event.ts * 1000).toLocaleString()}
+                        </Typography.Text>
+                        <Tag>{event.worker_id}</Tag>
+                        <Tag color="blue">{event.type}</Tag>
+                        <Typography.Text>{event.message}</Typography.Text>
+                      </Space>
                     )}
                   />
                   <InfiniteScrollSentinel

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Card, Col, Descriptions, Row, Space, Statistic, Tag, Typography, Button, List, Slider, Tooltip } from "antd";
+import { Card, Col, Descriptions, Row, Space, Statistic, Tag, Typography, Button, Slider, Tooltip } from "antd";
 import { useNavigate, useParams } from "react-router-dom";
 import { fetchWorkerMetrics, fetchWorkerOperations, fetchWorkers, fetchWorkerTimeline } from "../api/jobs";
 import { apiClient } from "../api/client";
@@ -8,6 +8,7 @@ import { WorkerMetricPoint, WorkerOperation, WorkerTimelineData, WorkerTimelineE
 import { useActiveDomain } from "../context/ActiveDomainContext";
 import { RunInspector } from "../components/RunInspector";
 import { InfiniteScrollSentinel } from "../components/InfiniteScrollSentinel";
+import { ItemList } from "../components/ItemList";
 
 function statusColor(status: string) {
   if (status === "success") return "#22c55e";
@@ -23,6 +24,10 @@ function colorFromName(name: string): string {
   }
   const hue = Math.abs(hash) % 360;
   return `hsl(${hue} 70% 45%)`;
+}
+
+function runIdOf(event: WorkerOperation): string | undefined {
+  return typeof event.details?.run_id === "string" ? event.details.run_id : undefined;
 }
 
 function opColor(opType: string) {
@@ -467,42 +472,41 @@ export function WorkerDetailPage() {
       </Card>
 
       <Card title="Running jobs">
-        <List
-          dataSource={worker.running_jobs ?? []}
-          locale={{ emptyText: "No running jobs on this worker." }}
-          renderItem={(jobId: string) => <List.Item>{jobId}</List.Item>}
+        <ItemList
+          items={(worker.running_jobs ?? []).map((jobId: string) => ({ jobId }))}
+          rowKey="jobId"
+          emptyText="No running jobs on this worker."
+          renderItem={({ jobId }) => jobId}
         />
       </Card>
 
       <Card title="Operational Timeline">
-        <List
+        <ItemList
           loading={operationsQuery.isLoading}
-          dataSource={operationEvents}
-          locale={{ emptyText: "No operational events yet." }}
-          renderItem={(event: WorkerOperation) => {
-            const runId = typeof event.details?.run_id === "string" ? event.details.run_id : undefined;
-            return (
-              <List.Item
-                onClick={() => runId && setInspectedRunId(runId)}
-                style={{ cursor: runId ? "pointer" : undefined }}
-              >
-                <Space orientation="vertical" style={{ width: "100%" }} size={2}>
-                  <Space wrap>
-                    <Tag color={opColor(event.type)}>{event.type}</Tag>
-                    <Typography.Text strong>{event.message}</Typography.Text>
-                    <Typography.Text type="secondary">{new Date(event.ts * 1000).toLocaleString()}</Typography.Text>
-                  </Space>
-                  {event.details && Object.keys(event.details).length > 0 && (
-                    <Typography.Text type="secondary">
-                      {Object.entries(event.details)
-                        .map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`)
-                        .join(" · ")}
-                    </Typography.Text>
-                  )}
-                </Space>
-              </List.Item>
-            );
+          items={operationEvents}
+          rowKey={(event: WorkerOperation, idx) => `${event.ts}-${event.type}-${idx}`}
+          emptyText="No operational events yet."
+          onItemClick={(event: WorkerOperation) => {
+            const runId = runIdOf(event);
+            if (runId) setInspectedRunId(runId);
           }}
+          isClickable={(event: WorkerOperation) => Boolean(runIdOf(event))}
+          renderItem={(event: WorkerOperation) => (
+            <Space orientation="vertical" style={{ width: "100%" }} size={2}>
+              <Space wrap>
+                <Tag color={opColor(event.type)}>{event.type}</Tag>
+                <Typography.Text strong>{event.message}</Typography.Text>
+                <Typography.Text type="secondary">{new Date(event.ts * 1000).toLocaleString()}</Typography.Text>
+              </Space>
+              {event.details && Object.keys(event.details).length > 0 && (
+                <Typography.Text type="secondary">
+                  {Object.entries(event.details)
+                    .map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`)
+                    .join(" · ")}
+                </Typography.Text>
+              )}
+            </Space>
+          )}
         />
         <InfiniteScrollSentinel
           onIntersect={() => operationsQuery.fetchNextPage()}
