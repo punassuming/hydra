@@ -260,6 +260,7 @@ through git's environment only, so it never lands in the checkout or in a run's 
 |---|---|---|
 | `WORKER_JOB_ENV` | `scrub` | `scrub`: everything but Hydra's credentials. `minimal`: only `PATH`, `HOME`, locale, temp dirs, proxies and the Windows system variables. `inherit`: everything (only where every job author may hold the worker's credentials) |
 | `WORKER_JOB_ENV_PASSTHROUGH` | empty | Comma-separated names to keep in any mode |
+| `WORKER_WORKSPACE_ISOLATION` | `copy` | `copy`: each run gets its own copy of a cached source workspace, removed after the run. `shared`: runs use the cache entry itself (pre-0.6 behaviour), for very large sources |
 
 Both workers and the lite daemon apply these. Private git sources need git 2.31 or newer.
 
