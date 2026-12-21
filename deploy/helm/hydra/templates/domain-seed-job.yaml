@@ -199,6 +199,7 @@ spec:
         {{- include "hydra.componentSelectorLabels" (dict "root" . "component" "domain-seed") | nindent 8 }}
     spec:
       serviceAccountName: {{ include "hydra.fullname" . }}-domain-seed
+      {{- include "hydra.podSecurity" (dict "root" . "token" true) | nindent 6 }}
       restartPolicy: Never
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -208,6 +209,7 @@ spec:
         - name: domain-seed
           image: {{ include "hydra.image" .Values.domainSeed.image }}
           imagePullPolicy: {{ .Values.imagePullPolicy }}
+          {{- include "hydra.containerSecurity" . | nindent 10 }}
           command: ["python3", "/scripts/seed.py"]
           env:
             - name: SCHEDULER_URL

@@ -175,6 +175,18 @@ Redis user must be allowed to manage ACL users (`ACL SETUSER`), because it
 creates one per domain for the workers, and worker pods must be able to reach
 the Redis URL too.
 
+### Security settings
+
+Hydra's own pods (scheduler, orchestrator, workers, domain seed job) run as UID/GID 10001, not root, with
+`seccompProfile: RuntimeDefault`, no privilege escalation and every capability dropped (`podSecurityContext`,
+`containerSecurityContext`). Jobs run as that user too, so a job that needs root, or a worker using
+`impersonate_user`, needs its pool run with other settings. The images set the same non-root `USER`.
+
+The chart makes a `ServiceAccount` and mounts no token in any pod but the domain seed job's (it has its own
+account, to create the per-domain worker Secrets): nothing else in Hydra calls the Kubernetes API. `readOnlyRootFilesystem` is off by
+default because jobs may write outside `/tmp`; turn it on in `containerSecurityContext` where your jobs allow it.
+The bundled Redis and MongoDB keep their images' own users.
+
 ### Worker shutdown
 
 On a pod stop (rollout, scale-down, node drain) both worker flavors stop

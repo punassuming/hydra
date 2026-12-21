@@ -90,6 +90,23 @@
     "imagePullSecrets": {
       "type": "array"
     },
+    "serviceAccount": {
+      "type": "object",
+      "description": "Service account for Hydra's pods. Nothing in Hydra calls the Kubernetes API, so its token is not mounted by default.",
+      "properties": {
+        "create": { "type": "boolean" },
+        "name": { "type": "string" },
+        "automountServiceAccountToken": { "type": "boolean" }
+      }
+    },
+    "podSecurityContext": {
+      "type": "object",
+      "description": "Pod securityContext for the scheduler, orchestrator, workers and domain seed job. Non-root by default; jobs run as this user."
+    },
+    "containerSecurityContext": {
+      "type": "object",
+      "description": "Container securityContext for the same pods: no privilege escalation, all capabilities dropped."
+    },
     "demoMode": {
       "type": "object",
       "properties": {

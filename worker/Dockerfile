@@ -28,4 +28,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
   CMD python -c "import os,sys,time; p=os.getenv('WORKER_HEARTBEAT_FILE','/tmp/hydra_worker_heartbeat'); sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<30 else 1)"
 
+# Non-root by default too (Compose also sets user:, the chart sets runAsUser). Jobs run as this user.
+USER ${HYDRA_WORKER_UID}:${HYDRA_WORKER_GID}
+
 CMD ["python", "-m", "worker.worker"]
