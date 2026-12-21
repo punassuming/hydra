@@ -566,7 +566,7 @@ export function JobForm({
                   <Alert
                     type="info"
                     showIcon
-                    message="Workers should have uv installed. The requested Python version will be provisioned via uv if available."
+                    title="Workers should have uv installed. The requested Python version will be provisioned via uv if available."
                   />
                 </Col>
               )}
@@ -895,7 +895,7 @@ export function JobForm({
           <Alert
             type="info"
             showIcon
-            message="Workers require sqlalchemy (relational) or pymongo (MongoDB). Credentials can be stored via Admin > Credentials."
+            title="Workers require sqlalchemy (relational) or pymongo (MongoDB). Credentials can be stored via Admin > Credentials."
             style={{ marginBottom: 12 }}
           />
         </>
@@ -1066,7 +1066,7 @@ export function JobForm({
                   placeholder="*/5 * * * *"
                 />
               </Form.Item>
-              <Space direction="vertical" size={4} style={{ width: "100%" }}>
+              <Space orientation="vertical" size={4} style={{ width: "100%" }}>
                 <Typography.Text type="secondary">
                   Standard 5-field cron: minute hour day-of-month month day-of-week.{" "}
                   <Typography.Link href="https://crontab.guru" target="_blank" rel="noopener noreferrer">
@@ -1085,7 +1085,7 @@ export function JobForm({
                   <Alert
                     type="error"
                     showIcon
-                    message={
+                    title={
                       lastValidation.errors.find((e) => e.toLowerCase().includes("cron")) ??
                       "Cron expression is invalid."
                     }
@@ -1139,7 +1139,7 @@ export function JobForm({
       {/* ── Magic Job Generator ── */}
       {!selectedJob && (
         <Alert
-          message="Magic Job Generator"
+          title="Magic Job Generator"
           description={
             <Space.Compact style={{ width: "100%" }}>
               <ProviderSelect value={provider} onChange={setProvider} style={{ width: 100 }} />
@@ -1160,7 +1160,7 @@ export function JobForm({
         />
       )}
 
-      {importError && <Alert type="error" showIcon message={importError} style={{ marginBottom: 12 }} />}
+      {importError && <Alert type="error" showIcon title={importError} style={{ marginBottom: 12 }} />}
 
       <Space wrap style={{ marginBottom: 8 }}>
         <Button onClick={handleExportJson}>Export JSON</Button>
@@ -1168,7 +1168,7 @@ export function JobForm({
       </Space>
 
       {/* ── Step 1: Define Job ── */}
-      <Divider orientation="left" plain>
+      <Divider titlePlacement="start" plain>
         Job Definition
       </Divider>
 
@@ -1219,13 +1219,13 @@ export function JobForm({
 
       {renderExecutorFields()}
 
-      <Divider orientation="left" plain>
+      <Divider titlePlacement="start" plain>
         Schedule
       </Divider>
       {renderScheduleFields()}
 
       {/* ── Step 2: Advanced (collapsed by default) ── */}
-      <Divider orientation="left" plain>
+      <Divider titlePlacement="start" plain>
         <Space>
           Advanced Settings
           <Switch

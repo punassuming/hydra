@@ -20,7 +20,7 @@ export function NotificationsSection({
   setNotifyEmailEnabled,
 }: Props) {
   return (
-    <Space direction="vertical" style={{ width: "100%" }} size={6}>
+    <Space orientation="vertical" style={{ width: "100%" }} size={6}>
               <Space>
                 <Typography.Text strong>Webhook Alerts</Typography.Text>
                 <Switch checked={notifyWebhookEnabled} onChange={setNotifyWebhookEnabled} />

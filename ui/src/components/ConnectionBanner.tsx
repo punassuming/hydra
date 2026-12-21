@@ -47,7 +47,7 @@ export function ConnectionBanner() {
       type="error"
       showIcon
       banner
-      message={message}
+      title={message}
       description={description}
       action={
         <Button size="small" onClick={retry}>

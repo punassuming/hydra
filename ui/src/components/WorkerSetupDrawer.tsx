@@ -181,11 +181,11 @@ K8S_DEPLOYMENT=hydra-worker-python-default \\
     <Drawer
       title="Connect a Worker"
       placement="right"
-      width={620}
+      size={620}
       open={open}
       onClose={onClose}
     >
-      <Space direction="vertical" size={20} style={{ width: "100%" }}>
+      <Space orientation="vertical" size={20} style={{ width: "100%" }}>
 
         {/* Step 1: Deployment Method */}
         <div>
@@ -292,7 +292,7 @@ K8S_DEPLOYMENT=hydra-worker-python-default \\
         <div>
           <Title level={5} style={{ marginBottom: 8 }}>Step 3 — Verify</Title>
           <Steps
-            direction="vertical"
+            orientation="vertical"
             size="small"
             items={[
               {

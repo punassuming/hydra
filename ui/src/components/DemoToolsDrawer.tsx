@@ -98,7 +98,7 @@ function ExecutorSmokeTest() {
         python only (zero configuration needed) — for the full matrix including http/sensor/sql/external, use the
         pytest acceptance suite (<Text code>tests/acceptance/</Text>) or the seeded demo jobs.
       </Paragraph>
-      <Space direction="vertical" style={{ width: "100%" }}>
+      <Space orientation="vertical" style={{ width: "100%" }}>
         <Button icon={<PlayCircleOutlined />} onClick={runAll} loading={runningAll}>
           Run All
         </Button>
@@ -201,22 +201,22 @@ function DependencyGraphDemo() {
         Run Dependency Demo
       </Button>
       <Steps
-        direction="vertical"
+        orientation="vertical"
         size="small"
         items={[
           { title: "Job A runs", status: stepStatus(stepA) },
           { title: "Job B auto-triggers after A succeeds", status: stepStatus(stepB) },
         ]}
       />
-      {error && <Alert type="warning" showIcon message={error} style={{ marginTop: 8 }} />}
+      {error && <Alert type="warning" showIcon title={error} style={{ marginTop: 8 }} />}
     </div>
   );
 }
 
 export function DemoToolsDrawer({ open, onClose }: Props) {
   return (
-    <Drawer title="Demo Tools" placement="right" width={520} open={open} onClose={onClose}>
-      <Space direction="vertical" size={24} style={{ width: "100%" }}>
+    <Drawer title="Demo Tools" placement="right" size={520} open={open} onClose={onClose}>
+      <Space orientation="vertical" size={24} style={{ width: "100%" }}>
         <ExecutorSmokeTest />
         <Divider style={{ margin: 0 }} />
         <DependencyGraphDemo />

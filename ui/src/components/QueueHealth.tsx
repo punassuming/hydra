@@ -63,12 +63,12 @@ export function QueueHealth() {
       title={<Typography.Text strong>Queue Health</Typography.Text>}
       loading={pressureQuery.isLoading}
     >
-      <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+      <Space orientation="vertical" size="middle" style={{ width: "100%" }}>
         {totalStalled > 0 && (
           <Alert
             type="warning"
             showIcon
-            message={`${totalStalled} job(s) are starved for workers`}
+            title={`${totalStalled} job(s) are starved for workers`}
             description="These jobs have been pending without a matching worker for multiple scheduling ticks. Check worker affinity, tags, or capacity."
           />
         )}

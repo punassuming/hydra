@@ -77,7 +77,7 @@ export function FailureInsight({
   if (diagnosis) {
     return (
       <Alert
-        message={
+        title={
           <Space>
             <DiffOutlined />
             Run Diff Copilot ({provider.toUpperCase()})
@@ -137,7 +137,7 @@ export function FailureInsight({
   if (analysis) {
     return (
       <Alert
-        message={
+        title={
           <Space>
             <BugOutlined />
             AI Log Assistant ({provider.toUpperCase()} · {analysisType})
@@ -176,7 +176,7 @@ export function FailureInsight({
 
   return (
     <div style={{ marginTop: 12 }}>
-      <Space direction="vertical" style={{ width: "100%" }} size={8}>
+      <Space orientation="vertical" style={{ width: "100%" }} size={8}>
         <Space wrap>
           <ProviderSelect value={provider} onChange={setProvider} />
           <Select
@@ -219,7 +219,7 @@ export function FailureInsight({
           </Button>
         </Space>
         {diagnosisError && (
-          <Alert type="info" showIcon closable message={diagnosisError} onClose={() => setDiagnosisError(null)} />
+          <Alert type="info" showIcon closable title={diagnosisError} onClose={() => setDiagnosisError(null)} />
         )}
         {!compact && (
           <Typography.Text type="secondary">

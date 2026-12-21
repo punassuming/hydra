@@ -96,7 +96,7 @@ export function DemoQuickActions({ isAdmin }: Props) {
 
   return (
     <Card title="Demo Quick Actions" size="small">
-      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <Space orientation="vertical" size={16} style={{ width: "100%" }}>
         <div>
           <Space align="center">
             <Tooltip title={isAdmin ? "" : "Requires an admin token"}>

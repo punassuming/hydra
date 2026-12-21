@@ -66,7 +66,7 @@ export function InvestigateDrawer({ open, onClose }: InvestigateDrawerProps) {
       title: "Subject",
       key: "job",
       render: (_: unknown, row: InvestigationResultRow) => (
-        <Space direction="vertical" size={0}>
+        <Space orientation="vertical" size={0}>
           <Typography.Text strong>
             {row.job_name}
             {row.entity === "worker" && (
@@ -112,18 +112,18 @@ export function InvestigateDrawer({ open, onClose }: InvestigateDrawerProps) {
         </Space>
       }
       placement="right"
-      width={640}
+      size={640}
       open={open}
       onClose={handleClose}
     >
       {!selectedKey && (
-        <Space direction="vertical" size={12} style={{ width: "100%" }}>
+        <Space orientation="vertical" size={12} style={{ width: "100%" }}>
           <Typography.Text type="secondary">
             Pick a canned check to sweep every job for something that needs attention. These run instantly — no AI
             provider required.
           </Typography.Text>
           {catalogQuery.isLoading && <Spin />}
-          {catalogQuery.isError && <Alert type="error" showIcon message="Failed to load investigations." />}
+          {catalogQuery.isError && <Alert type="error" showIcon title="Failed to load investigations." />}
           {catalogQuery.data?.map((item) => (
             <Card
               key={item.key}
@@ -147,7 +147,7 @@ export function InvestigateDrawer({ open, onClose }: InvestigateDrawerProps) {
       )}
 
       {selectedKey && (
-        <Space direction="vertical" size={12} style={{ width: "100%" }}>
+        <Space orientation="vertical" size={12} style={{ width: "100%" }}>
           <Space>
             <Button icon={<ArrowLeftOutlined />} onClick={() => setSelectedKey(null)}>
               Back to investigations
@@ -157,7 +157,7 @@ export function InvestigateDrawer({ open, onClose }: InvestigateDrawerProps) {
             </Button>
           </Space>
           {resultQuery.isLoading && <Spin />}
-          {resultQuery.isError && <Alert type="error" showIcon message="Failed to run this investigation." />}
+          {resultQuery.isError && <Alert type="error" showIcon title="Failed to run this investigation." />}
           {resultQuery.data && (
             <>
               <Typography.Title level={5} style={{ margin: 0 }}>
