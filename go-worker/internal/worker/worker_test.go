@@ -487,8 +487,8 @@ func TestRunJob_RecoversFromPanicAndMarksRunFailed(t *testing.T) {
 		t.Fatal("runJob did not return — the panic was not recovered")
 	}
 
-	if _, stillActive := w.activeIDs["job-1"]; stillActive {
-		t.Error("expected job-1 to be removed from activeIDs after the panic")
+	if _, stillActive := w.activeIDs["run-1"]; stillActive {
+		t.Error("expected run-1 to be removed from activeIDs after the panic")
 	}
 	if running := atomic.LoadInt32(&w.running); running != 0 {
 		t.Errorf("expected running count to be 0 after the panic, got %d", running)
@@ -772,5 +772,21 @@ func TestUnreadableEnvelopeRunEnd_NeedsARunID(t *testing.T) {
 		if _, ok := unreadableEnvelopeRunEnd(raw, fmt.Errorf("bad"), "prod", "w1", time.Now()); ok {
 			t.Errorf("%s: expected no run_end without a readable run id", raw)
 		}
+	}
+}
+
+func TestEvaluateCompletion_UsesWhatTheStreamSaw(t *testing.T) {
+	comp := &executor.Completion{StdoutContains: []string{"MARKER"}, StdoutNotContains: []string{"FATAL"}}
+	out, _ := completionMatchers(comp)
+	out.feed("start")
+	out.feed("MARK")
+	out.feed("MARKER found") // a whole line holds it
+	kept := &executor.ExecResult{ReturnCode: 0, Stdout: "start\n[hydra] ... omitted ...\nend\n"}
+	if ok, reason := evaluateCompletionSeen(comp, kept, out.snapshot(), nil); !ok {
+		t.Fatalf("expected success from the streamed output, got %q", reason)
+	}
+	out.feed("FATAL: disk")
+	if ok, _ := evaluateCompletionSeen(comp, kept, out.snapshot(), nil); ok {
+		t.Fatal("a forbidden string seen in the stream must fail the run")
 	}
 }

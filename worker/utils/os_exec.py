@@ -5,7 +5,8 @@ import platform
 import subprocess
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from collections import deque
+from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from ..runtime import _resolve_shell
 from .job_env import base_job_env
@@ -130,6 +131,68 @@ def _as_text(value, codec: str) -> str:
     return value
 
 
+DEFAULT_MAX_OUTPUT_CHARS = 64 * 1024 * 1024
+
+
+def max_output_chars() -> int:
+    """How much of each stream a worker keeps in memory per command (HYDRA_MAX_LOG_BYTES, default 64 MiB).
+
+    The full output already goes to the run's log stream; this only bounds the copy kept for the run_end and the
+    completion checks, so a chatty job can't grow a long-lived worker without limit.
+    """
+    try:
+        value = int(os.getenv("HYDRA_MAX_LOG_BYTES", "") or DEFAULT_MAX_OUTPUT_CHARS)
+    except ValueError:
+        return DEFAULT_MAX_OUTPUT_CHARS
+    return value if value > 0 else DEFAULT_MAX_OUTPUT_CHARS
+
+
+class HeadTailBuffer:
+    """Keeps the first and last ``limit // 2`` characters of a stream written to it, and counts what fell between."""
+
+    def __init__(self, limit: int):
+        self.half = max(1, limit // 2)
+        self._head: List[str] = []
+        self._head_len = 0
+        self._tail: Deque[str] = deque()
+        self._tail_len = 0
+        self.dropped = 0
+        self._lock = threading.Lock()
+
+    def append(self, text: str) -> None:
+        if not text:
+            return
+        with self._lock:
+            room = self.half - self._head_len
+            if room > 0:
+                part = text[:room]
+                self._head.append(part)
+                self._head_len += len(part)
+                text = text[room:]
+                if not text:
+                    return
+            self._tail.append(text)
+            self._tail_len += len(text)
+            while self._tail_len > self.half:
+                extra = self._tail_len - self.half
+                first = self._tail[0]
+                if len(first) <= extra:
+                    self._tail.popleft()
+                    self._tail_len -= len(first)
+                    self.dropped += len(first)
+                else:
+                    self._tail[0] = first[extra:]
+                    self._tail_len -= extra
+                    self.dropped += extra
+
+    def text(self) -> str:
+        with self._lock:
+            head, tail = "".join(self._head), "".join(self._tail)
+            if not self.dropped:
+                return head + tail
+            return f"{head}\n[hydra] ... {self.dropped} characters omitted by the worker (HYDRA_MAX_LOG_BYTES) ...\n{tail}"
+
+
 def _run_with_callbacks(
     cmd: Sequence[str],
     timeout: Optional[int],
@@ -154,10 +217,11 @@ def _run_with_callbacks(
         cwd=workdir,
         env=_merged_env(env, codec),
     )
-    stdout_lines: List[str] = []
-    stderr_lines: List[str] = []
+    stdout_buf = HeadTailBuffer(max_output_chars())
+    stderr_buf = HeadTailBuffer(max_output_chars())
+    done = threading.Event()
 
-    def _drain(pipe, sink: List[str], cb: Optional[Callable[[str], None]]):
+    def _drain(pipe, sink: "HeadTailBuffer", cb: Optional[Callable[[str], None]]):
         for line in iter(pipe.readline, ""):
             sink.append(line)
             if cb:
@@ -170,7 +234,12 @@ def _run_with_callbacks(
     def _watch_kill():
         if kill_event is None:
             return
-        kill_event.wait()
+        # Wake up now and then so the thread ends with the command instead of waiting for a kill forever.
+        while not kill_event.wait(0.5):
+            if done.is_set():
+                return
+        if done.is_set():
+            return
         try:
             if IS_WINDOWS:
                 # terminate() is already a hard kill on Windows; take the job's children with it.
@@ -185,11 +254,11 @@ def _run_with_callbacks(
 
     threads = []
     if proc.stdout:
-        t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_lines, on_stdout), daemon=True)
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_buf, on_stdout), daemon=True)
         t_out.start()
         threads.append(t_out)
     if proc.stderr:
-        t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_lines, on_stderr), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_buf, on_stderr), daemon=True)
         t_err.start()
         threads.append(t_err)
     if kill_event is not None:
@@ -203,12 +272,14 @@ def _run_with_callbacks(
         timed_out = True
         kill_process_tree(proc)
         proc.wait()
+    finally:
+        done.set()
     for t in threads:
         t.join(timeout=1)
 
     if timed_out and timed_out_holder is not None:
         timed_out_holder["timed_out"] = True
-    return (124 if timed_out else proc.returncode), "".join(stdout_lines), "".join(stderr_lines)
+    return (124 if timed_out else proc.returncode), stdout_buf.text(), stderr_buf.text()
 
 
 def run_command(

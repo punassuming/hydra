@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -523,8 +524,72 @@ var pipeWaitDelay = time.Second
 // os/exec copies each stream on a goroutine of its own, so one lineWriter is
 // only ever written by one goroutine, and buf is read only after Cmd.Wait
 // has returned and finish has been called.
+// headTailBuffer keeps the first and last half of its limit of what is written to it, and counts what fell
+// between. Written by one goroutine (a lineWriter's) and read after the command ended.
+type headTailBuffer struct {
+	half    int
+	head    []byte
+	tail    []byte
+	dropped int64
+}
+
+func newHeadTailBuffer(limit int) *headTailBuffer {
+	half := limit / 2
+	if half < 1 {
+		half = 1
+	}
+	return &headTailBuffer{half: half}
+}
+
+func (b *headTailBuffer) WriteString(s string) {
+	if room := b.half - len(b.head); room > 0 {
+		if len(s) <= room {
+			b.head = append(b.head, s...)
+			return
+		}
+		b.head = append(b.head, s[:room]...)
+		s = s[room:]
+	}
+	b.tail = append(b.tail, s...)
+	if extra := len(b.tail) - b.half; extra > 0 {
+		// Compact only once the tail has doubled, so the copying stays linear overall.
+		if len(b.tail) >= 2*b.half {
+			b.dropped += int64(extra)
+			b.tail = append(b.tail[:0:0], b.tail[extra:]...)
+		}
+	}
+}
+
+func (b *headTailBuffer) WriteByte(c byte) error {
+	b.WriteString(string(c))
+	return nil
+}
+
+func (b *headTailBuffer) String() string {
+	tail := b.tail
+	dropped := b.dropped
+	if extra := len(tail) - b.half; extra > 0 {
+		dropped += int64(extra)
+		tail = tail[extra:]
+	}
+	if dropped == 0 {
+		return string(b.head) + string(tail)
+	}
+	return fmt.Sprintf("%s\n[hydra] ... %d bytes omitted by the worker (HYDRA_MAX_LOG_BYTES) ...\n%s", b.head, dropped, tail)
+}
+
+// maxOutputBytes is how much of each stream is kept in memory per command (HYDRA_MAX_LOG_BYTES, default 64 MiB).
+func maxOutputBytes() int {
+	if v := strings.TrimSpace(os.Getenv("HYDRA_MAX_LOG_BYTES")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 64 * 1024 * 1024
+}
+
 type lineWriter struct {
-	buf     *strings.Builder
+	buf     *headTailBuffer
 	cb      func(string)
 	pending []byte
 
@@ -535,7 +600,7 @@ type lineWriter struct {
 	done   chan struct{} // closed when the delivery goroutine has finished
 }
 
-func newLineWriter(buf *strings.Builder, cb func(string)) *lineWriter {
+func newLineWriter(buf *headTailBuffer, cb func(string)) *lineWriter {
 	lw := &lineWriter{buf: buf, cb: cb}
 	if cb != nil {
 		lw.wake = make(chan struct{}, 1)
@@ -663,9 +728,11 @@ func runCommand(ctx context.Context, cmdArgs []string, env map[string]string, wo
 		c.Dir = workdir
 	}
 
-	var stdoutBuf, stderrBuf strings.Builder
-	stdoutW := newLineWriter(&stdoutBuf, onStdout)
-	stderrW := newLineWriter(&stderrBuf, onStderr)
+	// Only the head and tail of each stream are kept in memory (the full output goes to the log stream through
+	// the callbacks), so a chatty job can't grow a long-lived worker without limit.
+	stdoutBuf, stderrBuf := newHeadTailBuffer(maxOutputBytes()), newHeadTailBuffer(maxOutputBytes())
+	stdoutW := newLineWriter(stdoutBuf, onStdout)
+	stderrW := newLineWriter(stderrBuf, onStderr)
 	c.Stdout = stdoutW
 	c.Stderr = stderrW
 	// Once the process has exited, or ctx is done and the process has been

@@ -73,7 +73,12 @@ def _run_worker_until_job_starts(monkeypatch, job_seconds):
     monkeypatch.setenv("DOMAIN", "prod")
     monkeypatch.setenv("MAX_CONCURRENCY", "2")
 
-    envelope = {"job_id": "job-1", "job": {"_id": "job-1", "user": "u", "executor": {"type": "shell"}}, "retry_attempt": 2}
+    envelope = {
+        "job_id": "job-1",
+        "run_id": "run-1",
+        "job": {"_id": "job-1", "user": "u", "executor": {"type": "shell"}},
+        "retry_attempt": 2,
+    }
     popped = {"done": False}
 
     def _blpop(keys, timeout=2):
@@ -138,9 +143,10 @@ def test_shutdown_kills_job_after_grace_and_reports_shutdown_reason(monkeypatch)
     assert run_end[0]["status"] == "failed"
     assert run_end[0]["completion_reason"] == SHUTDOWN_COMPLETION_REASON
     assert run_end[0]["retry_attempt"] == 2
-    # The job_running marker carries the attempt so failover can apply retries.
-    running = [c for c in r.hset.call_args_list if c.args and c.args[0] == "job_running:prod:job-1"]
+    # The job_running marker (keyed by run id) carries the attempt so failover can apply retries.
+    running = [c for c in r.hset.call_args_list if c.args and c.args[0] == "job_running:prod:run-1"]
     assert running and running[0].kwargs["mapping"]["retry_attempt"] == 2
+    assert running[0].kwargs["mapping"]["job_id"] == "job-1"
 
 
 def test_shutdown_lets_a_short_job_finish(monkeypatch):

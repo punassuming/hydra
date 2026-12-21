@@ -7,12 +7,14 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -103,7 +105,7 @@ func (c *Cache) GetOrCreate(domain, jobID string, src *SourceConfig, fetchFn fun
 			}
 		}
 		c.evictIfNeeded()
-		return path, func() {}, nil
+		return runCopy(path, jobID)
 	}
 
 	if cacheMode == "always" {
@@ -117,7 +119,78 @@ func (c *Cache) GetOrCreate(domain, jobID string, src *SourceConfig, fetchFn fun
 	}
 	c.touch(path)
 	c.evictIfNeeded()
-	return path, func() {}, nil
+	return runCopy(path, jobID)
+}
+
+// runCopy gives a run its own copy of a cache entry (deleted by the returned release func), made while the cache
+// lock is held so no update or eviction changes the entry mid-copy. The entry stays a clean mirror: runs of one job
+// never see each other's files and nothing a run writes reaches the next run. WORKER_WORKSPACE_ISOLATION=shared
+// keeps the old behaviour (runs use the entry itself), for very large sources.
+func runCopy(path, jobID string) (string, func(), error) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("WORKER_WORKSPACE_ISOLATION")), "shared") {
+		return path, func() {}, nil
+	}
+	runDir, err := os.MkdirTemp(os.Getenv("HYDRA_TEMP_DIR"), fmt.Sprintf("hydra-run-%s-", jobID))
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to create run workspace: %w", err)
+	}
+	if err := copyTree(path, runDir); err != nil {
+		os.RemoveAll(runDir)
+		return "", nil, fmt.Errorf("failed to copy cached workspace: %w", err)
+	}
+	return runDir, func() { os.RemoveAll(runDir) }, nil
+}
+
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if rel == ".hydra_cache_ts" {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			link, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		case d.IsDir():
+			return os.MkdirAll(target, info.Mode().Perm()|0o700)
+		default:
+			return copyFile(p, target, info.Mode().Perm())
+		}
+	})
+}
+
+func copyFile(src, dst string, perm os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm|0o200)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // CleanupAll removes the entire cache tree (called on worker shutdown if

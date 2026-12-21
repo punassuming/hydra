@@ -13,9 +13,9 @@ import (
 // waited until the job's child process (`sleep 20`) finished.
 
 func TestLineWriter_SplitsAcrossWrites(t *testing.T) {
-	var buf strings.Builder
+	buf := newHeadTailBuffer(1 << 26)
 	var seen []string
-	lw := newLineWriter(&buf, func(line string) { seen = append(seen, line) })
+	lw := newLineWriter(buf, func(line string) { seen = append(seen, line) })
 	for _, chunk := range []string{"he", "llo\nwor", "ld\n\nlast"} {
 		if n, err := lw.Write([]byte(chunk)); err != nil || n != len(chunk) {
 			t.Fatalf("Write(%q) = %d, %v", chunk, n, err)
@@ -32,9 +32,9 @@ func TestLineWriter_SplitsAcrossWrites(t *testing.T) {
 }
 
 func TestLineWriter_DropsCarriageReturn(t *testing.T) {
-	var buf strings.Builder
+	buf := newHeadTailBuffer(1 << 26)
 	var seen []string
-	lw := newLineWriter(&buf, func(line string) { seen = append(seen, line) })
+	lw := newLineWriter(buf, func(line string) { seen = append(seen, line) })
 	_, _ = lw.Write([]byte("one\r\ntwo\r\n"))
 	lw.finish()
 	if strings.Join(seen, "|") != "one|two" || buf.String() != "one\ntwo\n" {
@@ -44,9 +44,9 @@ func TestLineWriter_DropsCarriageReturn(t *testing.T) {
 
 func TestLineWriter_NoLineLengthLimit(t *testing.T) {
 	long := strings.Repeat("x", 5*1024*1024)
-	var buf strings.Builder
+	buf := newHeadTailBuffer(1 << 26)
 	var seen []string
-	lw := newLineWriter(&buf, func(line string) { seen = append(seen, line) })
+	lw := newLineWriter(buf, func(line string) { seen = append(seen, line) })
 	// Write in pieces, as a pipe would deliver it.
 	data := "ok\n" + long + "\nafter\n"
 	for len(data) > 0 {
@@ -61,15 +61,15 @@ func TestLineWriter_NoLineLengthLimit(t *testing.T) {
 	if len(seen) != 3 || seen[0] != "ok" || len(seen[1]) != len(long) || seen[2] != "after" {
 		t.Fatalf("got %d lines (middle %d bytes), want ok, a %d byte line, after", len(seen), len(seen[1]), len(long))
 	}
-	if buf.Len() != len("ok\n")+len(long)+len("\nafter\n") {
-		t.Errorf("buffer holds %d bytes", buf.Len())
+	if got := len(buf.String()); got != len("ok\n")+len(long)+len("\nafter\n") {
+		t.Errorf("buffer holds %d bytes", got)
 	}
 }
 
 func TestLineWriter_ContainsCallbackPanic(t *testing.T) {
-	var buf strings.Builder
+	buf := newHeadTailBuffer(1 << 26)
 	var seen []string
-	lw := newLineWriter(&buf, func(line string) {
+	lw := newLineWriter(buf, func(line string) {
 		seen = append(seen, line)
 		if line == "a" {
 			panic("callback blew up")
@@ -197,5 +197,29 @@ func TestRunCommand_SlowCallbackKeepsAllOutput(t *testing.T) {
 	}
 	if strings.Contains(result.Stderr, "stopped reading output") {
 		t.Errorf("stderr blames a background process that doesn't exist: %q", result.Stderr)
+	}
+}
+
+func TestHeadTailBuffer_KeepsBothEndsOfALongStream(t *testing.T) {
+	b := newHeadTailBuffer(10)
+	for _, piece := range []string{"abc", "defgh", "ijklmnop", "qr"} {
+		b.WriteString(piece)
+	}
+	got := b.String()
+	if !strings.HasPrefix(got, "abcde") || !strings.HasSuffix(got, "nopqr") || !strings.Contains(got, "8 bytes omitted") {
+		t.Fatalf("unexpected buffer text %q", got)
+	}
+	small := newHeadTailBuffer(100)
+	small.WriteString("hello")
+	if small.String() != "hello" {
+		t.Fatalf("short output changed: %q", small.String())
+	}
+	// A long stream stays bounded in memory.
+	big := newHeadTailBuffer(64)
+	for i := 0; i < 10000; i++ {
+		big.WriteString("0123456789")
+	}
+	if len(big.tail) > 2*big.half || len(big.String()) > 200 {
+		t.Fatalf("buffer grew: tail %d bytes, text %d bytes", len(big.tail), len(big.String()))
 	}
 }

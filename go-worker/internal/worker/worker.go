@@ -227,7 +227,7 @@ type workerState struct {
 	rdb *redis.Client
 
 	mu        sync.Mutex
-	activeIDs map[string]struct{} // job_id -> struct{}
+	activeIDs map[string]struct{} // run_id -> struct{}: two runs of one job are tracked apart
 	running   int32               // atomic running count
 
 	killMu    sync.Mutex
@@ -362,12 +362,12 @@ func (w *workerState) heartbeatLoop(ctx context.Context) {
 			fmt.Printf("Worker registration refresh failed for %s: %v\n", w.cfg.WorkerID, err)
 		}
 
-		// Sync current_running + update job_running heartbeats.
-		activeJobs := w.getActiveJobIDs()
+		// Sync current_running + update each run's job_running heartbeat (keyed by run id).
+		activeRuns := w.getActiveRunIDs()
 		workerKey := fmt.Sprintf("workers:%s:%s", w.cfg.Domain, w.cfg.WorkerID)
-		w.rdb.HSet(ctx, workerKey, "current_running", len(activeJobs))
-		for _, jobID := range activeJobs {
-			w.rdb.HSet(ctx, fmt.Sprintf("job_running:%s:%s", w.cfg.Domain, jobID), map[string]interface{}{
+		w.rdb.HSet(ctx, workerKey, "current_running", len(activeRuns))
+		for _, runID := range activeRuns {
+			w.rdb.HSet(ctx, runningKey(w.cfg.Domain, runID), map[string]interface{}{
 				"worker_id": w.cfg.WorkerID,
 				"heartbeat": now,
 			})
@@ -638,6 +638,12 @@ func unreadableEnvelopeRunEnd(raw string, decodeErr error, domain, workerID stri
 // runIDFor is the id a run is reported under. The scheduler records every
 // run before dispatching it and sends its id (worker protocol 1.1); an
 // envelope from an older scheduler has none, so one is made up.
+// runningKey is the hash a running run heart-beats into. Keyed by run id (it was the job id before 0.6), with
+// the job id as a field, so two runs of one job never share it.
+func runningKey(domain, runID string) string {
+	return fmt.Sprintf("job_running:%s:%s", domain, runID)
+}
+
 func runIDFor(env *executor.JobEnvelope) string {
 	if env.RunID != "" {
 		return env.RunID
@@ -655,18 +661,32 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		return
 	}
 
-	// Track active job.
-	slot := int(atomic.AddInt32(&w.running, 1)) - 1
-	w.mu.Lock()
-	w.activeIDs[jobID] = struct{}{}
-	w.mu.Unlock()
-	w.rdb.SAdd(ctx, fmt.Sprintf("worker_running_set:%s:%s", w.cfg.Domain, w.cfg.WorkerID), jobID)
-	w.rdb.HIncrBy(ctx, fmt.Sprintf("workers:%s:%s", w.cfg.Domain, w.cfg.WorkerID), "current_running", 1)
-
+	// Track the run (by run id, so overlapping runs of one job don't share state). Its job_running hash is
+	// written before it joins worker_running_set, so failover always finds the hash for a member.
 	runID := runIDFor(env)
 	retriesRemaining := env.Job.Retries
 	retryAttempt := env.RetryAttempt
 	startedTS := float64(time.Now().UnixMilli()) / 1000.0
+	slot := int(atomic.AddInt32(&w.running, 1)) - 1
+	w.mu.Lock()
+	w.activeIDs[runID] = struct{}{}
+	w.mu.Unlock()
+	w.rdb.HSet(ctx, runningKey(w.cfg.Domain, runID), map[string]interface{}{
+		"worker_id": w.cfg.WorkerID,
+		"heartbeat": startedTS,
+		// Immutable: the heartbeat tick overwrites "heartbeat" every ~2s, so
+		// the scheduler's timeout backstop needs this.
+		"started_ts": startedTS,
+		"user":       env.Job.User,
+		"domain":     w.cfg.Domain,
+		"run_id":     runID,
+		"job_id":     jobID,
+		// Lets the scheduler's failover apply the job's retry policy (with
+		// the right attempt count) if this worker dies mid-run.
+		"retry_attempt": retryAttempt,
+	})
+	w.rdb.SAdd(ctx, fmt.Sprintf("worker_running_set:%s:%s", w.cfg.Domain, w.cfg.WorkerID), runID)
+	w.rdb.HIncrBy(ctx, fmt.Sprintf("workers:%s:%s", w.cfg.Domain, w.cfg.WorkerID), "current_running", 1)
 
 	var queueLatencyMs *float64
 	if env.EnqueuedTS > 0 {
@@ -729,29 +749,14 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 		w.killMu.Lock()
 		delete(w.killChans, runID)
 		w.killMu.Unlock()
-		w.rdb.Del(ctx, fmt.Sprintf("job_running:%s:%s", w.cfg.Domain, jobID))
-		w.rdb.SRem(ctx, fmt.Sprintf("worker_running_set:%s:%s", w.cfg.Domain, w.cfg.WorkerID), jobID)
+		w.rdb.SRem(ctx, fmt.Sprintf("worker_running_set:%s:%s", w.cfg.Domain, w.cfg.WorkerID), runID)
+		w.rdb.Del(ctx, runningKey(w.cfg.Domain, runID))
 		w.rdb.HIncrBy(ctx, fmt.Sprintf("workers:%s:%s", w.cfg.Domain, w.cfg.WorkerID), "current_running", -1)
 		atomic.AddInt32(&w.running, -1)
 		w.mu.Lock()
-		delete(w.activeIDs, jobID)
+		delete(w.activeIDs, runID)
 		w.mu.Unlock()
 	}()
-
-	// Set job_running hash.
-	w.rdb.HSet(ctx, fmt.Sprintf("job_running:%s:%s", w.cfg.Domain, jobID), map[string]interface{}{
-		"worker_id": w.cfg.WorkerID,
-		"heartbeat": startedTS,
-		// Immutable: the heartbeat tick overwrites "heartbeat" every ~2s, so
-		// the scheduler's timeout backstop needs this.
-		"started_ts": startedTS,
-		"user":       env.Job.User,
-		"domain":     w.cfg.Domain,
-		"run_id":     runID,
-		// Lets the scheduler's failover apply the job's retry policy (with
-		// the right attempt count) if this worker dies mid-run.
-		"retry_attempt": retryAttempt,
-	})
 
 	scheduleMode := "immediate"
 	var scheduleTick *string
@@ -861,12 +866,13 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 
 	for i := 0; i < attempts; i++ {
 		runStartTime := time.Now()
+		outMatch, errMatch := completionMatchers(env.Job.Completion)
 		result = execJob(jobCtx, env,
-			func(line string) { handleStdout(line) },
-			func(line string) { streamLog("stderr", line) },
+			func(line string) { outMatch.feed(line); handleStdout(line) },
+			func(line string) { errMatch.feed(line); streamLog("stderr", line) },
 		)
 		attemptsUsed++
-		success, lastReason = evaluateCompletion(env.Job.Completion, result)
+		success, lastReason = evaluateCompletionSeen(env.Job.Completion, result, outMatch.snapshot(), errMatch.snapshot())
 		if !success {
 			// A killed run (kill request or shutdown) is not retried here:
 			// jobCtx stays cancelled, so every further attempt would fail at
@@ -979,6 +985,12 @@ func (w *workerState) runJob(ctx context.Context, env *executor.JobEnvelope) {
 // ---------------------------------------------------------------------------
 
 func evaluateCompletion(comp *executor.Completion, r *executor.ExecResult) (bool, string) {
+	return evaluateCompletionSeen(comp, r, nil, nil)
+}
+
+// evaluateCompletionSeen checks the criteria; seenOut and seenErr hold the strings a streamMatcher saw in the
+// full output, which the kept head and tail of a long output may no longer contain.
+func evaluateCompletionSeen(comp *executor.Completion, r *executor.ExecResult, seenOut, seenErr map[string]bool) (bool, string) {
 	if comp == nil {
 		if r.ReturnCode == 0 {
 			return true, "criteria satisfied"
@@ -1002,26 +1014,88 @@ func evaluateCompletion(comp *executor.Completion, r *executor.ExecResult) (bool
 	}
 
 	for _, token := range comp.StdoutContains {
-		if !strings.Contains(r.Stdout, token) {
+		if !strings.Contains(r.Stdout, token) && !seenOut[token] {
 			return false, fmt.Sprintf("stdout missing '%s'", token)
 		}
 	}
 	for _, token := range comp.StdoutNotContains {
-		if token != "" && strings.Contains(r.Stdout, token) {
+		if token != "" && (strings.Contains(r.Stdout, token) || seenOut[token]) {
 			return false, fmt.Sprintf("stdout found forbidden '%s'", token)
 		}
 	}
 	for _, token := range comp.StderrContains {
-		if !strings.Contains(r.Stderr, token) {
+		if !strings.Contains(r.Stderr, token) && !seenErr[token] {
 			return false, fmt.Sprintf("stderr missing '%s'", token)
 		}
 	}
 	for _, token := range comp.StderrNotContains {
-		if token != "" && strings.Contains(r.Stderr, token) {
+		if token != "" && (strings.Contains(r.Stderr, token) || seenErr[token]) {
 			return false, fmt.Sprintf("stderr found forbidden '%s'", token)
 		}
 	}
 	return true, "criteria satisfied"
+}
+
+// streamMatcher notes which of some strings appear in the lines of a stream, so output criteria hold for the
+// whole output even though only its head and tail are kept. Fed from one goroutine (a lineWriter's delivery).
+type streamMatcher struct {
+	mu      sync.Mutex
+	needles []string
+	seen    map[string]bool
+	carry   string
+	keep    int
+}
+
+func newStreamMatcher(needles ...[]string) *streamMatcher {
+	m := &streamMatcher{seen: map[string]bool{}}
+	for _, list := range needles {
+		for _, n := range list {
+			if n != "" {
+				m.needles = append(m.needles, n)
+				if len(n)-1 > m.keep {
+					m.keep = len(n) - 1
+				}
+			}
+		}
+	}
+	return m
+}
+
+func (m *streamMatcher) feed(line string) {
+	if len(m.needles) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	window := m.carry + line + "\n"
+	for _, n := range m.needles {
+		if !m.seen[n] && strings.Contains(window, n) {
+			m.seen[n] = true
+		}
+	}
+	if m.keep > 0 && len(window) > m.keep {
+		m.carry = window[len(window)-m.keep:]
+	} else {
+		m.carry = window
+	}
+}
+
+func (m *streamMatcher) snapshot() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]bool, len(m.seen))
+	for k, v := range m.seen {
+		out[k] = v
+	}
+	return out
+}
+
+func completionMatchers(comp *executor.Completion) (*streamMatcher, *streamMatcher) {
+	if comp == nil {
+		return newStreamMatcher(), newStreamMatcher()
+	}
+	return newStreamMatcher(comp.StdoutContains, comp.StdoutNotContains),
+		newStreamMatcher(comp.StderrContains, comp.StderrNotContains)
 }
 
 // evaluateFileCriteria checks file-existence and file-update-time criteria.
@@ -1050,7 +1124,7 @@ func evaluateFileCriteria(comp *executor.Completion, runStartTime time.Time) (bo
 // Helpers
 // ---------------------------------------------------------------------------
 
-func (w *workerState) getActiveJobIDs() []string {
+func (w *workerState) getActiveRunIDs() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	ids := make([]string, 0, len(w.activeIDs))

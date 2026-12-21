@@ -677,9 +677,56 @@ def test_workspace_cache_basic(tmp_path):
 
     # Second call should reuse cache (fetch_count stays 1)
     path2, release2 = cache.get_or_create("prod", "job1", source, mock_fetch)
-    assert path1 == path2
     assert fetch_count[0] == 1  # No new fetch
+    assert os.path.isfile(os.path.join(path2, "file.txt"))
     release2()
+
+
+def test_each_run_gets_its_own_copy_of_a_cached_workspace(tmp_path, monkeypatch):
+    """Two runs of one job never share files, and what a run writes never reaches the cache or the next run."""
+    import os
+
+    from worker.utils.workspace_cache import WorkspaceCache
+
+    monkeypatch.delenv("WORKER_WORKSPACE_ISOLATION", raising=False)
+    cache = WorkspaceCache(cache_root=str(tmp_path / "cache"), max_mb=100, ttl_seconds=3600)
+
+    def fetch(dest, _src):
+        with open(os.path.join(dest, "file.txt"), "w") as f:
+            f.write("clean")
+
+    source = {"url": "file:///nowhere", "ref": "main", "protocol": "copy", "cache": "auto"}
+    a, release_a = cache.get_or_create("prod", "job1", source, fetch)
+    b, release_b = cache.get_or_create("prod", "job1", source, fetch)
+    assert a != b
+    with open(os.path.join(a, "file.txt"), "w") as f:
+        f.write("changed by run a")
+    with open(os.path.join(a, "scratch.tmp"), "w") as f:
+        f.write("x")
+    with open(os.path.join(b, "file.txt")) as f:
+        assert f.read() == "clean"
+    release_a()
+    assert not os.path.exists(a) and os.path.isdir(b)
+    c, release_c = cache.get_or_create("prod", "job1", source, fetch)
+    with open(os.path.join(c, "file.txt")) as f:
+        assert f.read() == "clean"
+    assert not os.path.exists(os.path.join(c, "scratch.tmp"))
+    assert not os.path.exists(os.path.join(c, ".hydra_cache_ts"))
+    release_b()
+    release_c()
+
+
+def test_shared_workspace_mode_keeps_the_old_behaviour(tmp_path, monkeypatch):
+    import os
+
+    from worker.utils.workspace_cache import WorkspaceCache
+
+    monkeypatch.setenv("WORKER_WORKSPACE_ISOLATION", "shared")
+    cache = WorkspaceCache(cache_root=str(tmp_path / "cache"), max_mb=100, ttl_seconds=3600)
+    source = {"url": "file:///nowhere", "ref": "main", "protocol": "copy", "cache": "auto"}
+    a, _ = cache.get_or_create("prod", "job1", source, lambda d, s: open(os.path.join(d, "f"), "w").close())
+    b, _ = cache.get_or_create("prod", "job1", source, lambda d, s: None)
+    assert a == b
 
 
 def test_workspace_cache_never_mode(tmp_path):
