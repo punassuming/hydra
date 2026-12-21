@@ -58,6 +58,9 @@ class Daemon:
         lost = self.lifecycle.recover_orphans()
         if lost:
             log.warning("marked %d run(s) lost after unclean shutdown", lost)
+        redone = self.lifecycle.redo_pending_follow_ups(older_than_seconds=0)
+        if redone:
+            log.warning("finished the follow-ups of %d run(s) left undone by the last shutdown", redone)
         t = threading.Thread(
             target=trigger_loop,
             args=(self.store, self.stop, self.lifecycle.wake),

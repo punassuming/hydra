@@ -208,3 +208,34 @@ def test_a_scheduled_pipeline_makes_a_run_per_tick(daemon):
     run = store.get_run(prun["tasks"]["a"]["run_id"])
     assert run["params"]["HYDRA_EXECUTION_DATE"] == "2026-12-02" and run["scheduled_ts"].startswith("2026-12-02T02:00")
     assert pipelines.trigger_due(datetime(2026, 12, 2, 2, 30, tzinfo=timezone.utc)) == 0
+
+
+def test_a_stop_before_the_schedule_moves_on_makes_no_second_pipeline_run(daemon, monkeypatch):
+    from datetime import datetime, timezone
+
+    store = daemon.store
+    job_ = store.create_job({"name": "j2", "executor": {"type": "python", "code": "pass"}})
+    due = datetime(2026, 12, 2, 2, 0, tzinfo=timezone.utc)
+    pipeline, _ = store.save_pipeline(
+        {
+            "name": "nightly-2",
+            "max_active_runs": 5,
+            "params": {},
+            "schedule": {"mode": "cron", "cron": "0 2 * * *", "next_run_at": due.isoformat()},
+            "tasks": [{"name": "a", "job": "j2", "job_id": job_["_id"]}],
+        }
+    )
+    pipelines = Pipelines(store)
+    real = store.advance_pipeline_schedule
+
+    def stopped(*_a, **_k):
+        raise RuntimeError("daemon stopped")
+
+    monkeypatch.setattr(store, "advance_pipeline_schedule", stopped)
+    now = datetime(2026, 12, 2, 2, 30, tzinfo=timezone.utc)
+    assert pipelines.trigger_due(now) == 1  # the run was made, then the stop: logged, schedule unchanged
+    assert len(store.list_pipeline_runs(pipeline["_id"])) == 1
+    monkeypatch.setattr(store, "advance_pipeline_schedule", real)
+    assert pipelines.trigger_due(now) == 0  # same tick, same id: no second run, and now the schedule moves on
+    assert len(store.list_pipeline_runs(pipeline["_id"])) == 1
+    assert pipelines.trigger_due(now) == 0
