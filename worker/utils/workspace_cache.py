@@ -29,6 +29,13 @@ def _dir_size_mb(path: str) -> float:
     return total / (1024 * 1024)
 
 
+def workspace_isolation() -> str:
+    """``copy`` (default): each run gets its own copy of the cached workspace. ``shared``: runs use the cache entry
+    itself, as before 0.6 (WORKER_WORKSPACE_ISOLATION), for very large sources where a copy per run costs too much."""
+    value = (os.getenv("WORKER_WORKSPACE_ISOLATION") or "copy").strip().lower()
+    return value if value in ("copy", "shared") else "copy"
+
+
 class WorkspaceCache:
     """Thread-safe workspace cache backed by the local filesystem."""
 
@@ -102,8 +109,21 @@ class WorkspaceCache:
                     raise
                 self._touch(cache_path)
             self._evict_if_needed()
+            if workspace_isolation() == "shared":
+                return cache_path, lambda: None  # the old behaviour: runs share the entry
+            # Each run works in its own copy, made while the lock is held so no update or eviction changes the
+            # entry mid-copy. The entry stays a clean mirror: what a run writes never reaches the next run, and
+            # two runs of one job never see each other's files.
+            run_dir = tempfile.mkdtemp(prefix=f"hydra-run-{job_id}-")
+            try:
+                shutil.copytree(
+                    cache_path, run_dir, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".hydra_cache_ts")
+                )
+            except BaseException:
+                shutil.rmtree(run_dir, ignore_errors=True)
+                raise
 
-        return cache_path, lambda: None  # no cleanup for cached entries
+        return run_dir, lambda: shutil.rmtree(run_dir, ignore_errors=True)
 
     def cleanup_all(self) -> None:
         """Remove the entire cache tree (called on worker shutdown if persist is False)."""

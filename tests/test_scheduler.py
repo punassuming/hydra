@@ -1334,3 +1334,47 @@ def _failover_env(running=None, queued=None, runs=None, jobs=None):
          patch("scheduler.utils.failover.event_bus"):
         requeue_jobs_for_worker("prod:worker-a")
     return r, db
+
+
+def test_failover_recovers_two_overlapping_runs_of_one_job():
+    """Workers key running state by run id, so two runs of the same job are both recovered."""
+    import json
+
+    running = {
+        "run-1": {"run_id": "run-1", "job_id": "job-o", "started_ts": "10", "retry_attempt": "0"},
+        "run-2": {"run_id": "run-2", "job_id": "job-o", "started_ts": "20", "retry_attempt": "0"},
+    }
+    r, _db = _failover_env(running=running)
+    ended = sorted(json.loads(raw)["run_id"] for raw in r.lrange("run_events:prod", 0, -1))
+    assert ended == ["run-1", "run-2"]
+    assert all(json.loads(raw)["job_id"] == "job-o" for raw in r.lrange("run_events:prod", 0, -1))
+    assert not r.smembers("worker_running_set:prod:worker-a")
+    assert not r.exists("job_running:prod:run-1") and not r.exists("job_running:prod:run-2")
+
+
+def test_failover_returns_an_unstarted_run_keyed_member_to_pending():
+    runs = [{"_id": "run-u", "job_id": "job-u", "domain": "prod", "status": "dispatched", "worker_id": "worker-a", "priority": 6}]
+    r, db = _failover_env(running={"run-u": {}}, runs=runs)
+    assert db.job_runs.find_one({"_id": "run-u"})["status"] == "pending"
+    assert r.zscore("job_queue:prod:pending", "run-u") == 6.0
+    assert len(list(db.job_runs.find({"job_id": "job-u"}))) == 1  # no extra run made
+
+
+def test_timeout_backstop_reads_the_job_id_from_a_run_keyed_hash():
+    from unittest.mock import MagicMock, patch
+
+    from scheduler.scheduler import timeout_enforcement_loop
+
+    r = MagicMock()
+    r.smembers.return_value = ["prod"]
+    r.scan_iter.return_value = ["job_running:prod:run-7"]
+    r.hgetall.return_value = {"run_id": "run-7", "job_id": "job-7", "started_ts": "0"}
+    db = MagicMock()
+    db.job_definitions.find_one.return_value = {"timeout": 5}
+    stop = MagicMock()
+    stop.is_set.side_effect = [False, True]
+    with patch("scheduler.scheduler.get_redis", return_value=r), patch("scheduler.scheduler.get_db", return_value=db), \
+         patch("scheduler.scheduler.time.sleep"):
+        timeout_enforcement_loop(stop)
+    db.job_definitions.find_one.assert_called_with({"_id": "job-7"}, {"timeout": 1})
+    r.publish.assert_called_with("job_kill:prod", "run-7")

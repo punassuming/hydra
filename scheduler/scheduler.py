@@ -768,7 +768,8 @@ def timeout_enforcement_loop(stop_event: threading.Event):
             for domain in domains:
                 for key in r.scan_iter(f"job_running:{domain}:*"):
                     data = r.hgetall(key) or {}
-                    job_id = key.split(":")[-1]
+                    # Keyed by run id with the job id as a field since 0.6; older workers key it by job id.
+                    job_id = data.get("job_id") or key.split(":")[-1]
                     run_id = data.get("run_id")
                     if not run_id:
                         continue

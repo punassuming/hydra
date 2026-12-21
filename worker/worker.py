@@ -28,7 +28,7 @@ from .executor import execute_job
 from .protocol import WORKER_PROTOCOL_VERSION  # noqa: E402
 from .redis_client import get_redis
 from .utils.artifacts import parse_artifact_marker
-from .utils.completion import evaluate_completion, evaluate_file_criteria
+from .utils.completion import completion_matchers, evaluate_completion, evaluate_file_criteria
 from .utils.concurrency import add_active_job, incr_running, remove_active_job
 from .utils.heartbeat import start_heartbeat
 from .utils.params import inject_params
@@ -248,6 +248,7 @@ def worker_main(shutdown_event: threading.Event | None = None):
     domain = get_domain()
     register_worker(worker_id, max_concurrency)
 
+    # Runs this worker is executing, by run id (two runs of one job are tracked apart).
     active_jobs = set()
     active_jobs_lock = threading.Lock()
     # Maps run_id -> threading.Event; set to kill the running subprocess
@@ -323,13 +324,6 @@ def worker_main(shutdown_event: threading.Event | None = None):
         _active_jobs_added = False
         try:
             bypass_concurrency = bool(job.get("bypass_concurrency", False) or bypass_override)
-            with active_jobs_lock:
-                active_jobs.add(job_id)
-            _active_jobs_added = True
-            slot_position = incr_running(worker_id, +1) - 1
-            _incremented = True
-            add_active_job(worker_id, job_id)
-            _active_job_added = True
             # The scheduler records every run before dispatching it and sends its id; an envelope from an older
             # scheduler has none, so make one up.
             run_id = str(envelope.get("run_id") or "") or uuid.uuid4().hex
@@ -341,9 +335,15 @@ def worker_main(shutdown_event: threading.Event | None = None):
                 queue_latency_ms = max(0.0, (started_ts - float(enqueued_ts)) * 1000.0) if enqueued_ts is not None else None
             except Exception:
                 queue_latency_ms = None
-
+            with active_jobs_lock:
+                active_jobs.add(run_id)
+            _active_jobs_added = True
+            slot_position = incr_running(worker_id, +1) - 1
+            _incremented = True
+            # Everything about a running run is keyed by its run id, so two runs of one job don't share it. The
+            # hash comes first, so failover finds it for every member of worker_running_set.
             r.hset(
-                f"job_running:{domain}:{job_id}",
+                f"job_running:{domain}:{run_id}",
                 mapping={
                     "worker_id": worker_id,
                     "heartbeat": started_ts,
@@ -353,11 +353,14 @@ def worker_main(shutdown_event: threading.Event | None = None):
                     "user": job.get("user", ""),
                     "domain": domain,
                     "run_id": run_id,
+                    "job_id": job_id,
                     # Lets the scheduler's failover apply the job's retry
                     # policy (with the right attempt count) if this worker dies.
                     "retry_attempt": retry_attempt,
                 },
             )
+            add_active_job(worker_id, run_id)
+            _active_job_added = True
             publish_run_event(
                 {
                     "type": "run_start",
@@ -408,7 +411,11 @@ def worker_main(shutdown_event: threading.Event | None = None):
                 r.expire(history_key, 3600)
                 r.expire(channel, 3600)
 
+            # Output-based completion checks watch the stream (the kept output is only its head and tail).
+            matchers = completion_matchers(job)
+
             def handle_stdout(text: str):
+                matchers["stdout"].feed(text)
                 marker = parse_artifact_marker(text)
                 if marker is not None:
                     if not marker.valid:
@@ -450,10 +457,16 @@ def worker_main(shutdown_event: threading.Event | None = None):
                 run_start_time = time.time()
                 attempt_timings: dict = {}
                 timed_out_holder = {}
+                matchers = completion_matchers(job)  # one set per attempt
+
+                def handle_stderr(text: str):
+                    matchers["stderr"].feed(text)
+                    stream_log("stderr", text)
+
                 rc, stdout, stderr = execute_job(
                     job,
                     log_callback_out=handle_stdout,
-                    log_callback_err=lambda text: stream_log("stderr", text),
+                    log_callback_err=handle_stderr,
                     kill_event=kill_event,
                     timings=attempt_timings,
                     timed_out_holder=timed_out_holder,
@@ -463,7 +476,7 @@ def worker_main(shutdown_event: threading.Event | None = None):
                     timings = attempt_timings
                     first_attempt = False
                 attempts_used += 1
-                success, last_reason = evaluate_completion(job, rc, stdout, stderr)
+                success, last_reason = evaluate_completion(job, rc, stdout, stderr, matchers)
                 if success:
                     file_ok, file_reason = evaluate_file_criteria(job, run_start_time)
                     if not file_ok:
@@ -536,14 +549,15 @@ def worker_main(shutdown_event: threading.Event | None = None):
             if run_id is not None:
                 with active_kill_lock:
                     active_kill_events.pop(run_id, None)
-            r.delete(f"job_running:{domain}:{job_id}")
             if _active_job_added:
-                remove_active_job(worker_id, job_id)
+                remove_active_job(worker_id, run_id)
+            if run_id is not None:
+                r.delete(f"job_running:{domain}:{run_id}")
             if _incremented:
                 incr_running(worker_id, -1)
             if _active_jobs_added:
                 with active_jobs_lock:
-                    active_jobs.discard(job_id)
+                    active_jobs.discard(run_id)
 
     print(f"Worker {worker_id} starting with max_concurrency={max_concurrency}")
     while not shutdown_event.is_set():

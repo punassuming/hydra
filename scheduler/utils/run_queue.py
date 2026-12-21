@@ -321,8 +321,10 @@ def _worker_holds(r, domain: str, worker_id: Optional[str], run_id: str, job_id:
     """True when the worker has ``run_id`` in its dispatch list or is running it."""
     if not worker_id:
         return False
-    running = r.hget(f"job_running:{domain}:{job_id}", "run_id")
-    if running == run_id:
+    # job_running is keyed by run id since 0.6 (by job id for older workers).
+    if r.hget(f"job_running:{domain}:{run_id}", "run_id") == run_id:
+        return True
+    if r.hget(f"job_running:{domain}:{job_id}", "run_id") == run_id:
         return True
     for raw in r.lrange(f"job_queue:{domain}:{worker_id}", 0, -1) or []:
         try:

@@ -151,32 +151,41 @@ def requeue_jobs_for_worker(domain_and_worker: str):
     db = get_db()
     domain, worker_id = domain_and_worker.split(":", 1)
     set_key = f"worker_running_set:{domain}:{worker_id}"
-    job_ids = r.smembers(set_key) or []
-    if job_ids:
-        log.warning("Recovering %d running job(s) from offline worker %s", len(job_ids), worker_id)
+    # Members are run ids since 0.6 (two runs of one job each have their own), job ids for older workers. The
+    # job_running hash under the member says which: a run-keyed one carries job_id.
+    members = r.smembers(set_key) or []
+    if members:
+        log.warning("Recovering %d running run(s) from offline worker %s", len(members), worker_id)
         append_worker_op(
             domain=domain,
             worker_id=worker_id,
             op_type="failover",
-            message=f"Worker heartbeat expired; recovering {len(job_ids)} running job(s)",
-            details={"requeued_jobs": list(job_ids)},
+            message=f"Worker heartbeat expired; recovering {len(members)} running run(s)",
+            details={"requeued_jobs": list(members)},
         )
-    for job_id in job_ids:
-        running_info = r.hgetall(f"job_running:{domain}:{job_id}") or {}
+    for member in members:
+        running_info = r.hgetall(f"job_running:{domain}:{member}") or {}
         run_id = running_info.get("run_id")
-        r.delete(f"job_running:{domain}:{job_id}")
+        job_id = running_info.get("job_id") or member
+        r.delete(f"job_running:{domain}:{member}")
         if run_id:
-            # The job had started: fail the run and let its retry policy decide.
+            # The run had started: fail it and let its job's retry policy decide.
             output = recover_streamed_output(r, domain, run_id)
             event = worker_offline_run_end(domain, worker_id, job_id, running_info, output)
             r.rpush(f"run_events:{domain}", json.dumps(event))
             r.expire(f"run_events:{domain}", 24 * 3600)
-            r.srem(set_key, job_id)
+            r.srem(set_key, member)
             event_bus.publish("job_run_lost", {"job_id": job_id, "run_id": run_id, "worker_id": worker_id, "domain": domain})
             continue
-        # Never started: its run goes back to the pending queue.
-        _requeue_unstarted(r, db, domain, worker_id, job_id)
-        r.srem(set_key, job_id)
+        # Never started: its run goes back to the pending queue. A member that is a run id of this worker is
+        # returned directly; anything else is an older worker's job id.
+        run_doc = db.job_runs.find_one({"_id": member, "worker_id": worker_id}, {"_id": 1, "job_id": 1})
+        if run_doc is not None:
+            run_queue.return_to_pending(r, db, member, "failover_requeue")
+            job_id = run_doc.get("job_id") or job_id
+        else:
+            _requeue_unstarted(r, db, domain, worker_id, job_id)
+        r.srem(set_key, member)
         event_bus.publish("job_requeued", {"job_id": job_id, "worker_id": worker_id, "domain": domain})
 
     # Drain the per-worker dispatch queue: recover envelopes that were pushed by

@@ -48,13 +48,64 @@ func TestCacheGetOrCreate_Basic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if path1 != path2 {
-		t.Error("expected same path for cached entry")
+	if path1 == path2 {
+		t.Error("expected each run to get its own copy of the cached entry")
+	}
+	if _, err := os.Stat(filepath.Join(path2, "file.txt")); err != nil {
+		t.Error("expected file.txt in the run's copy")
 	}
 	if fetchCount != 1 {
 		t.Errorf("expected 1 fetch (no re-fetch), got %d", fetchCount)
 	}
 	release2()
+	if _, err := os.Stat(path2); !os.IsNotExist(err) {
+		t.Error("expected the run's copy to be removed on release")
+	}
+}
+
+func TestCacheGetOrCreate_RunsDoNotShareFiles(t *testing.T) {
+	t.Setenv("WORKER_WORKSPACE_ISOLATION", "")
+	cache := &Cache{Root: t.TempDir(), MaxMB: 100, TTL: time.Hour, Persist: true}
+	src := &SourceConfig{URL: "file:///nowhere", Protocol: "copy", Cache: "auto"}
+	fetch := func(dest string) error { return os.WriteFile(filepath.Join(dest, "f.txt"), []byte("clean"), 0o644) }
+	a, releaseA, err := cache.GetOrCreate("prod", "job1", src, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, releaseB, err := cache.GetOrCreate("prod", "job1", src, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseB()
+	os.WriteFile(filepath.Join(a, "f.txt"), []byte("changed"), 0o644)
+	releaseA()
+	got, _ := os.ReadFile(filepath.Join(b, "f.txt"))
+	if string(got) != "clean" {
+		t.Fatalf("run b saw run a's change: %q", got)
+	}
+	c, releaseC, err := cache.GetOrCreate("prod", "job1", src, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseC()
+	got, _ = os.ReadFile(filepath.Join(c, "f.txt"))
+	if string(got) != "clean" {
+		t.Fatalf("the next run saw an earlier run's change: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(c, ".hydra_cache_ts")); !os.IsNotExist(err) {
+		t.Error("the cache's own marker file was copied into the run")
+	}
+}
+
+func TestCacheGetOrCreate_SharedModeKeepsTheEntry(t *testing.T) {
+	t.Setenv("WORKER_WORKSPACE_ISOLATION", "shared")
+	cache := &Cache{Root: t.TempDir(), MaxMB: 100, TTL: time.Hour, Persist: true}
+	src := &SourceConfig{URL: "file:///nowhere", Protocol: "copy", Cache: "auto"}
+	a, _, _ := cache.GetOrCreate("prod", "job1", src, func(string) error { return nil })
+	b, _, _ := cache.GetOrCreate("prod", "job1", src, func(string) error { return nil })
+	if a != b {
+		t.Fatalf("shared mode should reuse the entry: %s vs %s", a, b)
+	}
 }
 
 func TestCacheGetOrCreate_NeverMode(t *testing.T) {

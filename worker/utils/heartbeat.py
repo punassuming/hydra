@@ -219,12 +219,12 @@ def start_heartbeat(
                 now = time.time()
                 r.zadd(f"worker_heartbeats:{domain}", {worker_id: now})
                 _ensure_worker_registration(r, domain, worker_id, refresh_registration)
-                # Keep current_running in sync with active job count for UI accuracy
-                active_jobs = get_active_jobs()
-                r.hset(f"workers:{domain}:{worker_id}", mapping={"current_running": len(active_jobs)})
-                # Update heartbeat for running jobs
-                for job_id in active_jobs:
-                    r.hset(f"job_running:{domain}:{job_id}", mapping={"worker_id": worker_id, "heartbeat": now})
+                # Keep current_running in sync with the number of active runs for UI accuracy
+                active_runs = get_active_jobs()
+                r.hset(f"workers:{domain}:{worker_id}", mapping={"current_running": len(active_runs)})
+                # Heartbeat each running run's job_running hash (keyed by run id since 0.6)
+                for run_id in active_runs:
+                    r.hset(f"job_running:{domain}:{run_id}", mapping={"worker_id": worker_id, "heartbeat": now})
 
                 if now - last_sample_at >= sample_interval:
                     try:
