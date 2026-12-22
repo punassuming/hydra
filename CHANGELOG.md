@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.5](https://github.com/punassuming/hydra/compare/v0.5.4...v0.5.5) (2026-12-22)
+
+
+### Upgrade notes
+
+* **0.5.4 was tagged but never published.** Its wheel, sdist and container images were held back by the release's dependency audit, so 0.5.5 is the first published release with everything in 0.5.4. Read the 0.5.4 upgrade notes below before upgrading from 0.5.3: Kubernetes pods run as user 10001, each run gets its own workspace copy, the scheduler and workers are drained and upgraded together, and new installs default to MongoDB 7.0.50.
+
+### Bug Fixes
+
+* **Dependencies:** anyio, certifi, dnspython, opentelemetry-api, pyasn1 and urllib3 move to versions without the 14 known security advisories that held back 0.5.4 ([#160](https://github.com/punassuming/hydra/pull/160))
+
 ## [0.5.4](https://github.com/punassuming/hydra/compare/v0.5.3...v0.5.4) (2026-12-21)
 
 
