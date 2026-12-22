@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.5](https://github.com/punassuming/hydra/compare/v0.5.4...v0.5.5) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** update six locked packages with known security advisories ([b69f06b](https://github.com/punassuming/hydra/commit/b69f06b38e166eb00fed9d97fd25f2de45a38306))
+* **deps:** update six locked packages with known security advisories ([1be7332](https://github.com/punassuming/hydra/commit/1be7332c01cf2f8ccbbab717407ec9254e0e1fd0))
+
 ## [0.5.4](https://github.com/punassuming/hydra/compare/v0.5.3...v0.5.4) (2026-12-21)
 
 

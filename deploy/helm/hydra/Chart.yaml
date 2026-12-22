@@ -6,8 +6,8 @@ description: >-
   React UI. This chart deploys the full stack for a home-lab / small-cluster
   Kubernetes environment.
 type: application
-version: 0.5.4
-appVersion: 0.5.4
+version: 0.5.5
+appVersion: 0.5.5
 keywords:
   - job-scheduler
   - task-runner
