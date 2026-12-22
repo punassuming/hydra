@@ -59,16 +59,12 @@ mongodb:
   auth:
     enabled: true
     rootUsername: hydra
-    # Optional independently provisioned application URI, including when the
-    # bundled Mongo is used. It overrides the bundled root URI.
     appUriSecret: ''
     appUriSecretKey: mongo-url
-    # Required with appUriSecret: separate bootstrap/root credentials from
-    # the Hydra scheduler's credentials. Preserve these across upgrades.
     rootExistingSecret: ''
   image:
     repository: mongo
-    tag: '7.0.50'
+    tag: 7.0.50
   database: hydra_jobs
   resources:
     requests:
@@ -97,7 +93,7 @@ scheduler:
   replicas: 1
   image:
     repository: hydra-scheduler
-    tag: 0.5.3
+    tag: 0.5.4
   service:
     type: ClusterIP
     port: 8000
@@ -138,7 +134,7 @@ ui:
   replicas: 1
   image:
     repository: hydra-ui
-    tag: 0.5.3
+    tag: 0.5.4
   service:
     type: ClusterIP
     port: 80
@@ -167,7 +163,7 @@ workers:
     extraEnv: []
     image:
       repository: hydra-worker
-      tag: 0.5.3
+      tag: 0.5.4
     resources:
       requests:
         cpu: 100m
@@ -201,7 +197,7 @@ workers:
     extraEnv: []
     image:
       repository: hydra-go-worker
-      tag: 0.5.3
+      tag: 0.5.4
     resources:
       requests:
         cpu: 50m
@@ -227,7 +223,7 @@ domainSeed:
   extraDomains: []
   image:
     repository: hydra-scheduler
-    tag: 0.5.3
+    tag: 0.5.4
 ingress:
   enabled: false
   className: ''
@@ -273,16 +269,11 @@ authProxy:
   nodeSelector: {}
   tolerations: []
   affinity: {}
-# Use a separately named, pre-created Secret for offline GitOps rendering.
 secrets:
   existingSecret: ''
   requireExisting: false
 networkPolicy:
   enabled: true
-  # In auth-proxy mode the only default scheduler ingress peers are the proxy
-  # and domain-seed Job. Explicitly allow trusted metrics consumers here.
   schedulerExtraIngress: []
-  # Set this to an explicit NetworkPolicy egress rule list for job workers.
-  # null leaves worker egress to cluster policy; [] denies all (including Redis/DNS).
   workerEgress: null
 commonLabels: {}
