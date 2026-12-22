@@ -3,36 +3,31 @@
 ## [0.5.4](https://github.com/punassuming/hydra/compare/v0.5.3...v0.5.4) (2026-12-21)
 
 
+### Upgrade notes
+
+* **Kubernetes jobs run as a non-root user.** The chart now runs the scheduler, orchestrator, workers and domain seed job as UID/GID 10001 with `runAsNonRoot`, no privilege escalation and all capabilities dropped, and mounts no service account token in Hydra's pods. Jobs run as that user too. A job that needs root, or a pool using `impersonate_user`, needs that pool's security context overridden (`podSecurityContext`, `containerSecurityContext`). The images also end with `USER 10001` ([#151](https://github.com/punassuming/hydra/pull/151))
+* **Each run gets its own copy of a cached workspace.** Runs of one job no longer share files, and nothing a run writes reaches the next. For very large sources, `WORKER_WORKSPACE_ISOLATION=shared` keeps the old shared folder ([#150](https://github.com/punassuming/hydra/pull/150))
+* **Drain workers and upgrade the scheduler and worker pools together.** Workers now key running work by run id, and worker events are tied to the run, worker and dispatch they belong to, so an old worker and a new scheduler (or the reverse) should not run side by side ([#150](https://github.com/punassuming/hydra/pull/150), [#158](https://github.com/punassuming/hydra/pull/158))
+* **New deployments use MongoDB 7.0.50.** An existing MongoDB 6.0 volume is not upgraded for you: keep `MONGO_IMAGE_TAG` (Compose) or `mongodb.image.tag` (Helm) at the running version until you have a tested backup and rollback plan, then follow MongoDB's one-major-version upgrade steps. See the Compose and chart READMEs ([#158](https://github.com/punassuming/hydra/pull/158))
+
+### Features
+
+* Opt-in sandboxed jobs that run in rootless Podman (Linux) or Podman Machine (Windows), failing closed when the sandbox engine is missing. Existing jobs stay trusted, and native PowerShell and batch jobs stay trusted-only. Real Podman runs are not yet covered by CI; see `docs/operator-sandbox.md` ([#158](https://github.com/punassuming/hydra/pull/158))
+* Lite can be inspected over MCP, read-only by default, with optional create, remove and reschedule proposals that need separate local approval ([#158](https://github.com/punassuming/hydra/pull/158))
+
 ### Bug Fixes
 
-* **ci:** await teardown of detached toast roots ([96b381a](https://github.com/punassuming/hydra/commit/96b381a92345dbf6a3f514e90b8a4a3d17bc8988))
-* **ci:** await teardown of detached toast roots ([97329af](https://github.com/punassuming/hydra/commit/97329af65ee9b79a3a06093fd15555e95b83c1d1))
-* **ci:** classify the kind job for the local runner, keep worker pools in its values ([9f9b479](https://github.com/punassuming/hydra/commit/9f9b4798ee9b9a3b924ed7b98f7e9d11e7b45922))
-* **ci:** document Linux-only daemon test in Windows skip allowlist ([d7e3ab0](https://github.com/punassuming/hydra/commit/d7e3ab0011fda71652ea92b7406a302c2bb601bd))
-* **ci:** package shared execution contract in both images ([b4a7b41](https://github.com/punassuming/hydra/commit/b4a7b412783444e6e06c96884e639face91e7574))
-* harden Hydra job lifecycle and add isolated execution ([4ec52c4](https://github.com/punassuming/hydra/commit/4ec52c476668f35f530d92d0c37f69300dcedb56))
-* harden Hydra job lifecycle and add isolated execution ([cb32b07](https://github.com/punassuming/hydra/commit/cb32b0788d6448f78da913358dfcbe1b77489ddc))
-* **helm:** run Hydra's pods as non-root with no service account token ([464b760](https://github.com/punassuming/hydra/commit/464b760b461855f70a75d03cfc945012ff5a9376))
-* **helm:** run Hydra's pods as non-root with no service account token ([6e8aeec](https://github.com/punassuming/hydra/commit/6e8aeec2e6784b0e8f8fcc3d122f57d7c95a38dc))
-* keep run events and schedule ticks through failures, and share live events across pods ([ef184a3](https://github.com/punassuming/hydra/commit/ef184a3a0eb18eaed9ecad60b8d9c59c04e338d6))
-* keep run events and schedule ticks through failures, and share live events across pods ([03ca8a4](https://github.com/punassuming/hydra/commit/03ca8a4dcd9907d929daadc5f3201cc08485882a))
-* **lite:** finish run follow-ups after a stop or failure, look past runs no worker takes ([e403310](https://github.com/punassuming/hydra/commit/e4033102907c52106243949937d8d0d457fba6f6))
-* **lite:** finish run follow-ups after a stop or failure, look past runs no worker takes ([708afd9](https://github.com/punassuming/hydra/commit/708afd9f4f23b56b49b6c0c0e1c4bf377881b626))
-* restore worker failover and preserve kind datastore images ([5e8cfe5](https://github.com/punassuming/hydra/commit/5e8cfe5d478c3d58a15485697f1af10a13c31ce9))
-* restore worker failover and preserve kind datastore images ([841f885](https://github.com/punassuming/hydra/commit/841f8857b6b055f41af0a741cb2bd1b95afee9fb))
-* stop masked secrets following a moved URL and scrub Compose secrets from jobs ([6d5d94b](https://github.com/punassuming/hydra/commit/6d5d94b824487b7be0cdb0fedf71c3c90ccb5c08))
-* stop masked secrets following a moved URL and scrub Compose secrets from jobs ([752cf42](https://github.com/punassuming/hydra/commit/752cf4224d81d8055d8f0185abcd14a92da13fc8))
-* track runs by run id in both workers, bound kept output, give each run its own workspace ([656267d](https://github.com/punassuming/hydra/commit/656267d65219d2af4863ecb10ad6e12985bfbf18))
-* track runs by run id in both workers, bound kept output, give each run its own workspace ([157bc37](https://github.com/punassuming/hydra/commit/157bc370688ca9fd648e04ad1307dfcb1053c9f4))
-* **worker:** keep the omission line out of output checks, and stream-check lite runs ([1477a85](https://github.com/punassuming/hydra/commit/1477a85455a2bb163e7c12d1f1da5d47f1c8055e))
-* **worker:** keep the omission line out of output checks, and stream-check lite runs ([2491194](https://github.com/punassuming/hydra/commit/2491194c173623a0a72d070fe65efba9bfa811eb))
-
+* **Security:** an edit that moves an HTTP job, an HTTP sensor or a git source to another host no longer fills the stored header or password back in; the edit asks for it again. Jobs no longer see the secrets Compose shares with workers through `.env` (AI keys, database passwords, other workers' tokens) ([#146](https://github.com/punassuming/hydra/pull/146))
+* **Run events:** a run event whose handling fails is retried and, after `RUN_EVENT_MAX_ATTEMPTS` (default 10), kept on `run_events:<domain>:dead` and counted in `/metrics`, instead of being dropped. Events are handled oldest first and no longer expire. A scheduler stop between planning a schedule tick and queuing its run no longer loses the tick. Live events reach the UI from every scheduler process ([#148](https://github.com/punassuming/hydra/pull/148))
+* **Lite:** a run's retry, dependents, alert and pipeline step are done again after a daemon stop or a failure (new migration `0004_run_followups`). Workers look past high-priority runs they can't take instead of stopping at the first 50. A stop before a scheduled pipeline's schedule moves on no longer loses the run ([#149](https://github.com/punassuming/hydra/pull/149))
+* **Workers:** two runs of one job on one worker are tracked apart, and failover recovers both. Workers keep only the head and tail of each command's output in memory (`HYDRA_MAX_LOG_BYTES`; the full output still goes to the log stream), with output criteria checked on the full stream, in lite runs too, and never against the worker's own note about the cut. The Python worker no longer leaves a thread behind per command ([#150](https://github.com/punassuming/hydra/pull/150), [#156](https://github.com/punassuming/hydra/pull/156))
+* **Lifecycle hardening:** worker completions and downstream scheduling recover after a service interruption; REST access, UI sessions, the worker environment and outgoing notifications are tightened; costly queries and worker output are bounded ([#158](https://github.com/punassuming/hydra/pull/158))
+* **Failover:** a run whose worker is lost is retried on another worker again, and a run with a queued completion is no longer swept as never started ([#159](https://github.com/punassuming/hydra/pull/159))
+* **CI:** the chart is installed on a kind cluster on every PR, retagging only Hydra's own images ([#151](https://github.com/punassuming/hydra/pull/151), [#159](https://github.com/punassuming/hydra/pull/159)); UI tests wait for toast teardown ([#157](https://github.com/punassuming/hydra/pull/157))
 
 ### Documentation
 
-* **agents:** describe the UI's antd 6 setup ([cd3033d](https://github.com/punassuming/hydra/commit/cd3033d4ea48a06c041ce903f710f866ce2e2dab))
-* **agents:** describe the UI's antd 6 setup ([19412ef](https://github.com/punassuming/hydra/commit/19412ef3b9e2b5f73233e29d8291d8f80f61677a))
-* document WORKER_WORKSPACE_ISOLATION ([679c4fe](https://github.com/punassuming/hydra/commit/679c4fe3d218e934cc7446a7af2b98243fae3a47))
+* Describe the UI's antd 6 setup in AGENTS.md ([#152](https://github.com/punassuming/hydra/pull/152)), and `WORKER_WORKSPACE_ISOLATION` in the README
 
 ## [0.5.3](https://github.com/punassuming/hydra/compare/v0.5.2...v0.5.3) (2026-12-20)
 
