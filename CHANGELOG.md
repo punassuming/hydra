@@ -3,10 +3,13 @@
 ## [0.5.6](https://github.com/punassuming/hydra/compare/v0.5.5...v0.5.6) (2026-12-22)
 
 
+### Upgrade notes
+
+* **First published release since 0.5.3.** 0.5.4 and 0.5.5 were tagged but their wheel, sdist and container images were held back by the release's security checks. 0.5.6 carries everything in both; read the 0.5.4 upgrade notes below before upgrading from 0.5.3: Kubernetes pods run as user 10001, each run gets its own workspace copy, the scheduler and workers are drained and upgraded together, and new installs default to MongoDB 7.0.50.
+
 ### Bug Fixes
 
-* **go-worker:** build and check with Go 1.26.12 ([d03ee1d](https://github.com/punassuming/hydra/commit/d03ee1da6c87d8229fb0a6c6894a177e3feeaeaa))
-* **go-worker:** build and check with Go 1.26.12 ([e1125b8](https://github.com/punassuming/hydra/commit/e1125b8d40d67d881c156e78134fc5750954e896))
+* **Go worker:** CI and the release's Go security check now use Go 1.26.12, which fixes the 30 Go standard library advisories that held back 0.5.5. Building still needs only Go 1.26.0, and the Go worker image builds with Go 1.27 ([#162](https://github.com/punassuming/hydra/pull/162))
 
 ## [0.5.5](https://github.com/punassuming/hydra/compare/v0.5.4...v0.5.5) (2026-12-22)
 
