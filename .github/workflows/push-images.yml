@@ -117,7 +117,7 @@ jobs:
           ignore-unfixed: true
           exit-code: '1'
       - name: Preserve the scanned archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.image }}-scanned
           path: ${{ runner.temp }}/hydra-release.oci.tar
@@ -155,7 +155,7 @@ jobs:
           fi
           echo "value=${VALUE}" >> "$GITHUB_OUTPUT"
       - name: Retrieve the scanned archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.image }}-scanned
           path: ${{ runner.temp }}
