@@ -113,6 +113,8 @@ jobs:
           input: ${{ runner.temp }}/hydra-scan.docker.tar
           scanners: vuln
           severity: HIGH,CRITICAL
+          # Block on findings that have a fix to take; an OS package with no fixed version yet can't be acted on.
+          ignore-unfixed: true
           exit-code: '1'
       - name: Preserve the scanned archive
         uses: actions/upload-artifact@v4
