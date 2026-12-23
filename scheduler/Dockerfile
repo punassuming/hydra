@@ -2,6 +2,9 @@ FROM python:3.13-slim
 
 WORKDIR /app
 
+# Fixed Debian packages newer than the base image's.
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
+
 # Runs as a fixed non-root identity (the chart's podSecurityContext uses the same UID, and runAsNonRoot needs a
 # numeric USER to check). The same UID/GID as the worker images.
 ARG HYDRA_UID=10001

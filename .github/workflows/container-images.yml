@@ -26,6 +26,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - image: hydra-scheduler
@@ -56,9 +57,27 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
-          push: false
+          # Built the way a release builds it (an OCI archive, nothing pushed), so the scan below sees what a
+          # release's scan will see and image findings show up before a release, not during one.
+          outputs: type=oci,dest=${{ runner.temp }}/hydra-build.oci.tar
           tags: ${{ matrix.image }}:${{ steps.version.outputs.value }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
           provenance: mode=max
           sbom: true
+      - name: Convert the archive for the scanner
+        env:
+          IMAGE: ${{ matrix.image }}:${{ steps.version.outputs.value }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y skopeo
+          skopeo copy --override-os linux --override-arch amd64 \
+            "oci-archive:$RUNNER_TEMP/hydra-build.oci.tar" "docker-archive:$RUNNER_TEMP/hydra-scan.docker.tar:$IMAGE"
+      - name: Scan as the release scan does
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          input: ${{ runner.temp }}/hydra-scan.docker.tar
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'

@@ -45,6 +45,8 @@ jobs:
     permissions:
       contents: read
     strategy:
+      # Scan all four even if one fails, so a release shows every image's findings at once.
+      fail-fast: false
       matrix:
         include:
           - image: hydra-scheduler
