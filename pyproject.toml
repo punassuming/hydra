@@ -9,7 +9,7 @@ requires-python = ">=3.11"
 dependencies = [
     # The lean set: everything the lite edition (and hydra-ctl) needs. `uv tool install .` / `pipx install .` gets
     # only these. The full scheduler/worker images install the `full` extra on top.
-    "croniter==7.0.0",
+    "croniter==8.0.0",
     "fastapi==0.168.0",
     "pydantic==2.14.4",
     "PyYAML==6.0.3",
