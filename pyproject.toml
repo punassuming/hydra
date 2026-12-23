@@ -33,7 +33,7 @@ full = [
     "python-dotenv==1.2.4",
     "redis==8.2.0",
     "SQLAlchemy==2.0.36",
-    "sse-starlette==3.7.2",
+    "sse-starlette==4.0.1",
     # Version comes from the base `uvicorn` pin above; keep it in one place so Dependabot can bump it.
     "uvicorn[standard]",
 ]
