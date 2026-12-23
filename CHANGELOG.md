@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.7](https://github.com/punassuming/hydra/compare/v0.5.6...v0.5.7) (2026-12-23)
+
+
+### Upgrade notes
+
+* **First release with container images since 0.5.3.** 0.5.6 published its wheel and sdist, but its images were held back by the release's image scan. 0.5.7 publishes all four images. Read the 0.5.4 upgrade notes below before upgrading images from 0.5.3: Kubernetes pods run as user 10001, each run gets its own workspace copy, the scheduler and workers are drained and upgraded together, and new installs default to MongoDB 7.0.50.
+
+### Bug Fixes
+
+* **Images:** the scheduler and worker images install pip 26.3.1, setuptools 84.2.1 and uv 0.14.0 in place of the base image's older pip and setuptools and uv 0.5.13, which carried known security advisories ([#175](https://github.com/punassuming/hydra/pull/175))
+* **Release:** the image scan reads a docker-save copy of each image (it couldn't open the build's OCI archive), and it blocks on findings that have a fix but not on OS packages with no fixed version yet ([#173](https://github.com/punassuming/hydra/pull/173), [#175](https://github.com/punassuming/hydra/pull/175))
+
 ## [0.5.6](https://github.com/punassuming/hydra/compare/v0.5.5...v0.5.6) (2026-12-22)
 
 
