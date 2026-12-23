@@ -262,6 +262,12 @@ def test_all_image_scans_gate_archive_publishing_and_wheel_smoke_precedes_upload
     scan = next(step for step in jobs["build-and-scan"]["steps"] if "trivy-action" in step.get("uses", ""))
     assert scan["with"]["exit-code"] == "1" and scan["with"]["severity"] == "HIGH,CRITICAL"
     assert "input" in scan["with"]
+    # Trivy can't open buildx's OCI tar (an index with attestations); it scans a docker-save copy made from it.
+    steps = jobs["build-and-scan"]["steps"]
+    assert not scan["with"]["input"].endswith(".oci.tar")
+    convert = next(i for i, step in enumerate(steps) if "docker-archive:" in step.get("run", ""))
+    assert "oci-archive:" in steps[convert]["run"] and scan["with"]["input"].split("/")[-1] in steps[convert]["run"]
+    assert convert < steps.index(scan)
     publish = jobs["publish"]["steps"]
     assert not any("build-push-action" in step.get("uses", "") for step in publish)
     assert any("--preserve-digests" in step.get("run", "") for step in publish)
