@@ -10,10 +10,10 @@ dependencies = [
     # The lean set: everything the lite edition (and hydra-ctl) needs. `uv tool install .` / `pipx install .` gets
     # only these. The full scheduler/worker images install the `full` extra on top.
     "croniter==7.0.0",
-    "fastapi==0.168.0",
+    "fastapi==0.168.3",
     "pydantic==2.14.4",
     "PyYAML==6.0.3",
-    "uvicorn==0.56.0",
+    "uvicorn==0.58.0",
     "tzdata>=2026.6 ; sys_platform == 'win32'",
 ]
 
@@ -28,10 +28,10 @@ sql = [
 full = [
     "cryptography>=51.0.1",
     "google-genai>=3.9.0",
-    "openai==3.68.0",
+    "openai==3.74.1",
     "pymongo==4.20.3",
     "python-dotenv==1.2.4",
-    "redis==8.2.0",
+    "redis==8.2.1",
     "SQLAlchemy==2.0.36",
     "sse-starlette==3.7.2",
     # Version comes from the base `uvicorn` pin above; keep it in one place so Dependabot can bump it.
@@ -53,7 +53,7 @@ include = ["cli*", "scheduler*", "worker*", "hydra_lite*", "hydra_common*"]
 dev = [
     "httpx",
     "pytest==9.2.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
 ]
 
 [tool.ruff]
