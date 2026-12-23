@@ -96,11 +96,21 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
           provenance: mode=max
           sbom: true
+      # Trivy reads a docker-save archive or an OCI layout folder, not buildx's OCI tar (an index that also holds the
+      # provenance and SBOM attestations). Copy the archive's linux/amd64 image into a docker-save archive to scan;
+      # the OCI tar itself is what gets published, unchanged.
+      - name: Convert the archive for the scanner
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ steps.version.outputs.value }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y skopeo
+          skopeo copy --override-os linux --override-arch amd64 \
+            "oci-archive:$RUNNER_TEMP/hydra-release.oci.tar" "docker-archive:$RUNNER_TEMP/hydra-scan.docker.tar:$IMAGE"
       - name: Block high and critical findings on the archive
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
-          input: ${{ runner.temp }}/hydra-release.oci.tar
+          input: ${{ runner.temp }}/hydra-scan.docker.tar
           scanners: vuln
           severity: HIGH,CRITICAL
           exit-code: '1'
