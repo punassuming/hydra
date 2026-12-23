@@ -13,7 +13,9 @@ ARG HYDRA_WORKER_GID=10001
 RUN groupadd --gid "${HYDRA_WORKER_GID}" hydra \
     && useradd --uid "${HYDRA_WORKER_UID}" --gid "${HYDRA_WORKER_GID}" --no-create-home --shell /usr/sbin/nologin hydra
 
-RUN pip install --no-cache-dir uv==0.5.13
+# Current pip and setuptools (the base image's copies carry fixed security advisories), then uv for the install.
+RUN pip install --no-cache-dir --upgrade pip==26.3.1 setuptools==84.2.1 \
+    && pip install --no-cache-dir uv==0.14.0
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --extra full
 
