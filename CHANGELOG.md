@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.7](https://github.com/punassuming/hydra/compare/v0.5.6...v0.5.7) (2026-12-23)
+
+
+### Bug Fixes
+
+* **ci:** scan a docker-save copy of each release image ([de4b55c](https://github.com/punassuming/hydra/commit/de4b55c058c7f1f5d85c997a18ec73ebbc0fba60))
+* **ci:** scan a docker-save copy of each release image ([963786f](https://github.com/punassuming/hydra/commit/963786f8971c2dbd0d4443ca732a190533a127e5))
+* **images:** update pip, setuptools and uv in the Python images; skip unfixable scan findings ([5653ca7](https://github.com/punassuming/hydra/commit/5653ca7085dad2eb09285de824d19a0a59036033))
+* **images:** update pip, setuptools and uv in the Python images; skip unfixable scan findings ([19f1f11](https://github.com/punassuming/hydra/commit/19f1f110d48123de3f95b28ff3773e5bdd024385))
+
 ## [0.5.6](https://github.com/punassuming/hydra/compare/v0.5.5...v0.5.6) (2026-12-22)
 
 
