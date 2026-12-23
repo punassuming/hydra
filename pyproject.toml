@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Local, read-only MCP sidecar for an already running Lite daemon.
-mcp = ["mcp==1.30.0"]
+mcp = ["mcp==2.4.0"]
 # SQL executor/sensor support (the worker advertises `sql` only when SQLAlchemy imports).
 sql = [
     "SQLAlchemy==2.0.36",
