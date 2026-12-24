@@ -2,7 +2,7 @@ FROM python:3.13-slim
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y git && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get upgrade -y && apt-get install -y git && rm -rf /var/lib/apt/lists/*
 
 # Compose runs the worker as this dedicated non-root identity. Override at
 # build time (--build-arg) if these need to change; docker-compose.yml's
@@ -13,9 +13,10 @@ ARG HYDRA_WORKER_GID=10001
 RUN groupadd --gid "${HYDRA_WORKER_GID}" hydra \
     && useradd --uid "${HYDRA_WORKER_UID}" --gid "${HYDRA_WORKER_GID}" --no-create-home --shell /usr/sbin/nologin hydra
 
-# Current pip and setuptools (the base image's copies carry fixed security advisories), then uv for the install.
-RUN pip install --no-cache-dir --upgrade pip==26.3.1 setuptools==84.2.1 \
-    && pip install --no-cache-dir uv==0.14.0
+# uv does the install; the base image's pip and setuptools are then removed, since even current pip vendors an
+# old setuptools with a known advisory. Job virtualenvs still get pip from the interpreter's bundled ensurepip.
+RUN pip install --no-cache-dir uv==0.14.0 \
+    && pip uninstall -y pip setuptools
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --extra full
 

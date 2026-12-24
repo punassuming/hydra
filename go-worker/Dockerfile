@@ -12,7 +12,8 @@ FROM alpine:3.25
 # No Python: python and SQL jobs run only on Python workers (the scheduler
 # never sends them here), so this image carries just what shell, external,
 # http and sensor jobs and source fetches need.
-RUN apk add --no-cache ca-certificates bash git openssh-client rsync
+# apk upgrade picks up fixed base packages (busybox and friends) newer than the base image's.
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates bash git openssh-client rsync
 
 # Compose runs the worker as this dedicated non-root identity — mirrors
 # worker/Dockerfile's Python worker for the same treatment on both. Override

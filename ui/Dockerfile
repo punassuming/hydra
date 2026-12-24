@@ -22,6 +22,8 @@ FROM nginxinc/nginx-unprivileged:1.31-alpine
 ARG NGINX_UID=101
 ARG NGINX_GID=101
 USER root
+# Fixed base packages (busybox and friends) newer than the base image's.
+RUN apk upgrade --no-cache
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY docker-entrypoint.sh /docker-entrypoint.sh

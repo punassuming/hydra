@@ -2,6 +2,9 @@ FROM python:3.13-slim
 
 WORKDIR /app
 
+# Fixed Debian packages newer than the base image's.
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
+
 # Runs as a fixed non-root identity (the chart's podSecurityContext uses the same UID, and runAsNonRoot needs a
 # numeric USER to check). The same UID/GID as the worker images.
 ARG HYDRA_UID=10001
@@ -9,9 +12,10 @@ ARG HYDRA_GID=10001
 RUN groupadd --gid "${HYDRA_GID}" hydra \
     && useradd --uid "${HYDRA_UID}" --gid "${HYDRA_GID}" --no-create-home --shell /usr/sbin/nologin hydra
 
-# Current pip and setuptools (the base image's copies carry fixed security advisories), then uv for the install.
-RUN pip install --no-cache-dir --upgrade pip==26.3.1 setuptools==84.2.1 \
-    && pip install --no-cache-dir uv==0.14.0
+# uv does the install; the base image's pip and setuptools are then removed, since even current pip vendors an
+# old setuptools with a known advisory. Job virtualenvs still get pip from the interpreter's bundled ensurepip.
+RUN pip install --no-cache-dir uv==0.14.0 \
+    && pip uninstall -y pip setuptools
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --extra full
 
