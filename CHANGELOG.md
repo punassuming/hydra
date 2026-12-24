@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.8](https://github.com/punassuming/hydra/compare/v0.5.7...v0.5.8) (2026-12-24)
+
+
+### Bug Fixes
+
+* **images:** remove the base image's pip and setuptools after installing uv ([9c8a273](https://github.com/punassuming/hydra/commit/9c8a27312d2a2cc40e932edc72c0d7efa75771d2))
+* **images:** take fixed base packages in every image, and scan images before a release ([4f5b076](https://github.com/punassuming/hydra/commit/4f5b07612bb72d6bc6b30d5b8778347c712c171a))
+* **images:** take fixed base packages in every image, and scan images before a release ([f6c1dfb](https://github.com/punassuming/hydra/commit/f6c1dfb96bc585767124eccad601231d86b3668c))
+
 ## [0.5.7](https://github.com/punassuming/hydra/compare/v0.5.6...v0.5.7) (2026-12-23)
 
 
