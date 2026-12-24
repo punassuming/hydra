@@ -3,11 +3,14 @@
 ## [0.5.8](https://github.com/punassuming/hydra/compare/v0.5.7...v0.5.8) (2026-12-24)
 
 
+### Upgrade notes
+
+* **First release with container images since 0.5.3.** 0.5.4 to 0.5.7 published no images because the release's image scan blocked them (0.5.6 and 0.5.7 did publish their wheel and sdist). 0.5.8 is meant to publish all four images. Read the 0.5.4 upgrade notes below before upgrading images from 0.5.3: Kubernetes pods run as user 10001, each run gets its own workspace copy, the scheduler and workers are drained and upgraded together, and new installs default to MongoDB 7.0.50.
+
 ### Bug Fixes
 
-* **images:** remove the base image's pip and setuptools after installing uv ([9c8a273](https://github.com/punassuming/hydra/commit/9c8a27312d2a2cc40e932edc72c0d7efa75771d2))
-* **images:** take fixed base packages in every image, and scan images before a release ([4f5b076](https://github.com/punassuming/hydra/commit/4f5b07612bb72d6bc6b30d5b8778347c712c171a))
-* **images:** take fixed base packages in every image, and scan images before a release ([f6c1dfb](https://github.com/punassuming/hydra/commit/f6c1dfb96bc585767124eccad601231d86b3668c))
+* **Images:** every image now takes its base image's latest fixed system packages when it's built (this clears the busybox advisories that blocked 0.5.7's Go worker image). The scheduler and worker images also remove the system pip and setuptools after installing uv; nothing at runtime used them, and job virtualenvs still get pip from Python's bundled ensurepip ([#176](https://github.com/punassuming/hydra/pull/176))
+* **Release:** a release scans all four images even if one fails, and image builds on main run the same scan, so findings show up before a release ([#176](https://github.com/punassuming/hydra/pull/176))
 
 ## [0.5.7](https://github.com/punassuming/hydra/compare/v0.5.6...v0.5.7) (2026-12-23)
 
